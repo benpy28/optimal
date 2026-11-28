@@ -24,7 +24,7 @@ pub fn number(v: f64) -> String {
     let tail = tail.as_bytes();
     let half_or_more = tail[0] >= b'5';
     let exactly_half = tail[0] == b'5' && tail[1..].iter().all(|&d| d == b'0');
-    let up = half_or_more && !(exactly_half && v < 0.0);
+    let up = half_or_more && !(exactly_half && v.is_sign_negative());
     let mut digits: Vec<u8> = int.bytes().chain(kept.bytes()).collect();
     if up {
         let mut i = digits.len();
@@ -50,7 +50,7 @@ pub fn number(v: f64) -> String {
         s.push('.');
         s.push_str(decimals);
     }
-    if v < 0.0 && s.bytes().any(|d| d != b'0' && d != b'.') {
+    if v.is_sign_negative() && s.bytes().any(|d| d != b'0' && d != b'.') {
         s.insert(0, '-');
     }
     s

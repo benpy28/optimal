@@ -138,10 +138,10 @@ fn first_value<'t, 'a>(t: &Tree<'t, 'a>) -> ComponentValue<'t, 'a> {
     match &t.kind {
         TreeKind::Value(v) | TreeKind::Nested(v, _) => *v,
         TreeKind::Inner(t) | TreeKind::Alternative(_, t) => first_value(t),
-        TreeKind::List(items) => items
-            .iter()
-            .find_map(|(_, t)| (!matches!(t.kind, TreeKind::Comma)).then(|| first_value(t)))
-            .expect("a color has a component value"),
+        // No <color> grammar starts with a comma.
+        TreeKind::List(items) => {
+            first_value(&items.first().expect("a color has a component value").1)
+        }
         TreeKind::Comma => unreachable!("a comma holds no value"),
     }
 }
@@ -171,11 +171,9 @@ fn leaf(g: &Compiled, node: NodeId, v: ComponentValue<'_, '_>) -> SpecKind {
         Kind::Token(Token::Dimension(n, unit)) => {
             SpecKind::Dimension(n.value, unit_of(unit).expect("a matched unit is known"))
         }
-        Kind::Token(Token::Hash(..)) => SpecKind::Color(color::parse(v)),
-        Kind::Token(Token::Ident(id)) => match b {
-            Builtin::NamedColor | Builtin::SystemColor => SpecKind::Color(color::parse(v)),
-            _ => SpecKind::Ident(id.to_string()),
-        },
+        // Hex, named and system colors are only reached through
+        // `<color>`, which `build` types as a whole.
+        Kind::Token(Token::Ident(id)) => SpecKind::Ident(id.to_string()),
         Kind::Token(Token::String(s)) => SpecKind::String(s.to_string()),
         Kind::Token(Token::Url(u)) => SpecKind::Url(u.to_string()),
         Kind::Block(BlockKind::Paren, _) | Kind::Block(..) | Kind::Token(_) => {
@@ -252,7 +250,7 @@ fn walk(s: &Specified, g: &Compiled, out: &mut Vec<String>) {
                 kids.sort_by_key(|(i, _)| *i);
             }
             for (n, (_, c)) in kids.into_iter().enumerate() {
-                if hash && n > 0 {
+                if hash && n != 0 {
                     out.push(",".to_string());
                 }
                 item(c, g, out);
