@@ -469,15 +469,22 @@ fn lab_like(name: &'static str, a: &[Arg]) -> Color {
     }))
 }
 
-/// "Serializing legacy alpha values" for an 8-bit alpha.
+/// "Serializing legacy alpha values" for an 8-bit alpha, in integers: the
+/// steps' products are of decimals (2.55, 0.255), which a double holds
+/// inexactly (50 * 2.55 is 127.49999999999999 in doubles, and must round
+/// to 128). `i * 2.55` rounded half up is `(255i + 50) / 100`, and
+/// `alpha / 0.255` rounded half up is `(2000 alpha + 255) / 510`, in
+/// integer division.
+///
+/// The spec's example for 236 gives "0.92549", which is not what its
+/// steps give (236 / 0.255 = 925.49 rounds to 925, so 0.925); the steps
+/// are followed.
 fn legacy_byte_alpha(alpha: u8) -> String {
-    let a = alpha as f64;
-    for i in 0..=100u32 {
-        if (i as f64 * 2.55 + 0.5).floor() == a {
-            return number(i as f64 / 100.0);
-        }
+    let a = u32::from(alpha);
+    if let Some(i) = (0..=100u32).find(|i| (255 * i + 50) / 100 == a) {
+        return number(f64::from(i) / 100.0);
     }
-    number((a / 0.255 + 0.5).floor() / 1000.0)
+    number(f64::from((2000 * a + 255) / 510) / 1000.0)
 }
 
 /// The serialization of a specified color.

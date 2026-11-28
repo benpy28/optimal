@@ -270,22 +270,60 @@ fn radial_gradient(s: &Specified, g: &Compiled) -> Vec<String> {
 }
 
 /// css-images-3 #linear-gradient-syntax: the first argument "may be
-/// omitted; if so, it defaults to to bottom", and the first and last
-/// color stops default to 0% and 100% (#color-stop-fixup, "If the first
-/// color stop does not have a position, set its position to 0%", and
-/// likewise 100% for the last); #serialization's own example omits both.
+/// omitted; if so, it defaults to to bottom" (`180deg` is the same
+/// direction), and the first and last color stops default to 0% and 100%
+/// (#color-stop-fixup: "If the first color stop does not have a
+/// position, set its position to 0%", and likewise 100% for the last);
+/// #serialization's own example (`Linear-Gradient( to bottom, red
+/// 0%,yellow,black 100px)` "must serialize as" `linear-gradient(red,
+/// yellow, black 100px)`) omits both. A stop with two positions keeps
+/// them, and a lone stop keeps a 100% (being first, it would default to
+/// 0%). The color interpolation method, which follows the direction in
+/// canonical order, stays.
 fn linear_gradient(s: &Specified, g: &Compiled) -> Vec<String> {
-    let out = items(s, g);
-    let mut text: Vec<String> = out;
-    // The direction: `to bottom` or `180deg` (the same angle).
-    let first_comma = text.iter().position(|t| t == ",");
-    if let Some(c) = first_comma {
-        let prelude = &text[..c];
-        if prelude == ["to", "bottom"] || prelude == ["180deg"] {
-            text.drain(..=c);
+    let SpecKind::List(parts) = &s.kind else {
+        unreachable!("<linear-gradient-syntax> is a juxtaposition")
+    };
+    let ((_, stops), before) = parts.split_last().expect("a color stop list");
+    let mut prelude: Vec<String> = before.iter().flat_map(|(_, p)| items(p, g)).collect();
+    if prelude.last().is_some_and(|t| t == ",") {
+        prelude.pop();
+    }
+    let direction = match prelude.as_slice() {
+        [to, bottom, ..] if to == "to" && bottom == "bottom" => 2,
+        [angle, ..] if angle == "180deg" => 1,
+        _ => 0,
+    };
+    // `to bottom left` is a corner, not `to bottom`.
+    if prelude.get(direction).is_none_or(|t| t == "in") {
+        prelude.drain(..direction);
+    }
+    let mut groups: Vec<Vec<String>> = vec![Vec::new()];
+    for t in items(stops, g) {
+        if t == "," {
+            groups.push(Vec::new());
+        } else {
+            groups.last_mut().expect("a group").push(t);
         }
     }
-    text
+    if groups[0].len() == 2 && groups[0][1] == "0%" {
+        groups[0].pop();
+    }
+    let n = groups.len();
+    if n > 1 && groups[n - 1].len() == 2 && groups[n - 1][1] == "100%" {
+        groups[n - 1].pop();
+    }
+    let mut out = prelude;
+    if !out.is_empty() {
+        out.push(",".to_string());
+    }
+    for (i, group) in groups.into_iter().enumerate() {
+        if i > 0 {
+            out.push(",".to_string());
+        }
+        out.extend(group);
+    }
+    out
 }
 
 /// A string that is a sequence of identifiers separated by single

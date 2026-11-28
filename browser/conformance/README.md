@@ -184,7 +184,7 @@ or canonical, which needs the IANA subtag registry.
 | Suite | Pinned commit | Passed | Notes |
 |---|---|---|---|
 | web-platform-tests `test_valid_value` / `test_invalid_value` calls in `css/css-values` and the `parsing` directory of each module the property table cites | 6852422 | 3,120 / 3,334 (214 listed) | `crates/style/tests/wpt_values.rs`: every call whose property and value are string literals, for properties in the table (824 calls for other properties and 264 non-literal calls are counted, not run; `*.tentative.*` pages skipped). Only validity is checked here: whether the declaration is kept |
-| web-platform-tests expected serializations of the valid longhand cases, plus the `css/css-values` math serialization pages and the `css/css-color/parsing` color tables | 6852422 | 2,249 / 2,339 (90 listed) | `wpt_valid_values_serialize` in the same file: the specified value's serialization must be one of the expected strings. 1,253 cases are page calls; 1,086 come from the pages' own helpers (`test_serialization`-style math pages with their templates, the fuzzy `rgb`/`hsl`/`hwb` tables within 0.01 per number, the exact `lab()` table and the `color()` template loop). 317 shorthand cases are counted and not run (shorthand serialization is a later step), as are values holding a substitution function |
+| web-platform-tests expected serializations of the valid longhand cases, plus the `css/css-values` math serialization pages and the `css/css-color/parsing` color tables | 6852422 | 2,247 / 2,339 (92 listed) | `wpt_valid_values_serialize` in the same file: the specified value's serialization must be one of the expected strings. 1,253 cases are page calls; 1,086 come from the pages' own helpers (`test_serialization`-style math pages with their templates, the fuzzy `rgb`/`hsl`/`hwb` tables within 0.01 per number, the exact `lab()` table and the `color()` template loop). 317 shorthand cases are counted and not run (shorthand serialization is a later step), as are values holding a substitution function |
 
 The 214 listed cases are in `conformance/wpt-values-expected.json`, each
 with its reason; the harness fails when a listed case passes. 196 are
@@ -233,11 +233,11 @@ reorderable combinators. Matching time grows linearly with the value on
 long and nested hostile values for every property (`scaling.rs`,
 `CSS_SCALING=1`).
 
-The 90 listed serialization cases are in
+The 92 listed serialization cases are in
 `conformance/wpt-serialization-expected.json`, each with its reason; the
 harness fails when a listed case passes. 21 are later spec levels:
 `palette-mix()` percentages, which css-fonts-4 normalizes by css-color-5
-(18), and `sibling-index()`, which is css-values-5 (3). The other 69 are
+(18), and `sibling-index()`, which is css-values-5 (3). The other 71 are
 places where the test disagrees with the spec text at 7027ab6:
 
 - css-color-4 "Resolving color() values" makes only the computed and used
@@ -263,6 +263,9 @@ places where the test disagrees with the spec text at 7027ab6:
   expects `skewx()` (2);
 - `1.28rad` in `lch()` and `oklch()` is `73.338598` to cssom-1's six
   decimals; the tests expect six significant digits (2);
+- a first color stop at `0%` drops the `0%`, as css-images-3's own
+  serialization example does (`red 0%` becomes `red`), since an omitted
+  first position is 0%; the tests keep it (2);
 - `font-style: oblique 0deg` is not `normal`: css-fonts-4 matches them by
   different paths and defines no equivalence (1).
 
