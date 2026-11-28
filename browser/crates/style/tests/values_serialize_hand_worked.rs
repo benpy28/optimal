@@ -184,6 +184,10 @@ fn math_functions() {
     // Trigonometry: tan() at its asymptotes in degrees is exact.
     is("opacity", "tan(90deg)", "calc(infinity)");
     is("opacity", "tan(-90deg)", "calc(-infinity)");
+    // Grads and turns convert to degrees exactly at the asymptotes.
+    is("opacity", "tan(100grad)", "calc(infinity)");
+    is("opacity", "tan(0.75turn)", "calc(-infinity)");
+    is("opacity", "tan(calc(45deg + 45deg))", "calc(infinity)");
     is("opacity", "sin(90deg)", "calc(1)");
     is("opacity", "cos(0.5turn)", "calc(-1)");
     is("transform", "rotate(atan2(1, 1))", "rotate(calc(45deg))");

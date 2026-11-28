@@ -583,8 +583,10 @@ fn evaluate(f: MathFn, children: &[Calc], ctx: Context) -> Option<Calc> {
     }
     let v = |i: usize| vals[i].expect("not none");
     let deg = canonical(Base::Angle).map(CalcUnit::Dim)?;
+    // The children are simplified, so an angle is in degrees, the
+    // canonical unit.
     let radians = |x: f64| match unit {
-        CalcUnit::Dim(u) => x * u.factor.expect("a known angle") * std::f64::consts::PI / 180.0,
+        CalcUnit::Dim(_) => x * std::f64::consts::PI / 180.0,
         _ => x,
     };
     let to_deg = |r: f64| r * 180.0 / std::f64::consts::PI;
@@ -662,7 +664,8 @@ fn evaluate(f: MathFn, children: &[Calc], ctx: Context) -> Option<Calc> {
 /// e.
 fn log(a: f64, b: Option<f64>) -> f64 {
     let b = b.unwrap_or(std::f64::consts::E);
-    if a.is_nan() || b.is_nan() || b == 1.0 || b < 0.0 || a < 0.0 {
+    // A NaN or negative `a` gives NaN through `ln` below.
+    if b.is_nan() || b == 1.0 || b < 0.0 {
         return f64::NAN;
     }
     if a == 0.0 {
@@ -682,25 +685,24 @@ fn sin(r: f64) -> f64 {
     if r == 0.0 { r } else { r.sin() }
 }
 
-/// `tan()`: ±∞ at the asymptotes when the angle is held exactly in a
-/// unit where they are exact (degrees, grads, turns), as #trig-infinities asks of
-/// implementations that can; otherwise the nearest representable answer.
+/// `tan()` of a number (radians) or an angle in degrees (the canonical
+/// unit, which simplification has converted every angle to): ±∞ at the
+/// asymptotes, which are exact in degrees, as #trig-infinities asks of
+/// implementations that can represent them exactly; otherwise the
+/// nearest representable answer. (An angle written in grads or turns
+/// converts to degrees exactly at the asymptotes: 100grad is 90deg.)
 fn tan(x: f64, unit: CalcUnit) -> f64 {
-    if let CalcUnit::Dim(u) = unit
-        && u.name != "rad"
-        && x.is_finite()
-    {
-        let deg = x * u.factor.expect("a known angle");
-        let m = deg.rem_euclid(360.0);
-        if m == 90.0 {
-            return f64::INFINITY;
-        }
-        if m == 270.0 {
-            return f64::NEG_INFINITY;
-        }
-    }
     let r = match unit {
-        CalcUnit::Dim(u) => x * u.factor.expect("a known angle") * std::f64::consts::PI / 180.0,
+        CalcUnit::Dim(_) => {
+            if x.is_finite() {
+                match x.rem_euclid(360.0) {
+                    90.0 => return f64::INFINITY,
+                    270.0 => return f64::NEG_INFINITY,
+                    _ => {}
+                }
+            }
+            x * std::f64::consts::PI / 180.0
+        }
         _ => x,
     };
     if r == 0.0 { r } else { r.tan() }
@@ -754,7 +756,9 @@ fn round(s: Strategy, a: f64, b: f64) -> f64 {
 
 /// `mod(a, b)` (`floored`) or `rem(a, b)` (#round-func, #round-infinities).
 fn modulo(a: f64, b: f64, floored: bool) -> f64 {
-    if a.is_nan() || b.is_nan() || b == 0.0 || a.is_infinite() {
+    // A NaN, a zero B, or an infinite A over a finite B give NaN through
+    // IEEE `%` below; an infinite A over an infinite B would not.
+    if a.is_infinite() {
         return f64::NAN;
     }
     if b.is_infinite() {
@@ -770,9 +774,13 @@ fn modulo(a: f64, b: f64, floored: bool) -> f64 {
     if r == 0.0 {
         // mod(): the range starts at 0⁺ for a positive B, 0⁻ for a
         // negative one.
-        return if b > 0.0 { 0.0 } else { -0.0 };
+        return if b.is_sign_positive() { 0.0 } else { -0.0 };
     }
-    if (r < 0.0) != (b < 0.0) { r + b } else { r }
+    if r.is_sign_negative() != b.is_sign_negative() {
+        r + b
+    } else {
+        r
+    }
 }
 
 /// `pow(a, b)` (#exponent-infinities): IEEE `pow` except that NaN is infectious and
@@ -976,6 +984,10 @@ mod tests {
     fn round_edges() {
         use Strategy::*;
         same(round(Nearest, NAN, 1.0), NAN);
+        same(round(Up, NAN, INF), NAN);
+        same(round(Up, 6.1, 2.0), 8.0);
+        same(round(Down, 7.9, 2.0), 6.0);
+        same(round(ToZero, -7.9, 2.0), -6.0);
         same(round(Nearest, 1.0, NAN), NAN);
         same(round(Nearest, 1.0, 0.0), NAN);
         same(round(Nearest, INF, INF), NAN);
@@ -1028,6 +1040,10 @@ mod tests {
         same(modulo(1.0, 0.0, false), NAN);
         same(modulo(INF, 1.0, false), NAN);
         same(modulo(-INF, 1.0, true), NAN);
+        same(modulo(INF, INF, true), NAN);
+        same(modulo(INF, -INF, false), NAN);
+        same(modulo(NAN, INF, true), NAN);
+        same(modulo(NAN, INF, false), NAN);
         // B infinite: A, except mod() of oppositely signed A and B
         // (zeros included).
         same(modulo(1.0, INF, true), 1.0);
@@ -1079,6 +1095,11 @@ mod tests {
         same(log(-8.0, Some(2.0)), NAN);
         same(log(NAN, Some(2.0)), NAN);
         same(log(8.0, Some(NAN)), NAN);
+        same(log(0.0, Some(NAN)), NAN);
+        same(log(-0.0, Some(-2.0)), NAN);
+        same(log(-INF, Some(2.0)), NAN);
+        // A base of 0: ln 8 / −∞.
+        same(log(8.0, Some(0.0)), -0.0);
         // The fixed answers hold for a base below 1 too.
         same(log(0.0, Some(0.5)), -INF);
         same(log(-0.0, None), -INF);
@@ -1092,22 +1113,18 @@ mod tests {
         same(sin(-0.0), -0.0);
         same(sin(0.0), 0.0);
         same(sin(std::f64::consts::FRAC_PI_2), 1.0);
-        // tan(): the asymptotes are exact in degrees, grads and turns.
+        // tan(): the asymptotes are exact in degrees.
         same(tan(90.0, dim("deg")), INF);
         same(tan(450.0, dim("deg")), INF);
         same(tan(-90.0, dim("deg")), -INF);
+        same(tan(-270.0, dim("deg")), INF);
+        same(tan(180.0, dim("deg")), (std::f64::consts::PI).tan());
         same(tan(270.0, dim("deg")), -INF);
-        same(tan(100.0, dim("grad")), INF);
-        same(tan(0.25, dim("turn")), INF);
-        same(tan(0.75, dim("turn")), -INF);
         // Not in radians (not exactly representable), nor for a number.
-        assert!(tan(std::f64::consts::FRAC_PI_2, dim("rad")).is_finite());
         assert!(tan(std::f64::consts::FRAC_PI_2, CalcUnit::Number).is_finite());
         same(tan(-0.0, dim("deg")), -0.0);
         same(tan(INF, dim("deg")), NAN);
         assert!((tan(45.0, dim("deg")) - 1.0).abs() < 1e-15);
-        assert!((tan(50.0, dim("grad")) - 1.0).abs() < 1e-15);
-        assert!((tan(1.0, dim("rad")) - 1f64.tan()).abs() < 1e-15);
         same(tan(1.0, CalcUnit::Number), 1f64.tan());
     }
 
