@@ -281,7 +281,9 @@ fn never_early(what: &str) {
 /// each of its routes, and run `f` with its name; then put the boot
 /// choice back.
 fn each_source(f: impl Fn(&str, Events)) -> u32 {
-    assert!(get().unwrap().events.is_some(), "timer events on QEMU");
+    // The watchdog may have moved events off the boot choice (TSC-deadline
+    // mode, when the TSC proved unstable): put back what was in use.
+    let was = super::events().expect("timer events on QEMU");
     let mut n = 0;
     for (e, only, what) in [
         (Events::TscDeadline, 0, "tsc-deadline"),
@@ -312,15 +314,14 @@ fn each_source(f: impl Fn(&str, Events)) -> u32 {
             Err(why) => crate::println!("ktest: {what}: not on this machine ({why})"),
         }
     }
-    restore_boot_choice();
+    restore(was);
     n
 }
 
-/// Events back to the boot choice, the HPET on its boot route, and
-/// whatever else the tests set up given back.
-fn restore_boot_choice() {
+/// Events back to `was` (what was in use before the test), the HPET on
+/// its boot route, and whatever else the tests set up given back.
+fn restore(was: Events) {
     let t = get().unwrap();
-    let was = t.events.expect("timer events on QEMU");
     hpet::ONLY.store(
         t.hpet
             .map_or(0, |(_, named, _)| hpet::only_bit(named.route)),
@@ -392,9 +393,12 @@ ktest!(pit_reaches_long_deadlines_in_pieces, {
     if no_lapic() {
         return;
     }
+    // What is in use, which the watchdog may have moved off the boot
+    // choice.
+    let was = super::events().unwrap();
     if let Err(why) = force_events(Events::PitOneShot) {
         crate::println!("ktest: no PIT events here ({why})");
-        restore_boot_choice();
+        restore(was);
         return;
     }
     set_hook(Some(hook));
@@ -418,7 +422,7 @@ ktest!(pit_reaches_long_deadlines_in_pieces, {
     set_hook(None);
     let pieces = super::pieces() - p0;
     let (_, early1) = fires();
-    restore_boot_choice();
+    restore(was);
     assert_eq!(early1, early0, "the PIT fired before it was armed for");
     // 60 ms is two armings (one piece), 150 ms at least three (two).
     assert!(pieces >= 3, "only {pieces} armings in pieces");
@@ -433,8 +437,9 @@ ktest!(fallbacks_given_back, {
     }
     let t = get().unwrap();
     let a = ARMED.lock();
-    assert_eq!(a.hpet.is_some(), t.events == Some(Events::HpetOneShot));
-    assert_eq!(a.pit, t.events == Some(Events::PitOneShot));
+    let now = events_now();
+    assert_eq!(a.hpet.is_some(), now == Some(Events::HpetOneShot));
+    assert_eq!(a.pit, now == Some(Events::PitOneShot));
     assert_eq!(a.rates.hpet.is_some(), a.hpet.is_some());
     assert_eq!(a.rates.pit.is_some(), a.pit);
     drop(a);

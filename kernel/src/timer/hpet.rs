@@ -467,7 +467,7 @@ fn measure(h: &'static Hpet, against: Counter<'static>) -> Result<Estimate, Stri
         against,
         Counter::Hpet(h),
         super::LAPIC_GOAL_PPB,
-        super::LAPIC_WINDOW_NS,
+        super::FALLBACK_WINDOW_NS,
     )
     .map_err(|e| format!("could not measure the HPET: {e}"))
 }
