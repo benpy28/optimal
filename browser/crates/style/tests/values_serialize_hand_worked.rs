@@ -188,6 +188,23 @@ fn math_functions() {
     is("opacity", "cos(0.5turn)", "calc(-1)");
     is("transform", "rotate(atan2(1, 1))", "rotate(calc(45deg))");
     is("transform", "rotate(acos(2))", "rotate(calc(NaN * 1deg))");
+    // Negating a sum negates its terms: 1px - 1em - 2px.
+    is("margin-top", "calc(1px - (1em + 2px))", "calc(-1em - 1px)");
+    // Unit algebra: px * px / px is px; px * px / px / px is a number.
+    is("width", "calc(6px * 2px / 4px)", "calc(3px)");
+    is("opacity", "calc(2px * 3px / 1px / 1px)", "calc(6)");
+    // Numbers multiply into one, wherever they stand.
+    is("width", "calc(2 * 1em * 3)", "calc(6em)");
+    is("width", "calc(1em * 2 / 1px * 1px)", "calc(2em)");
+    // sin() in other angle units; log() base 1 is NaN, and log(0) is −∞
+    // even for a base below 1.
+    is("opacity", "sin(30deg)", "calc(0.5)");
+    is("opacity", "sin(100grad)", "calc(1)");
+    is("opacity", "log(8, 1)", "calc(NaN)");
+    is("opacity", "log(0, 0.5)", "calc(-infinity)");
+    // sign() of zero is that zero; a literal -0 is 0⁺.
+    is("opacity", "sign(0)", "calc(0)");
+    is("opacity", "sign(-0)", "calc(0)");
     // Sign-related.
     is("opacity", "abs(-2)", "calc(2)");
     is("opacity", "sign(-5)", "calc(-1)");
@@ -368,6 +385,12 @@ fn shorter_forms() {
         "background-image",
         "linear-gradient(180deg, red, blue)",
         "linear-gradient(red, blue)",
+    );
+    // Only 180deg is the default direction.
+    is(
+        "background-image",
+        "linear-gradient(10deg, red, blue)",
+        "linear-gradient(10deg, red, blue)",
     );
     // The interpolation method stays; a corner is not `to bottom`.
     is(

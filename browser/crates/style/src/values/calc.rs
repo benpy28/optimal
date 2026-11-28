@@ -349,7 +349,8 @@ fn known(unit: CalcUnit, ctx: Context) -> bool {
 pub fn simplify(root: Calc, ctx: Context) -> Calc {
     match root {
         Calc::Value(v, CalcUnit::Dim(u)) => match (u.factor, canonical(u.base)) {
-            (Some(f), Some(c)) if c.name != u.name => Calc::Value(v * f, CalcUnit::Dim(c)),
+            // The canonical unit's factor is 1, so it converts to itself.
+            (Some(f), Some(c)) => Calc::Value(v * f, CalcUnit::Dim(c)),
             _ => Calc::Value(v, CalcUnit::Dim(u)),
         },
         Calc::Value(..) | Calc::None => root,
@@ -418,31 +419,21 @@ pub fn simplify(root: Calc, ctx: Context) -> Calc {
 
 /// Steps 9.2 to 9.5 of the simplification, on flattened factors.
 fn simplify_product(flat: Vec<Calc>) -> Calc {
-    let numbers = flat
-        .iter()
-        .filter(|f| matches!(f, Calc::Value(_, CalcUnit::Number)))
-        .count();
-    let mut factors = if numbers > 1 {
-        let mut product = 1.0;
-        let mut rest = Vec::new();
-        let mut at = None;
-        for f in flat {
-            match f {
-                Calc::Value(v, CalcUnit::Number) => {
-                    product *= v;
-                    at.get_or_insert(rest.len());
-                }
-                f => rest.push(f),
-            }
-        }
-        rest.insert(
-            at.expect("numbers were seen"),
-            Calc::Value(product, CalcUnit::Number),
-        );
-        rest
-    } else {
-        flat
-    };
+    // 9.2: the numbers multiplied into one, where the first of them was
+    // (one number is its own product).
+    let is_number = |f: &Calc| matches!(f, Calc::Value(_, CalcUnit::Number));
+    let mut factors = flat;
+    if let Some(at) = factors.iter().position(is_number) {
+        let product = factors
+            .iter()
+            .filter_map(|f| match f {
+                Calc::Value(v, CalcUnit::Number) => Some(*v),
+                _ => None,
+            })
+            .product();
+        factors.retain(|f| !is_number(f));
+        factors.insert(at, Calc::Value(product, CalcUnit::Number));
+    }
     // 9.3: a number times a sum of numeric values.
     if let [a, b] = factors.as_slice() {
         let (n, sum) = match (a, b) {
@@ -648,20 +639,7 @@ fn evaluate(f: MathFn, children: &[Calc], ctx: Context) -> Option<Calc> {
             };
             (r, unit)
         }
-        MathFn::Log => {
-            let a = v(0);
-            let r = if vals.len() == 2 {
-                let b = v(1);
-                if b == 1.0 || b < 0.0 {
-                    f64::NAN
-                } else {
-                    a.ln() / b.ln()
-                }
-            } else {
-                a.ln()
-            };
-            (r, number)
-        }
+        MathFn::Log => (log(v(0), vals.get(1).map(|_| v(1))), number),
         MathFn::Exp => (v(0).exp(), number),
         MathFn::Abs => (v(0).abs(), unit),
         MathFn::Sign => {
@@ -675,6 +653,28 @@ fn evaluate(f: MathFn, children: &[Calc], ctx: Context) -> Option<Calc> {
         }
     };
     Some(Calc::Value(value, unit))
+}
+
+/// `log(a, b)` (#exponent-infinities): NaN for a base of 1 or a negative
+/// one, or a negative `a`; then −∞ for a zero `a`, 0⁺ for 1 and +∞ for
+/// +∞, whatever the base. (Dividing logarithms would give the opposite
+/// signs for a base below 1: `ln 0 / ln 0.5` is +∞.) The base defaults to
+/// e.
+fn log(a: f64, b: Option<f64>) -> f64 {
+    let b = b.unwrap_or(std::f64::consts::E);
+    if a.is_nan() || b.is_nan() || b == 1.0 || b < 0.0 || a < 0.0 {
+        return f64::NAN;
+    }
+    if a == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if a == 1.0 {
+        return 0.0;
+    }
+    if a == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    a.ln() / b.ln()
 }
 
 /// `sin()`, keeping 0⁻ (#trig-infinities).
@@ -816,7 +816,7 @@ fn canonical_of(u: CalcUnit) -> CalcUnit {
 fn special(v: f64) -> &'static str {
     if v.is_nan() {
         "NaN"
-    } else if v > 0.0 {
+    } else if v.is_sign_positive() {
         "infinity"
     } else {
         "-infinity"
@@ -946,4 +946,179 @@ fn sort(nodes: &[Calc]) -> Vec<&Calc> {
     ret.extend(dims);
     ret.extend(rest);
     ret
+}
+
+#[cfg(test)]
+mod tests {
+    //! The IEEE edges, worked from css-values-4 #calc-ieee,
+    //! #round-infinities, #trig-infinities and #exponent-infinities. Signed
+    //! zeros don't show in a serialization, so they are checked here.
+
+    use super::*;
+
+    /// The same double, NaN equal to NaN and 0⁺ unequal to 0⁻.
+    #[track_caller]
+    fn same(got: f64, want: f64) {
+        assert!(
+            got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+            "got {got:?}, want {want:?}"
+        );
+    }
+
+    fn dim(name: &str) -> CalcUnit {
+        CalcUnit::Dim(unit_of(name).expect("a unit"))
+    }
+
+    const INF: f64 = f64::INFINITY;
+    const NAN: f64 = f64::NAN;
+
+    #[test]
+    fn round_edges() {
+        use Strategy::*;
+        same(round(Nearest, NAN, 1.0), NAN);
+        same(round(Nearest, 1.0, NAN), NAN);
+        same(round(Nearest, 1.0, 0.0), NAN);
+        same(round(Nearest, INF, INF), NAN);
+        same(round(Nearest, INF, -INF), NAN);
+        same(round(Up, INF, 1.0), INF);
+        same(round(Down, -INF, 1.0), -INF);
+        // A finite, B infinite: by strategy and the sign of A.
+        same(round(Nearest, 1.0, INF), 0.0);
+        same(round(Nearest, -1.0, INF), -0.0);
+        same(round(ToZero, 1.0, INF), 0.0);
+        same(round(ToZero, -1.0, INF), -0.0);
+        same(round(Up, 1.0, INF), INF);
+        same(round(Up, 0.0, INF), 0.0);
+        same(round(Up, -0.0, INF), -0.0);
+        same(round(Up, -1.0, INF), -0.0);
+        same(round(Down, -1.0, INF), -INF);
+        same(round(Down, -0.0, INF), -0.0);
+        same(round(Down, 0.0, INF), 0.0);
+        same(round(Down, 1.0, INF), 0.0);
+        // Finite: B's sign doesn't matter; a tie goes to the upper B.
+        same(round(Nearest, 7.0, 2.0), 8.0);
+        same(round(Nearest, 7.0, -2.0), 8.0);
+        same(round(Nearest, 6.9, 2.0), 6.0);
+        same(round(Nearest, 7.1, 2.0), 8.0);
+        same(round(Nearest, -7.0, 2.0), -6.0);
+        same(round(Nearest, -7.1, 2.0), -8.0);
+        same(round(Up, 7.0, 2.0), 8.0);
+        same(round(Up, -7.0, 2.0), -6.0);
+        same(round(Down, 7.0, 2.0), 6.0);
+        same(round(Down, -7.0, 2.0), -8.0);
+        same(round(ToZero, 7.0, 2.0), 6.0);
+        same(round(ToZero, -7.0, 2.0), -6.0);
+        // Already a multiple: A itself.
+        same(round(Up, 6.0, 2.0), 6.0);
+        same(round(Up, -0.0, 2.0), -0.0);
+        // A zero lower B is 0⁺, a zero upper B is 0⁻.
+        same(round(Down, 0.5, 1.0), 0.0);
+        same(round(Up, -0.5, 1.0), -0.0);
+        same(round(Nearest, -0.4, 1.0), -0.0);
+        same(round(Nearest, 0.4, 1.0), 0.0);
+        same(round(ToZero, -0.5, 1.0), -0.0);
+        same(round(ToZero, 0.5, 1.0), 0.0);
+    }
+
+    #[test]
+    fn modulo_edges() {
+        same(modulo(NAN, 1.0, true), NAN);
+        same(modulo(1.0, NAN, true), NAN);
+        same(modulo(1.0, 0.0, true), NAN);
+        same(modulo(1.0, 0.0, false), NAN);
+        same(modulo(INF, 1.0, false), NAN);
+        same(modulo(-INF, 1.0, true), NAN);
+        // B infinite: A, except mod() of oppositely signed A and B
+        // (zeros included).
+        same(modulo(1.0, INF, true), 1.0);
+        same(modulo(-1.0, -INF, true), -1.0);
+        same(modulo(-1.0, INF, true), NAN);
+        same(modulo(1.0, -INF, true), NAN);
+        same(modulo(-0.0, INF, true), NAN);
+        same(modulo(0.0, -INF, true), NAN);
+        same(modulo(0.0, INF, true), 0.0);
+        same(modulo(-1.0, INF, false), -1.0);
+        same(modulo(1.0, -INF, false), 1.0);
+        // mod() takes B's sign, rem() A's.
+        same(modulo(7.0, 2.0, true), 1.0);
+        same(modulo(-7.0, 2.0, true), 1.0);
+        same(modulo(7.0, -2.0, true), -1.0);
+        same(modulo(-7.0, -2.0, true), -1.0);
+        same(modulo(7.0, 2.0, false), 1.0);
+        same(modulo(-7.0, 2.0, false), -1.0);
+        same(modulo(7.0, -2.0, false), 1.0);
+        // A zero result: 0⁺ for a positive B, 0⁻ for a negative one (mod),
+        // A's sign (rem).
+        same(modulo(4.0, 2.0, true), 0.0);
+        same(modulo(-4.0, 2.0, true), 0.0);
+        same(modulo(4.0, -2.0, true), -0.0);
+        same(modulo(-4.0, 2.0, false), -0.0);
+        same(modulo(4.0, -2.0, false), 0.0);
+    }
+
+    #[test]
+    fn pow_and_log_edges() {
+        // NaN is infectious, even where IEEE pow gives 1.
+        same(pow(NAN, 0.0), NAN);
+        same(pow(1.0, NAN), NAN);
+        same(pow(1.0, INF), NAN);
+        same(pow(-1.0, -INF), NAN);
+        same(pow(2.0, INF), INF);
+        same(pow(0.5, INF), 0.0);
+        same(pow(2.0, 3.0), 8.0);
+        same(pow(-8.0, 1.0 / 3.0), NAN);
+        same(pow(-0.0, 3.0), -0.0);
+        same(pow(-0.0, -3.0), -INF);
+        same(pow(-INF, -3.0), -0.0);
+        same(pow(5.0, 0.0), 1.0);
+
+        same(log(8.0, Some(2.0)), 3.0);
+        same(log(1.0, None), 0.0);
+        same(log(8.0, Some(1.0)), NAN);
+        same(log(8.0, Some(-2.0)), NAN);
+        same(log(-8.0, Some(2.0)), NAN);
+        same(log(NAN, Some(2.0)), NAN);
+        same(log(8.0, Some(NAN)), NAN);
+        // The fixed answers hold for a base below 1 too.
+        same(log(0.0, Some(0.5)), -INF);
+        same(log(-0.0, None), -INF);
+        same(log(1.0, Some(0.5)), 0.0);
+        same(log(INF, Some(0.5)), INF);
+        same(log(0.25, Some(0.5)), 2.0);
+    }
+
+    #[test]
+    fn trig_edges() {
+        same(sin(-0.0), -0.0);
+        same(sin(0.0), 0.0);
+        same(sin(std::f64::consts::FRAC_PI_2), 1.0);
+        // tan(): the asymptotes are exact in degrees, grads and turns.
+        same(tan(90.0, dim("deg")), INF);
+        same(tan(450.0, dim("deg")), INF);
+        same(tan(-90.0, dim("deg")), -INF);
+        same(tan(270.0, dim("deg")), -INF);
+        same(tan(100.0, dim("grad")), INF);
+        same(tan(0.25, dim("turn")), INF);
+        same(tan(0.75, dim("turn")), -INF);
+        // Not in radians (not exactly representable), nor for a number.
+        assert!(tan(std::f64::consts::FRAC_PI_2, dim("rad")).is_finite());
+        assert!(tan(std::f64::consts::FRAC_PI_2, CalcUnit::Number).is_finite());
+        same(tan(-0.0, dim("deg")), -0.0);
+        same(tan(INF, dim("deg")), NAN);
+        assert!((tan(45.0, dim("deg")) - 1.0).abs() < 1e-15);
+        assert!((tan(50.0, dim("grad")) - 1.0).abs() < 1e-15);
+        assert!((tan(1.0, dim("rad")) - 1f64.tan()).abs() < 1e-15);
+        same(tan(1.0, CalcUnit::Number), 1f64.tan());
+    }
+
+    #[test]
+    fn serialization_helpers() {
+        assert_eq!(special(NAN), "NaN");
+        assert_eq!(special(INF), "infinity");
+        assert_eq!(special(-INF), "-infinity");
+        assert_eq!(strip("(a)".to_string()), "a");
+        assert_eq!(strip("(a".to_string()), "(a");
+        assert_eq!(strip("a)".to_string()), "a)");
+        assert_eq!(strip("a".to_string()), "a");
+    }
 }
