@@ -63,7 +63,6 @@ fn keyword(s: &Specified) -> Option<&'static str> {
     match &s.kind {
         SpecKind::Keyword(k) => Some(k),
         SpecKind::Inner(inner) | SpecKind::Alternative(_, inner) => keyword(inner),
-        SpecKind::List(c) if c.len() == 1 => keyword(&c[0].1),
         _ => None,
     }
 }
@@ -78,12 +77,12 @@ fn keywords(s: &Specified, out: &mut Vec<&'static str>) {
     }
 }
 
-/// The leaves of a value (component values, commas excluded), in order.
+/// The leaves of a value, in order. (The values it is asked about hold
+/// no grammar commas.)
 fn leaves<'s>(s: &'s Specified, out: &mut Vec<&'s Specified>) {
     match &s.kind {
         SpecKind::Inner(inner) | SpecKind::Alternative(_, inner) => leaves(inner, out),
         SpecKind::List(c) => c.iter().for_each(|(_, c)| leaves(c, out)),
-        SpecKind::Comma => {}
         _ => out.push(s),
     }
 }
@@ -306,6 +305,10 @@ fn linear_gradient(s: &Specified, g: &Compiled) -> Vec<String> {
             groups.last_mut().expect("a group").push(t);
         }
     }
+    // The grammar's commas are in the tree even where what they separate
+    // is omitted (a hint, or the whole repeated part), so some groups are
+    // empty.
+    groups.retain(|g| !g.is_empty());
     if groups[0].len() == 2 && groups[0][1] == "0%" {
         groups[0].pop();
     }
@@ -318,7 +321,7 @@ fn linear_gradient(s: &Specified, g: &Compiled) -> Vec<String> {
         out.push(",".to_string());
     }
     for (i, group) in groups.into_iter().enumerate() {
-        if i > 0 {
+        if i != 0 {
             out.push(",".to_string());
         }
         out.extend(group);

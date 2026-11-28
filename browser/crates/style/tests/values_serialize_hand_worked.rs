@@ -231,6 +231,62 @@ fn colors() {
     // hwb(): whiteness + blackness >= 100% is the gray w / (w + b).
     is("color", "hwb(0 0% 0%)", "rgb(255, 0, 0)");
     is("color", "hwb(0 60% 60%)", "rgb(128, 128, 128)");
+    // Hue in turns: 0.5turn is 180deg, cyan.
+    is("color", "hsl(0.5turn 100% 50%)", "rgb(0, 255, 255)");
+    // L above 50%: a = S * min(L, 1 - L) = 0.25; green L + a = 1, red and
+    // blue L - a = 0.5, 127.5 rounds to 128.
+    is("color", "hsl(120 100% 75%)", "rgb(128, 255, 128)");
+    // Not resolvable yet (sign() of a relative length): the modern
+    // syntax. Literals become numbers clamped as when resolved (sRGB to
+    // [0, 255], percentages of 255; hsl() saturation to at least 0, the
+    // only hsl() clamp css-color-4 makes); a math function that resolved
+    // to a value loses its calc() ("for historical reasons"); the hue is
+    // normalized.
+    is(
+        "color",
+        "rgb(calc(10) sign(1em - 1px) 300)",
+        "rgb(10 sign(1em - 1px) 255)",
+    );
+    is(
+        "color",
+        "rgb(50% sign(1em - 1px) -5%)",
+        "rgb(127.5 sign(1em - 1px) 0)",
+    );
+    is(
+        "color",
+        "hsl(400 calc(10% * sign(1em - 1px)) -5%)",
+        "hsl(40 calc(10% * sign(1em - 1px)) -5)",
+    );
+    is(
+        "color",
+        "hsl(400 -5% calc(10% * sign(1em - 1px)))",
+        "hsl(40 0 calc(10% * sign(1em - 1px)))",
+    );
+    is(
+        "color",
+        "rgb(1 sign(1em - 1px) 3 / calc(0.5))",
+        "rgb(1 sign(1em - 1px) 3 / 0.5)",
+    );
+    is(
+        "color",
+        "rgb(1 sign(1em - 1px) 3 / calc(1))",
+        "rgb(1 sign(1em - 1px) 3)",
+    );
+    is(
+        "color",
+        "rgb(1 sign(1em - 1px) 3 / sign(1em - 1px))",
+        "rgb(1 sign(1em - 1px) 3 / sign(1em - 1px))",
+    );
+    // `none` with an unresolved component: still the modern syntax, the
+    // none kept.
+    is(
+        "color",
+        "rgb(none calc(10 * sign(1em - 1px)) 0)",
+        "rgb(none calc(10 * sign(1em - 1px)) 0)",
+    );
+    // `none` with the rest resolved: hsl() saturation floored, hwb() not.
+    is("color", "hsl(none -10% 50%)", "hsl(none 0% 50%)");
+    is("color", "hwb(none -10% 50%)", "hwb(none -10% 50%)");
     // A missing component keeps the modern form.
     is("color", "rgb(none 0 0)", "color(srgb none 0 0)");
     // lab(): L by 100, a and b by 125; L clamped at 0.

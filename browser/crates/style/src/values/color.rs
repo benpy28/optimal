@@ -46,9 +46,9 @@
 use optimal_css::{ComponentValue, Kind, Token, Values};
 
 use super::calc::{self, Calc, CalcUnit, MathValue};
-use super::math::{Context, is_math_function};
+use super::math::Context;
 use super::serialize::number;
-use super::types::{DEPRECATED_SYSTEM_COLORS, NAMED_COLORS, SYSTEM_COLORS, unit_of};
+use super::types::unit_of;
 
 /// A specified color.
 #[derive(Clone, Debug, PartialEq)]
@@ -128,9 +128,11 @@ impl Arg {
     }
 }
 
-/// Reads one argument component value; `ctx` is its slot's calculation
-/// context.
-fn arg(v: ComponentValue<'_, '_>, ctx: Context) -> Arg {
+/// Reads one argument component value. A math function is simplified in
+/// the context `Percent`: no color slot resolves a percentage against
+/// another type, and `Percent` and `NoPercent` simplify alike (a hue slot
+/// holds no percentage to tell them apart).
+fn arg(v: ComponentValue<'_, '_>) -> Arg {
     match v.kind() {
         Kind::Token(Token::Ident(_)) => Arg::None,
         Kind::Token(Token::Number(n)) => Arg::Number(n.value),
@@ -139,9 +141,7 @@ fn arg(v: ComponentValue<'_, '_>, ctx: Context) -> Arg {
             let u = unit_of(unit).expect("a valid angle unit");
             Arg::Angle(n.value * u.factor.expect("angles have fixed sizes"))
         }
-        Kind::Function(name, args) if is_math_function(name) => {
-            Arg::Math(calc::parse(name, args, ctx))
-        }
+        Kind::Function(name, args) => Arg::Math(calc::parse(name, args, Context::Percent)),
         _ => unreachable!("a valid color argument"),
     }
 }
@@ -196,17 +196,9 @@ fn byte(v: f64) -> u8 {
 /// A color function.
 fn function(name: &str, args: Values<'_, '_>) -> Color {
     let vals = items(args);
-    let percent = Context::Percent;
-    let hue = Context::NoPercent;
     match name {
         "rgb" | "rgba" | "hsl" | "hsla" | "hwb" => {
-            let polar = !name.starts_with("rgb");
-            let ctx = |i: usize| if polar && i == 0 { hue } else { percent };
-            let a: Vec<Arg> = vals
-                .iter()
-                .enumerate()
-                .map(|(i, v)| arg(*v, ctx(i)))
-                .collect();
+            let a: Vec<Arg> = vals.iter().map(|v| arg(*v)).collect();
             let base: &'static str = match &name[..3] {
                 "rgb" => "rgb",
                 "hsl" => "hsl",
@@ -215,13 +207,7 @@ fn function(name: &str, args: Values<'_, '_>) -> Color {
             srgb(base, &a)
         }
         "lab" | "lch" | "oklab" | "oklch" => {
-            let polar = name.ends_with("ch");
-            let ctx = |i: usize| if polar && i == 2 { hue } else { percent };
-            let a: Vec<Arg> = vals
-                .iter()
-                .enumerate()
-                .map(|(i, v)| arg(*v, ctx(i)))
-                .collect();
+            let a: Vec<Arg> = vals.iter().map(|v| arg(*v)).collect();
             let name: &'static str = match name {
                 "lab" => "lab",
                 "lch" => "lch",
@@ -236,7 +222,7 @@ fn function(name: &str, args: Values<'_, '_>) -> Color {
                 Kind::Token(Token::Ident(id)) => id.to_ascii_lowercase(),
                 _ => unreachable!("a color space"),
             };
-            let a: Vec<Arg> = vals[1..].iter().map(|v| arg(*v, percent)).collect();
+            let a: Vec<Arg> = vals[1..].iter().map(|v| arg(*v)).collect();
             let channel = |a: &Arg| match a {
                 Arg::Percent(p) => Channel::Number(p / 100.0),
                 a => literal(a),
@@ -535,20 +521,4 @@ fn channel(c: &Channel, out: &mut String) {
         }
         Channel::Math(m) => out.push_str(&calc::serialize(m)),
     }
-}
-
-/// Whether `name` (any case) is a system color or a deprecated one.
-pub fn is_system_color(name: &str) -> bool {
-    SYSTEM_COLORS.iter().any(|n| n.eq_ignore_ascii_case(name))
-        || DEPRECATED_SYSTEM_COLORS
-            .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case(name))
-}
-
-/// The sRGB value of a named color.
-pub fn named(name: &str) -> Option<[u8; 3]> {
-    NAMED_COLORS
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|&(_, rgb)| rgb)
 }
