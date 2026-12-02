@@ -118,16 +118,15 @@ these requests:
 - Stack size, HHDM, paging mode (4 or 5 levels), entry point and memory map.
 - Framebuffer, modules, RSDP, SMBIOS, EFI system table, EFI memory map, TPM
   event log, date at boot, bootloader performance, TSC frequency, entropy,
-  and keep IOMMU.
-
-The MP request is planned.
+  keep IOMMU, and MP (see "Multiprocessor start" below).
 
 **Memory protection beyond the spec:**
 
 - No page is ever both writable and executable.
 - The HHDM is non-executable.
 - The only executable page outside the kernel is one read-only handoff page
-  at `kernel_virt_base - 4 KiB`, which the trampoline leaves through.
+  at `kernel_virt_base - 4 KiB`, which the trampoline leaves through and
+  where the parked APs wait.
 
 **KASLR:**
 
@@ -207,6 +206,90 @@ APIC is not available, and the loader leaves it alone.
   Limine v11.4.1 leaves it disabled (SVR `0xF`). Revision 5 requires it
   enabled with SVR `0x1FF`, so the `quirk-apic-off` case runs under Optimal
   Boot only.
+
+## BIOS stage (part 1 done: up to a verified, loaded kernel)
+
+`bios/` is Optimal Boot for machines without UEFI (boot tier B4 in
+boot.md). Part 1 runs everything up to the handoff, which it refuses with
+`the BIOS stage cannot hand over to the kernel yet`. Part 2 is the handoff
+(page tables, responses, machine state, the jump), shared with the UEFI
+loader rather than copied. Until then BIOS machines keep booting with
+Limine.
+
+**Stage 1** (`bios/src/stage1.s`) is the 440 bytes of MBR code. It needs
+the INT 13h extensions, loads stage 2 to 0x8000 in 32 KiB requests (3 tries
+each, with a drive reset between), checks the `OBSTAGE2` magic and jumps
+to it. The installer records stage 2's LBA (offset 0x1A8) and sector count
+(0x1B0). Any failure prints `OPTIMAL-BOOT: FATAL: stage 1: ...` and calls
+INT 18h, so the BIOS tries the next boot device.
+
+**Stage 2** (`bios/src/stage2.s`, then Rust) enables A20 (BIOS call, then
+port 0x92, each checked by a wrap-around test), refuses CPUs without long
+mode, and enters long mode on an identity map of the first 4 GiB. Rust
+replaces that with tables that also map every E820 range above 4 GiB, so
+files can be loaded anywhere. BIOS services are reached through a thunk
+that drops to real mode, runs `INT n` with interrupts on, and comes back.
+A long-mode IDT turns any CPU exception into a fatal message instead of a
+reset.
+
+Memory below 1 MiB while it runs:
+
+| Range | Use |
+|---|---|
+| 0x00000-0x004FF | IVT and BIOS data area (never written) |
+| 0x00500-0x00FFF | variables shared with real mode |
+| 0x01000-0x07BFF | real-mode stack |
+| 0x07C00-0x07DFF | stage 1 |
+| 0x08000-0x6FFFF | stage 2 and its .bss (the linker script enforces the limit) |
+| 0x70000-0x7FFFF | disk bounce buffer (refused if the EBDA reaches it) |
+
+**What it checks, in order:**
+
+1. Stage 2's own CRC-32 against the installer's header, before anything
+   writes to it. This catches a damaged or half-written install. It is not
+   a security check: on BIOS nothing verifies stage 2, and that is what B4
+   means. (The GDT's accessed bits are preset, so the CPU never changes
+   the bytes under the check.)
+2. The E820 map, converted by `core/src/e820.rs`: disabled entries (ACPI
+   3.0 attribute bit 0 clear) are ignored, non-volatile and unknown types
+   are reserved, type 5 is bad memory, usable RAM is rounded inwards to
+   whole pages and everything else outwards, and overlaps go to the most
+   conservative type through the same `memmap::build` the UEFI loader
+   uses. Fuzzed against a byte-exact reference: a page is reported usable
+   only if every byte of it is usable in every entry that touches it.
+3. The boot volume. The installer records it in stage 2's header: a GPT
+   unique partition GUID, or an MBR partition number, plus its first LBA.
+   GPT headers and entry arrays are CRC checked (`core/src/part.rs`); a bad
+   primary falls back to the backup with a printed warning; both bad, a
+   duplicate GUID, or a partition that moved is a refusal.
+4. The FAT12/16/32 file system (`core/src/fat.rs`, read-only, long names):
+   every BPB field and cluster number is range checked, a directory walk
+   stops at the spec's 65 536 entries, and a file read never follows more
+   clusters than its size needs, so a looped chain cannot hang the boot.
+5. From here as on UEFI: the config signature, strict parsing, the menu,
+   each file's SHA-512, then the ELF, KASLR and the Limine requests, with
+   the same core code.
+
+Not measured: the BIOS stage does not use the TPM yet (TCG BIOS INT 1Ah is
+a later part), and says so. Not supported yet: 4 KiB-sector disks (the
+installer refuses them), CD/DVD (El Torito), logical MBR partitions, and
+`timeout` countdowns timed by anything but INT 15h AH=86h.
+
+**Installer** (`install/`): `optimal-boot-install bios --image <ELF>
+--disk <path> --partition <N>`. Stage 2 goes into the GPT BIOS boot
+partition (exactly one required) or the MBR gap before the first
+partition. Only bytes 0-439 of sector 0 are written, so the disk signature
+and partition table are never touched. Everything is checked before
+anything is written, and every write is read back.
+
+**Tests:** `scripts/bios-case.sh` boots the stage under SeaBIOS: GPT and
+MBR disks with FAT12, FAT16 and FAT32; PIIX IDE, AHCI, virtio-blk, NVMe,
+USB and SCSI; 128 MiB and 6 GiB (files above 4 GiB); KASLR off; the menu;
+and ten damage cases (tampered kernel, module and config, missing or
+foreign signature, damaged or missing stage 2, stage 1 not installed, a
+damaged primary GPT, both GPTs damaged), each of which must stop with its
+own named error. `scripts/bios-mutants.sh` checks that each of ten
+deliberate breaks of the stage is caught by a case.
 
 ## Planned mechanisms
 
@@ -456,9 +539,60 @@ ours and under Limine. `ob-boot-volume` checks what the kernel is told about
 the volume. These are QEMU's emulated controllers; real hardware is not
 covered yet.
 
-## Not yet: MP, BIOS
+## Multiprocessor start (done)
 
-- The MP request (starting the APs with the same LAPIC, x2APIC and PAT
-  state as the BSP) is next after the device matrix.
-- A BIOS stage comes after that. Until it lands, BIOS machines boot with
-  Limine, which is boot tier B4 in boot.md.
+With the MP request present, the loader starts every enabled processor in
+the MADT and parks it for the kernel, as the Limine protocol describes.
+
+- **Which processors:** enabled MADT entries (types 0 and 9) in table order,
+  each APIC id once. Online-capable ones are left for the OS. In xAPIC mode
+  ids above 254 are left out, because an xAPIC IPI cannot name them. The BSP
+  is always reported; if the MADT does not list it, it comes first with UID
+  `u32::MAX`. The logic is `core::mp::select`, unit tested and fuzzed
+  against a model.
+- **x2APIC:** on when the kernel asks and the CPU has it. If the firmware
+  left it on and the kernel did not ask, it is turned off. If that is
+  impossible (the platform locked it, or an APIC id needs it), the boot is
+  refused before leaving the firmware, as the spec requires. Without the MP
+  request the APIC mode is left as the firmware set it.
+- **Start-up:** one AP at a time after ExitBootServices: INIT, 10 ms,
+  start-up IPI, 200 us, a second start-up IPI if it has not run yet (Intel
+  SDM Vol. 3A 8.4.4.1). That is about 10 ms per AP, so a 64-CPU machine
+  spends about 0.65 s here. The start page is a loader-code page below
+  1 MiB. Its real-mode code goes to long mode on the firmware's page tables
+  (a below-4 GiB copy of the top level if needed). Then Rust code on the AP
+  sets the APIC mode, copies the BSP's MTRRs (SDM 11.11.7.2 and 11.11.8),
+  and from base revision 5 sets up the local APIC exactly as on the BSP.
+  Finally it runs the handoff trampoline with a Block of its own: the final
+  page tables, CR0, CR4, EFER, PAT, its own GDT (a loaded TSS descriptor is
+  marked busy, so it cannot be shared), and the IDTR, LDTR and TR state.
+- **Parking:** the AP ends in a loop in the handoff page. It stores its
+  stack pointer in `reserved` (this tells the BSP it is parked) and waits
+  for `goto_address`. It reloads CR3 before jumping, to drop TLB entries for
+  the identity pages the BSP has removed since. Each AP gets a stack of the
+  requested size in bootloader-reclaimable memory, with a 0 return address,
+  like the BSP. The BSP removes the identity mappings only after every AP
+  has parked.
+- **Failures:** an AP that does not park within 5 s is sent INIT again,
+  which stops it, and is left out of the response. The loader prints how
+  many were left out. If there is no memory below 1 MiB, only the BSP is
+  reported, with a printed warning.
+- **Tests:** the conformance kernel releases each AP in turn and checks
+  its RDI, stack, segments, CR0, CR3, CR4, EFER, PAT, RFLAGS, GDT, IDTR,
+  LDTR and TR (base revision 5 and later), APIC mode and id, LAPIC state,
+  MTRRs and `extra_argument`. It also checks the response against its own
+  reading of the MADT. Cases: `smp` (8 CPUs, base revision 5), `smp-r3`
+  (4 CPUs, base revision 3), and `smp-x2apic` (8 CPUs asking for x2APIC;
+  needs KVM). `quirk-x2apic-mp` has the firmware leave x2APIC on with the
+  MP request not asking for it, so the loader must turn it off (KVM).
+  `quirk-x2apic` and `quirk-apic-off` leave the MP request out, so they
+  still test LAPIC set-up in the firmware's own APIC state. Every other
+  case has one CPU and checks a BSP-only response.
+  All run under ours and under Limine.
+- **Not covered yet:** more than 255 CPUs (x2APIC-only ids), firmware with
+  x2APIC locked, and real hardware.
+
+## Not yet: BIOS
+
+- A BIOS stage is next. Until it lands, BIOS machines boot with Limine,
+  which is boot tier B4 in boot.md.
