@@ -12,7 +12,7 @@
 //!   serializes with `Display` and gives each selector's
 //!   [`Specificity`].
 //!
-//! - [`matches`] and [`query_all`] match a list against an element or a
+//! - [`matches()`] and [`query_all`] match a list against an element or a
 //!   subtree, through the [`Element`] trait (see [`matching`]).
 #![forbid(unsafe_code)]
 
