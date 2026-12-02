@@ -4,6 +4,7 @@
 mod calibrate;
 mod counter;
 mod cpuid;
+mod errata;
 mod freq;
 mod hpet;
 mod lapic;
