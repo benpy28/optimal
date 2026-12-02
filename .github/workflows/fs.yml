@@ -60,3 +60,19 @@ jobs:
           export OFS_SEED=$(( 1000000 * ${{ matrix.shard }} ))
           echo "Base seed $OFS_SEED (replay a failure with OFS_SEED=<seed printed in the failure>)"
           cargo test --tests -- --test-threads 4
+
+  # Kani proofs (#[cfg(kani)] modules in space.rs, chunk.rs, rangeset.rs):
+  # each property is checked for every input in its stated domain, not just
+  # sampled. Kani brings its own pinned nightly; the crate itself still
+  # builds on the toolchain in rust-toolchain.toml.
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Kani proofs
+        run: cargo kani
