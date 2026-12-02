@@ -700,22 +700,31 @@ pub fn events() -> Option<Events> {
     events_now()
 }
 
-/// The state of an HPET or PIT event source, read at an interrupt before
-/// the clock is.
+/// The state of the event source, read at an interrupt before the clock
+/// is.
 enum Seen {
     /// The HPET's main counter, read whole.
     Hpet(u64),
-    /// PIT channel 0's OUT pin.
-    Pit(bool),
+    /// Has the armed count or deadline run out: PIT channel 0's OUT pin
+    /// high, the LAPIC timer's current count 0 (one-shot), or
+    /// IA32_TSC_DEADLINE 0 (cleared when the timer fires, SDM Vol. 3A
+    /// 11.5.4.1).
+    RanOut(bool),
 }
 
 fn seen() -> Option<Seen> {
+    let lapic = || STATE.get().and_then(|t| t.lapic_regs);
     match events_now() {
         Some(Events::HpetOneShot) => time::get()
             .and_then(|t| t.hpet.as_ref())
             .map(|h| Seen::Hpet(h.counter_whole())),
-        Some(Events::PitOneShot) => Some(Seen::Pit(time::pit0_out())),
-        _ => None,
+        Some(Events::PitOneShot) => Some(Seen::RanOut(time::pit0_out())),
+        Some(Events::LapicOneShot) => {
+            lapic().map(|l| Seen::RanOut(l.read(regs::TIMER_CURRENT) == 0))
+        }
+        // IA32_TSC_DEADLINE exists in this mode (set_mode).
+        Some(Events::TscDeadline) => Some(Seen::RanOut(cpu::read_msr(lt::TSC_DEADLINE_MSR) == 0)),
+        None => None,
     }
 }
 
@@ -723,13 +732,14 @@ fn seen() -> Option<Seen> {
 /// 0xF0, the HPET comparator's and ISA IRQ 0's.
 ///
 /// An interrupt before what the hardware was armed for counts as early,
-/// unless the HPET or PIT shows it is not the armed match: an HPET counter
-/// short of the comparator value, or a PIT OUT pin still low. Those are
-/// edges raised before the arming took over (a comparator value the
-/// counter passed, which QEMU fires at once; a replaced value or count
-/// that ran out just before it was replaced, whose edge waits in the
-/// local APIC behind the one being handled), or a 32-bit comparator's
-/// interrupt at the counter's wrap. The source is read before the clock:
+/// unless the source shows it is not the armed match: an HPET counter
+/// short of the comparator value, a PIT OUT pin still low, a LAPIC
+/// one-shot count still running or a TSC deadline still armed. Those are
+/// interrupts raised before the arming took over: a comparator value the
+/// counter passed, which QEMU fires at once; an arming that ran out just
+/// as it was replaced, its interrupt held while the timer's lock was
+/// (interrupts off) or waiting in the local APIC behind the one being
+/// handled; or a 32-bit comparator's interrupt at the counter's wrap. The source is read before the clock:
 /// if the armed value had been reached at the source's read, the clock,
 /// read after, must be at or past what it was armed for, or the arming
 /// was early. This checks the rate bound the arming used, which is what
@@ -747,7 +757,7 @@ pub fn interrupt() {
     }
     let matched = match seen {
         Some(Seen::Hpet(count)) => a.hpet.as_ref().map(|ev| ev.reached(count)),
-        Some(Seen::Pit(out)) => a.pit.then_some(out),
+        Some(Seen::RanOut(out)) => Some(out),
         None => None,
     };
     let before = a.hw.is_some_and(|hw| now < hw);
