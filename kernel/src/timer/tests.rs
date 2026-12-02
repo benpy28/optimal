@@ -425,9 +425,16 @@ fn cancel_and_past(what: &str) {
     set_hook(Some(hook));
     HITS.store(0, Ordering::SeqCst);
     HIT_NS.store(0, Ordering::SeqCst);
-    // Cancelled before it is due: never runs.
+    // Cancelled before it is due: never runs. Interrupts are off from the
+    // arming to the cancel, so a vCPU descheduled past the deadline in
+    // between (a loaded host, loaded-host-smp4) cannot run the hook before
+    // the cancel; an interrupt left pending then finds no deadline.
+    let on = cpu::interrupts_disable();
     arm_at(clock::now_ns() + 5_000_000);
     cancel();
+    if on {
+        cpu::interrupts_enable();
+    }
     assert!(!wait_for_hook(30_000_000), "{what}: a cancelled timer ran");
     // A deadline already past runs at once (well within 100 ms).
     arm_at(0);
