@@ -194,6 +194,43 @@ fn colors_compute() {
         ),
         "rgb(255, 0, 0)"
     );
+    // Other keywords stay (system colors aren't resolved yet), in color
+    // and elsewhere.
+    assert_eq!(
+        value(
+            &ENV,
+            &[
+                &[("color", "red")],
+                &[("color", "canvastext"), ("background-color", "canvas")]
+            ],
+            "color"
+        ),
+        "canvastext"
+    );
+    assert_eq!(
+        value(
+            &ENV,
+            &[&[("color", "red"), ("background-color", "canvas")]],
+            "background-color"
+        ),
+        "canvas"
+    );
+    // currentcolor elsewhere is the element's color, here a keyword, not
+    // the parent's.
+    assert_eq!(
+        value(
+            &ENV,
+            &[
+                &[("color", "red")],
+                &[
+                    ("color", "canvastext"),
+                    ("background-color", "currentcolor")
+                ]
+            ],
+            "background-color"
+        ),
+        "canvastext"
+    );
     // ...and in color itself, the parent's.
     assert_eq!(
         value(
@@ -217,6 +254,11 @@ fn font_size() {
     // css-fonts-4 #absolute-size-mapping: medium 16px, scaling factors.
     assert_eq!(fs("20px", "medium"), "16px");
     assert_eq!(fs("20px", "xx-small"), "9.6px"); // 3/5 × 16
+    assert_eq!(fs("20px", "x-small"), "12px"); // 3/4 × 16
+    assert_eq!(fs("20px", "small"), "14.222222px"); // 8/9 × 16
+    assert_eq!(fs("20px", "large"), "19.2px"); // 6/5 × 16
+    assert_eq!(fs("20px", "x-large"), "24px"); // 3/2 × 16
+    assert_eq!(fs("20px", "xx-large"), "32px"); // 2 × 16
     assert_eq!(fs("20px", "xxx-large"), "48px"); // 3 × 16
     // <relative-size> by the ratio 1.2; math is the parent's size.
     assert_eq!(fs("12px", "larger"), "14.4px");
@@ -316,6 +358,12 @@ fn line_height() {
             "line-height"
         ),
         "30px"
+    );
+    // lh in the root's line-height is the initial one: normal at 16px,
+    // 1.2 × 16 = 19.2px; 2lh = 38.4px.
+    assert_eq!(
+        value(&ENV, &[&[("line-height", "2lh")]], "line-height"),
+        "38.4px"
     );
     // A number inherits as a number, so the child uses its own size:
     // 3 × 7px.

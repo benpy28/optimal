@@ -194,7 +194,9 @@ pub fn compute(g: &Compiled, s: &Specified, c: &Context, percent: Option<f64>) -
             let (v, u) = dimension(*v, *u, c);
             SpecKind::Dimension(v, u)
         }
-        SpecKind::Percentage(p) if percent.is_some() && is_length_slot(g, s) => {
+        // Only `font-size` and `line-height` pass a basis, and their only
+        // percentages are `<length-percentage>`s.
+        SpecKind::Percentage(p) if percent.is_some() => {
             let px = unit_of("px").expect("px is a unit");
             SpecKind::Dimension(p / 100.0 * percent.expect("checked"), px)
         }
@@ -214,17 +216,6 @@ pub fn compute(g: &Compiled, s: &Specified, c: &Context, percent: Option<f64>) -
         k => k.clone(),
     };
     Specified { node: s.node, kind }
-}
-
-/// Whether a leaf's slot is a `<length-percentage>`.
-fn is_length_slot(g: &Compiled, s: &Specified) -> bool {
-    matches!(
-        g.nodes[s.node as usize],
-        Node::Type(
-            Builtin::LengthPercentage | Builtin::LengthPercentageWithUnit,
-            _
-        )
-    )
 }
 
 /// A math function's computed value (#calc-computed-value).
@@ -409,10 +400,11 @@ fn only_number(s: &Specified) -> Option<f64> {
     }
 }
 
-/// The only length a computed value is, if it is one, in px.
+/// The only length a computed value is, if it is one, in px (a computed
+/// length's unit is always px).
 fn only_px(s: &Specified) -> Option<f64> {
     match &s.kind {
-        SpecKind::Dimension(v, u) if u.name == "px" => Some(*v),
+        SpecKind::Dimension(v, _) => Some(*v),
         SpecKind::Inner(i) | SpecKind::Alternative(_, i) => only_px(i),
         _ => None,
     }
@@ -432,12 +424,12 @@ fn replace_leaf(s: &Specified, kind: SpecKind) -> Specified {
 /// A length snapped as a border width (css-values-4 "snap a length as a
 /// line width"), with one device pixel being one px.
 pub fn snap_line_width(v: f64) -> f64 {
-    if v == v.trunc() || !v.is_finite() {
-        v
-    } else if v.abs() < 1.0 {
+    // Towards zero, unless that makes a non-zero length zero.
+    let t = v.trunc();
+    if t == 0.0 && v != 0.0 {
         1.0f64.copysign(v)
     } else {
-        v.trunc()
+        t
     }
 }
 

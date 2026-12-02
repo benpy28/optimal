@@ -1,6 +1,16 @@
 # Mutants that cannot change behaviour, each with the reason. Everything else
 # that survives fails the CI job.
 exclude_re = [
+    # style computed values, replace_leaf: the reference and alternative
+    # wrappers it keeps serialize as their child, so replacing the wrapper
+    # by the leaf (deleting either arm) writes the same text. Equivalent.
+    "delete match arm SpecKind::Inner\\(i\\) in replace_leaf",
+    "delete match arm SpecKind::Alternative\\(n, i\\) in replace_leaf",
+    # style computed values, relative_weight: at w = 900 bolder gives 900
+    # either way ("no change"), and at w = 100 lighter gives 100 either way.
+    # Equivalent at the only point where < and <= differ. Line-pinned.
+    "computed\\.rs:442:24: replace < with <= in relative_weight",
+    "computed\\.rs:443:25: replace < with <= in relative_weight",
     # position_of: when the queried offset equals the anchor, rescanning from
     # the buffer start gives the same answer as using the anchor. Equivalent.
     "replace < with <= in Input::position_of",
