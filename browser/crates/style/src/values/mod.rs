@@ -47,6 +47,7 @@
 
 pub mod calc;
 pub mod color;
+pub mod computed;
 pub mod matcher;
 pub mod math;
 pub mod parse;
