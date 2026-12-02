@@ -82,7 +82,7 @@ pub enum Simple {
         /// The namespace it requires.
         ns: Namespace,
         /// The prefix to serialize before `|`, if one is needed to keep the
-        /// namespace (see [`crate::serialize`]).
+        /// namespace (see the `Display` implementation).
         prefix: Option<Box<str>>,
         /// The element's local name, as written.
         local: Box<str>,
