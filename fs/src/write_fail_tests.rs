@@ -14,6 +14,7 @@ fn opts() -> FormatOptions {
         kdf: crate::KdfParams::INSECURE_FAST_FOR_TESTS,
         quarantine_min_ns: 0,
         meta_chunk_blocks: 0,
+        intent_log_blocks: None,
     }
 }
 
@@ -255,4 +256,27 @@ fn bad_set_limit_stops_retries() {
             assert!(fs.degraded());
         }
     }
+}
+
+/// A bad region wider than one group, unknown to the mount (the bad set is
+/// not kept across mounts), is found one group per attempt. Attempts that
+/// condemn a new group do not count towards [`crate::fs::COMMIT_ATTEMPTS`],
+/// so the commit goes on until it is past the region.
+#[test]
+fn a_bad_region_of_several_groups_is_written_around() {
+    let mut fs = fresh();
+    let ino = fs.create(ROOT_INO, b"f", 0o644).unwrap();
+    fs.device_mut().faults.bad_blocks.extend(1000..1200);
+    fs.set_alloc_cursor_for_tests(990);
+    fs.write(ino, 0, &[7u8; 40 * 4096]).unwrap();
+    fs.commit().unwrap();
+    assert!(!fs.degraded());
+    assert!(
+        fs.last_commit_attempts > crate::fs::COMMIT_ATTEMPTS,
+        "took {} attempts",
+        fs.last_commit_attempts
+    );
+    let mut buf = vec![0u8; 40 * 4096];
+    assert_eq!(fs.read(ino, 0, &mut buf).unwrap(), buf.len());
+    assert!(buf.iter().all(|&x| x == 7));
 }

@@ -151,10 +151,15 @@ fn lie_and_check(
         }
         // The recovered volume keeps working, and its next commits outrank
         // every stale superblock copy still on the device.
+        // Random ops can all be refused (writes to a directory, say), so go
+        // on until one changed something and the commit has work to do.
         let mut r2 = Rng::new(seed ^ img_no ^ 0xabc);
-        for _ in 0..20 {
+        let mut n = 0;
+        while n < 20 || rh.model == want {
+            assert!(n < 1000, "seed {seed:#x}: no op changed anything");
             let op = gen_op(&mut r2, &rh.model, &cfg());
             rh.apply(&op).unwrap();
+            n += 1;
         }
         rh.apply(&Op::Commit).unwrap();
         assert!(
