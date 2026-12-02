@@ -472,7 +472,7 @@ enum DataChange {
     },
 }
 
-/// Most attempts one [`Filesystem::commit`] call makes (the storage
+/// Most attempts that condemn no new blocks one [`Filesystem::commit`] call makes (the storage
 /// design's "at most 3 writeback cycles"); early data flushes that fail
 /// this many times before a commit succeeds degrade the volume too.
 pub const COMMIT_ATTEMPTS: u32 = 3;
@@ -2865,8 +2865,8 @@ impl<D: BlockDevice> Filesystem<D> {
     /// whose write failed are never used again on this mount, the
     /// in-memory state is rebuilt on top of the last commit (see
     /// [`rebuild`](Self::rebuild)), and the commit runs again with new
-    /// homes for everything. It gives up after [`COMMIT_ATTEMPTS`] attempts,
-    /// or once the bad set passes 1/64 of the volume: it then returns the I/O error and the volume is
+    /// homes for everything. It gives up after [`COMMIT_ATTEMPTS`] attempts
+    /// that condemned no new blocks, or once the bad set passes 1/64 of the volume: it then returns the I/O error and the volume is
     /// degraded ([`Error::DeviceFailing`]) until a later `commit` succeeds.
     /// A commit refused for space ([`Error::NoSpace`]) is rebuilt the same
     /// way and the volume stays writable. A read the commit needed that
@@ -2918,9 +2918,13 @@ impl<D: BlockDevice> Filesystem<D> {
             return Err(Error::ReadOnly);
         }
         let relocs = self.store.space.relocations.clone();
+        // Attempts that condemned no new blocks; those that did are bounded
+        // by the bad-set limit instead (each condemns at least one group).
+        let mut fruitless = 0;
         for attempt in 1.. {
             self.last_commit_attempts = attempt;
             let attempted = self.txn_generation();
+            let bad_before = self.store.space.bad.len();
             self.sb_started = false;
             let e = match self.commit_inner() {
                 Ok(()) => {
@@ -2962,7 +2966,10 @@ impl<D: BlockDevice> Filesystem<D> {
                 self.degraded = true;
                 return Err(e);
             }
-            if attempt >= COMMIT_ATTEMPTS || self.store.space.bad.len() > self.bad_limit() {
+            if self.store.space.bad.len() <= bad_before {
+                fruitless += 1;
+            }
+            if fruitless >= COMMIT_ATTEMPTS || self.store.space.bad.len() > self.bad_limit() {
                 self.degraded = true;
                 return Err(e);
             }

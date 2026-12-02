@@ -159,7 +159,10 @@ fn every_flush_fails_once() {
 fn matches(h: &mut Harness, m: &Model) -> bool {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let ok = catch_unwind(AssertUnwindSafe(|| h.verify(m))).is_ok();
+    // Two candidates can hold the same files with different inode counters
+    // (a file made then removed), so the counter must match too.
+    let ok = h.fs().next_ino_for_tests() == m.live.next_ino
+        && catch_unwind(AssertUnwindSafe(|| h.verify(m))).is_ok();
     std::panic::set_hook(hook);
     ok
 }
@@ -227,7 +230,14 @@ fn power_cut_while_a_failed_commit_is_retried() {
                 } else {
                     rf.after[i - 1].clone()
                 };
-                let cands = [durable.clone(), pre, rf.after[i].clone()];
+                let mut cands = vec![durable.clone(), pre.clone(), rf.after[i].clone()];
+                // A rollback commits once with the newer snapshots deleted
+                // and the live tree not yet rolled back.
+                if let Op::Rollback(id) = rf.ops[i] {
+                    let mut mid = pre;
+                    mid.snaps.retain(|&k, _| k <= id);
+                    cands.push(mid);
+                }
                 // A fresh mount per candidate: a failed comparison may stop
                 // part way and leave the volume in an odd state.
                 let hit = cands
@@ -236,7 +246,8 @@ fn power_cut_while_a_failed_commit_is_retried() {
                 assert!(
                     hit.is_some(),
                     "seed {seed:#x} write {w} cut +{after} in op #{i} {}: mounted state is none of \
-                     the last returned commit, the state before the op, the state after it",
+                     the last returned commit, the state before the op, a rollback's middle \
+                     commit, the state after it",
                     short(&rf.ops[i])
                 );
                 let mut mh = mount(img);

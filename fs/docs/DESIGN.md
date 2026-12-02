@@ -365,9 +365,13 @@ file system only ever retries at a new block. In this crate:
   dirty again, so the retry writes it to a new home and flushes it. A block
   that no longer reads back intact is lost, and the volume stops (see
   below) rather than commit a transaction that points at lost data.
-- **Bounded**: at most 3 attempts per `commit` call (the storage design's
-  "at most 3 writeback cycles"), and at most 1/64 of the volume (at least
-  256 blocks) in the bad set. Past either, `commit` returns the I/O error
+- **Bounded**: at most 3 attempts per `commit` call that condemn no new
+  blocks (the storage design's "at most 3 writeback cycles"), and at most
+  1/64 of the volume (at least 256 blocks) in the bad set. An attempt that
+  condemned a new group does not count: the bad set is not kept across
+  mounts, so a bad region wider than one group is found again one group
+  per attempt, and the bad-set limit already bounds those attempts. Past
+  either bound, `commit` returns the I/O error
   and the volume is **degraded**: new changes are refused with
   `Error::DeviceFailing`, reads (including of the uncommitted changes)
   work, and a later `commit` call tries again (3 more attempts, keeping
