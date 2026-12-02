@@ -1692,7 +1692,15 @@ fn entropy(t: &mut T, c: &Ctx) {
 }
 
 /// TSC ticks per second measured against PIT channel 2 over ~50 ms.
+/// The TSC frequency against PIT channel 2: the lowest of five 50 ms
+/// windows. A vCPU descheduled between the PIT's output going high and the
+/// TSC read makes one window read high (2849 MHz against a true 2700 on a
+/// loaded CI host), never low, so the lowest window is the best estimate.
 fn pit_tsc_hz() -> u64 {
+    (0..5).map(|_| pit_tsc_hz_once()).min().unwrap()
+}
+
+fn pit_tsc_hz_once() -> u64 {
     let g = inb(0x61);
     outb(0x61, (g & !0x02) | 0x01);
     outb(0x43, 0b1011_0000); // channel 2, lo/hi, mode 0, binary
