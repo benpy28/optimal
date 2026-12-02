@@ -17,7 +17,7 @@
 //! can't be found among an element's ancestors, it can't be found among the
 //! ancestors of that element's descendants either.
 //!
-//! Within one call to [`matches`] or [`query_all`], or one
+//! Within one call to [`matches()`] or [`query_all`], or one
 //! [`MatchSession`], results that don't
 //! depend on the subject are cached, so that matching every element of a
 //! tree costs about its size, not the size times the depth or the length
@@ -48,7 +48,7 @@ use std::hash::Hash;
 
 /// An element of the tree being matched: a cheap handle (an index, or a
 /// reference), compared with `==` and hashed for identity. The tree must
-/// not change during a call to [`matches`] or [`query_all`], or a
+/// not change during a call to [`matches()`] or [`query_all`], or a
 /// [`MatchSession`].
 ///
 /// Names and values are bytes (UTF-8, or WTF-8 for a DOM that can hold lone
@@ -218,7 +218,7 @@ impl<'s, E: Element> MatchSession<'s, E> {
         }
     }
 
-    /// Whether any selector in `list` matches `element`, as [`matches`].
+    /// Whether any selector in `list` matches `element`, as [`matches()`].
     pub fn matches(&self, list: &'s SelectorList, element: &E) -> bool {
         Matcher {
             cx: self.cx,
