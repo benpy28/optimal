@@ -214,10 +214,17 @@ jobs:
       - name: Secure Boot and tamper cases
         run: scripts/secureboot-case.sh
 
+      # The anti-rollback floor: configs at and below it, a raised built-in
+      # minimum, the SVN event first in PCR 8, and the floor code's mutants.
+      - name: Anti-rollback (SVN) cases and mutants
+        run: scripts/svn-case.sh
+
       - name: Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: secure-boot
-          path: build/ob/sb-*.log
+          path: |
+            build/ob/sb-*.log
+            build/ob/svn-*
           if-no-files-found: ignore

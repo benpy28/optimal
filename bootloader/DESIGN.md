@@ -35,9 +35,11 @@ Rules for the code:
 3. Read `/boot/optimal-boot.conf` (at most 64 KiB) and
    `/boot/optimal-boot.conf.sig` from the loader's own volume. Verify the
    signature against the keys compiled into the loader. There is no build
-   or runtime option that skips this check.
+   or runtime option that skips this check. Measure the loader's SVN and
+   the signing key's ID into PCR 8.
 4. Parse the config strictly. Unknown statements, duplicates and bad values
-   are errors, never warnings.
+   are errors, never warnings. Refuse it if its SVN is below the floor
+   (Security version number, below).
 5. Measure the config into PCR 8.
 6. Pick the entry: the default, or the menu if `timeout` is above 0. The
    menu chooses between signed entries only. It cannot edit a command line.
@@ -59,7 +61,9 @@ runs.
 ## File formats (done)
 
 **Config** (`core/src/config.rs`). Printable ASCII, one statement per line,
-`#` starts a comment. The first statement must be `optimal-boot-config 1`.
+`#` starts a comment. The first statement must be `optimal-boot-config 1`
+or `optimal-boot-config 2`. Format 2 requires the global `svn <n>` (a u64);
+a format 1 config has SVN 0, so any non-zero floor refuses it.
 
 | Limit | Value |
 |---|---|
@@ -90,11 +94,11 @@ replayed as a config signature.
 `OPTIMAL_BOOT_PUBKEYS` at build time. Changing them means a new, signed
 loader binary.
 
-## Measurements (done, with SVN planned)
+## Measurements (done)
 
 | PCR | Event (EV_IPL, SHA-256 bank required) | Order |
 |---|---|---|
-| 8 | the loader's SVN (planned, see below) | first |
+| 8 | `optimal-boot svn loader=<n> config-key=<64 hex>` | first |
 | 8 | the whole config file | 2 |
 | 8 | `optimal-boot entry <id> cmdline <cmdline>` | 3 |
 | 9 | the kernel file, then each module file in config order | after PCR 8 |
@@ -106,7 +110,9 @@ If the SHA-256 bank is off, or a measurement fails, the loader boots with a
 warning: sealed secrets will not unlock, so failing safe is automatic. If
 there is no TPM, it boots unmeasured and says so. CI (`tpm` case) replays
 the event log against the PCRs, and checks that the PCR 9 kernel digest is
-the SHA-256 of the kernel.
+the SHA-256 of the kernel and that the SVN event comes first in PCR 8. The
+`measured` Secure Boot case and the `measured` SVN case compare PCR 8 with
+a replay computed on the host.
 
 ## Handoff (done)
 
@@ -315,35 +321,65 @@ each must fail before its code lands.
   boot of a correctly signed config whose image has a flipped block is
   refused by the kernel (Phase 4 test).
 
-### 2. Security version number and anti-rollback
+### 2. Security version number and anti-rollback (part 1 done)
 
-- **Config:** the global statement `svn <n>` (a u64) is already parsed, but
-  nothing enforces or measures it yet. It becomes required from config
-  format 2.
-- **Loader:** a built-in `MIN_CONFIG_SVN` is compiled in next to the trusted
-  keys. The loader also measures its own SVN (`LOADER_SVN`) as the first
-  PCR 8 event: `optimal-boot svn loader=<n> config-key=<key id>`.
-- **Floor:**
-  - B1: a TPM NV counter, with its index and policy as in boot.md.
-  - B2 (no TPM): an authenticated, boot-services-only UEFI variable
-    `OptimalBootFloor`. If the variable is missing or corrupt, the floor is
-    the highest SVN among the configs on the ESP.
-  - After a TPM clear, the floor is
-    `max(MIN_CONFIG_SVN, highest SVN present)`.
-- **Rule:** a config whose `svn` is below the floor is refused before
-  anything is read. A config at or above the floor boots.
+**Done** (`core/src/svn.rs`, `svn.txt`, `scripts/svn-case.sh`):
+
+- **Config:** format 2 requires `svn <n>` (a u64). Format 1 still parses,
+  as SVN 0.
+- **Loader:** `bootloader/svn.txt` (shared by the boot stages through `build-support/svn.rs`) holds `LOADER_SVN` and `MIN_CONFIG_SVN`,
+  compiled in next to the trusted keys (both 1 today). The environment
+  variables `OPTIMAL_BOOT_LOADER_SVN` and `OPTIMAL_BOOT_MIN_CONFIG_SVN`
+  override them for test loaders only. Release builds use the file.
+- **Measurement:** the first PCR 8 event, right after the signature check
+  and before the config is parsed, is the text
+  `optimal-boot svn loader=<n> config-key=<key id>` (the key id is the
+  SHA-256 of the Ed25519 public key, 64 lowercase hex digits). The event
+  data is the text itself, so a host replay can rebuild it.
+- **Floor rules** (`svn::floor`), the same for every source:
+  - TPM counter and base present with their recorded names:
+    `max(MIN_CONFIG_SVN, counter − base)`. A counter below its base cannot
+    happen on an intact TPM, so it is treated as a cleared TPM.
+  - B2 floor variable present and well formed:
+    `max(MIN_CONFIG_SVN, variable)`.
+  - Otherwise (nothing set up yet, a cleared TPM, a missing or corrupt
+    variable): `max(MIN_CONFIG_SVN, highest SVN among the bootable configs
+    on the ESP)`, so the floor is never above the newest config that can
+    boot unless the built-in minimum is.
+- **Rule:** a config below the floor is refused before any file it names is
+  read: `OPTIMAL-BOOT: FATAL: /boot/optimal-boot.conf: config SVN <s> is
+  below the floor <f> (<rule>); reinstall from signed media`. Otherwise the
+  console prints `SVN: loader <n>, config <s>, floor <f> (<rule>)`.
+- **Tests:** host tests work the rules by hand and fuzz them against a
+  model (never below the minimum; an authority ignores the ESP; without one
+  the floor never shuts out the newest config unless the minimum does).
+  `scripts/svn-case.sh` boots: a config at the minimum (boots), SVN 0
+  (refused), a loader built with minimum 5 against configs 5, 4 and
+  2^64 − 1, and a swtpm boot whose PCR 8 must equal a host replay with the
+  SVN event first. Four mutants of the floor code must each be caught by a
+  case.
+
+**Not done yet:**
+
+- Part 2, the TPM counter (B1). The loader reads the anti-rollback counter
+  and its write-once base with `TPM2_NV_ReadPublic` and `TPM2_NV_Read`,
+  compares their names with the record, and uses the counter rule. Until
+  then the loader runs the "nothing set up yet" rule. Tests (swtpm, with
+  the indexes defined on the host by a test tool we write): a counter
+  pre-incremented to 10^6 gives the right floor, a config below the floor
+  is refused, a config at it boots, a cleared TPM falls back to the newest
+  config and warns, and a counter below its base reads as cleared.
+- Part 3, the B2 floor variable `OptimalBootFloor` (authenticated,
+  boot-services-only). Missing or corrupt gives the highest-present rule.
+- With A/B slots (item 3), "the bootable configs on the ESP" becomes every
+  slot's config whose kernel and modules are present and match their
+  hashes. With one config today, it is that config.
 - **Raises:** the loader never raises the floor. User space does, after a
   health check, exactly as boot.md orders it.
 - **Key revocation:** a revoked config-signing key is removed from the
   trusted set by a loader SVN bump. Its key id is in PCR 8, so the TPM
-  policy also sees which key signed.
-- **Tests (swtpm):**
-  - A config below the floor is refused.
-  - A config at the floor boots.
-  - After a TPM clear, an old config below `MIN_CONFIG_SVN` is refused.
-  - The B2 variable missing gives the highest-present rule.
-  - A config signed by a revoked key is refused.
-  - A PCR 8 replay shows the SVN event first.
+  policy also sees which key signed. A config signed by a key the loader
+  does not trust is already refused (the `foreign-config` Secure Boot case).
 
 ### 3. A/B slots, a 3-try counter and a recovery entry
 

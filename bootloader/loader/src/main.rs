@@ -27,6 +27,7 @@ mod tpm;
 use core::panic::PanicInfo;
 
 include!(concat!(env!("OUT_DIR"), "/keys.rs"));
+include!(concat!(env!("OUT_DIR"), "/svn.rs"));
 
 pub const NAME: &str = "Optimal Boot";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

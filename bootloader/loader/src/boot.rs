@@ -7,7 +7,9 @@ use crate::handoff::{self, Block};
 use crate::memory::{self, Arena, PAGE, Pages};
 use crate::platform::{self, Identity};
 use crate::tpm::{self, Tpm};
-use crate::{NAME, TRUSTED_KEYS, VERSION, fatal, gop, hw, menu, mp, println};
+use crate::{
+    LOADER_SVN, MIN_CONFIG_SVN, NAME, TRUSTED_KEYS, VERSION, fatal, gop, hw, menu, mp, println,
+};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -19,7 +21,7 @@ use optimal_boot_core::memmap::{self, EfiRegion, Event, Override};
 use optimal_boot_core::paging::{self, FrameSource, Mapper};
 use optimal_boot_core::protocol::{self as lp, Feature, MemmapEntry};
 use optimal_boot_core::rng::Drbg;
-use optimal_boot_core::{config, elf, kaslr, scan, sig};
+use optimal_boot_core::{config, elf, kaslr, scan, sig, svn};
 
 const CONFIG_PATH: &str = "/boot/optimal-boot.conf";
 const SIG_PATH: &str = "/boot/optimal-boot.conf.sig";
@@ -280,17 +282,50 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
         Ok(i) => i,
         Err(e) => fail!("{CONFIG_PATH}: {}", e.describe()),
     };
-    println!(
-        "Config: signature valid (key {})",
-        Hex(&sig::key_id(&TRUSTED_KEYS[key_index])[..8])
-    );
+    let key_id = sig::key_id(&TRUSTED_KEYS[key_index]);
+    println!("Config: signature valid (key {})", Hex(&key_id[..8]));
+
+    // The first PCR 8 event: the loader's SVN and the key that signed the
+    // config, so a policy sees both before anything the config says.
+    let tpm = Tpm::find();
+    let mut measured_ok = true;
+    if let Some(t) = &tpm {
+        let mut ev = [0u8; 128];
+        let n = svn::event_text(LOADER_SVN, &key_id, &mut ev);
+        let text = core::str::from_utf8(&ev[..n]).unwrap_or("");
+        measured_ok &= t.measure(tpm::PCR_CONFIG, text.as_bytes(), text);
+    }
+
     let cfg = match config::parse(cfg_bytes) {
         Ok(c) => c,
         Err(e) => fail!("{CONFIG_PATH} line {}: {}", e.line, e.kind.describe()),
     };
 
-    let tpm = Tpm::find();
-    let mut measured_ok = true;
+    // ---- Anti-rollback, before any file the config names is read ----
+    // No anti-rollback counter or floor variable is read yet (DESIGN.md
+    // lists that as still to do), so the floor is the newest config present
+    // and never below the built-in minimum. There is one config, so the
+    // newest present is this one.
+    let floor = svn::floor(
+        MIN_CONFIG_SVN,
+        svn::Authority::None(svn::NoAuthority::NotSetUp),
+        Some(cfg.svn),
+    );
+    if !svn::admits(floor, cfg.svn) {
+        fail!(
+            "{CONFIG_PATH}: config SVN {} is below the floor {} ({}); reinstall from signed media",
+            cfg.svn,
+            floor.value,
+            floor.rule.describe()
+        );
+    }
+    println!(
+        "SVN: loader {LOADER_SVN}, config {}, floor {} ({})",
+        cfg.svn,
+        floor.value,
+        floor.rule.describe()
+    );
+
     if let Some(t) = &tpm {
         measured_ok &= t.measure(
             tpm::PCR_CONFIG,
