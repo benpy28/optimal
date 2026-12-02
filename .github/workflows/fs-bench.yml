@@ -6,8 +6,10 @@ name: Filesystem benchmarks against ext4
 # only: the published numbers name this runner and its disk, and the
 # storage set's real gate runs on reference machines in Phase 4a.
 on:
+  # On a pull request only when it gets the "bench" label (each run is six
+  # VMs for 10 to 15 minutes, so not on every push).
   pull_request:
-    paths: ["fs/bench/**", ".github/workflows/fs-bench.yml"]
+    types: [labeled]
   workflow_dispatch:
     inputs:
       runs:
@@ -21,6 +23,7 @@ permissions:
 
 jobs:
   bench:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'bench'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
@@ -107,7 +110,7 @@ jobs:
 
   summary:
     needs: bench
-    if: always()
+    if: always() && needs.bench.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

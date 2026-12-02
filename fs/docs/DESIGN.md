@@ -137,12 +137,14 @@ per-file fsync intent log that carries file data and namespace operations.
   commit's own superblock body was read. The VFS's one-commit-per-second
   limit is what keeps 8 commits spread over real time; fsync bursts in
   between go to the ring.
-- **Not done yet.** The fsync-latency benchmarks against ext4 (fsync of a
-  4 KiB file alone and while a background writer streams, the 1,000-fsync
-  burst, the dpkg-style loop; storage set 4a) and the published `syncfs`
-  bound need the benchmark step. Large fsyncs log their data inline (twice
-  written); writing big runs in place and logging pointers (as ZFS does
-  for large writes) waits for those numbers.
+- **Measured against ext4** (interim, host-side; [BENCHMARKS.md](BENCHMARKS.md)):
+  fsync alone, under a background stream, in bursts and in the dpkg-style
+  loop, with device bytes and flushes, and the published `syncfs` bound.
+  A lone small fsync writes 2 log blocks, which loses to ext4 at the median
+  on plain volumes; packing it into one block is open. Large fsyncs log
+  their data inline (twice written); no workload so far fsyncs a large
+  file, so writing big runs in place and logging pointers (as ZFS does for
+  large writes) stays open until one does.
 
 ## Integrity and encryption
 
@@ -676,7 +678,7 @@ the file system track is done.
 | Rate limit on full commits | VFS (Crash consistency notes it) | with the VFS |
 | Hibernation region, stage 1 to 2 migration | | open, kernel integration |
 | Optional features: vault region (F3), travel class key (F5), remove a file from every snapshot (F12) | | open |
-| Per-file fsync intent log, benchmarked under background writeback; it also carries namespace operations (directory fsync, link, rename, O_TMPFILE plus linkat), syncfs latency has a published bound, and a dpkg-style create, fsync, rename, directory-fsync loop joins the tests | Intent log; FORMAT "Intent log" | done: the log, namespace operations and replay, power-cut tested (O_TMPFILE waits for orphan handling in the VFS); open: the benchmarks against ext4 and the published syncfs bound |
+| Per-file fsync intent log, benchmarked under background writeback; it also carries namespace operations (directory fsync, link, rename, O_TMPFILE plus linkat), syncfs latency has a published bound, and a dpkg-style create, fsync, rename, directory-fsync loop joins the tests | Intent log; FORMAT "Intent log" | done: the log, namespace operations and replay, power-cut tested (O_TMPFILE waits for orphan handling in the VFS); interim benchmarks against ext4 and the syncfs bound in BENCHMARKS.md |
 | Error policy: failed write retried at a new block, at most 3 writeback cycles | Errors | done: commits, data flushes and dead superblock slots; operations that fail part way are undone |
 | Metadata stored twice: 64-byte pointers with logical addresses, paired chunks, copy-on-write chunk table in every root set, MAC binds the logical address | Duplicated metadata; FORMAT "Duplicated metadata" | done |
 | The two copies differ; no (copy 1 key, nonce) pair repeats | Duplicated metadata; FORMAT "The second copy" | done (copy 1 checked through the parent's MAC rather than a trailer tag, as agreed in design review) |
@@ -688,10 +690,12 @@ the file system track is done.
 
 ## Not done yet (tracked, in order)
 
-1. Benchmarks against ext4 (fio-style workloads on the same device),
-   including a scrub that reads copy 1 first, and the intent log's: fsync
-   latency alone and under background writeback, the fsync burst, the
-   dpkg-style loop, and a published `syncfs` bound.
+1. Benchmarks against ext4: the interim host-side set is done
+   ([BENCHMARKS.md](BENCHMARKS.md)). Open from it: numbers on a drive whose
+   flushes cost something, a scrub that reads copy 1 first, a large-fsync
+   workload, tree-leaf readahead for cold scans (cold stat and random-read
+   tails lose), one-block batches for a lone small fsync, and a metadata
+   dirty limit so the `syncfs` bound covers metadata.
 2. In-place data for large fsyncs if those benchmarks call for it.
 3. Kani proofs for the space map, chunk table and tree invariants.
 4. Inline data for small files and an AES-GCM-style suite.
