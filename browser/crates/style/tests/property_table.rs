@@ -58,12 +58,29 @@ fn defs(spec: &str) -> HashMap<String, Def> {
             continue;
         }
         let mut def = Def::new();
+        // A field's value runs on over the lines that start no field;
+        // field names are compared in lowercase ("Computed Value" in css2,
+        // "Computed value" elsewhere), except the ones read below.
+        let mut last: Option<String> = None;
         for line in body.lines() {
             if let Some((k, v)) = line.trim().split_once(':')
                 && !k.is_empty()
                 && k.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
             {
-                def.insert(k.trim().to_string(), v.trim().to_string());
+                let k = k.trim();
+                let k = if k.eq_ignore_ascii_case("computed value") {
+                    "Computed value"
+                } else {
+                    k
+                };
+                def.insert(k.to_string(), v.trim().to_string());
+                last = Some(k.to_string());
+            } else if let Some(k) = &last
+                && !line.trim().is_empty()
+            {
+                let v = def.get_mut(k).expect("the field was inserted");
+                v.push(' ');
+                v.push_str(line.trim());
             }
         }
         let names = def.get("Name").cloned().unwrap_or_default();
@@ -101,6 +118,73 @@ fn clean(v: &str) -> String {
     out.trim().to_string()
 }
 
+/// A definition table's prose without markup: `<<type>>` stays `<type>`,
+/// `[=term=]` and `[=term|text=]` become their text, `''value''` and
+/// `''property/value''` their value, the `&lt;` style entities their
+/// character; other tags are removed and white space collapses.
+fn prose(v: &str) -> String {
+    let v = v
+        .replace("<<", "\u{1}")
+        .replace(">>", "\u{2}")
+        .replace("&lt;", "\u{1}")
+        .replace("&gt;", "\u{2}")
+        .replace("&amp;", "&");
+    let mut s = String::new();
+    let mut in_tag = false;
+    for c in v.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => s.push(c),
+            _ => {}
+        }
+    }
+    let s = s.replace('\u{1}', "<").replace('\u{2}', ">");
+    let mut out = String::new();
+    let mut rest = s.as_str();
+    loop {
+        let a = rest.find("''");
+        let t = rest.find("[=");
+        match (a, t) {
+            (Some(a), t) if t.is_none_or(|t| a < t) => {
+                out.push_str(&rest[..a]);
+                let inner = &rest[a + 2..];
+                let b = inner.find("''").expect("closed autolink");
+                let link = &inner[..b];
+                out.push_str(link.rsplit_once('/').map_or(link, |(_, v)| v));
+                rest = &inner[b + 2..];
+            }
+            (_, Some(t)) => {
+                out.push_str(&rest[..t]);
+                let inner = &rest[t + 2..];
+                let b = inner.find("=]").expect("closed term link");
+                let link = &inner[..b];
+                out.push_str(link.rsplit_once('|').map_or(link, |(_, v)| v));
+                rest = &inner[b + 2..];
+            }
+            _ => break,
+        }
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn prose_removes_markup() {
+    assert_eq!(
+        prose("the keyword ''top/auto'' or a computed <<length-percentage>> value"),
+        "the keyword auto or a computed <length-percentage> value"
+    );
+    assert_eq!(
+        prose("absolute length, [=snapped as a border width=]"),
+        "absolute length, snapped as a border width"
+    );
+    assert_eq!(
+        prose("a pair of [=inner display type|inner=] and\n\t<a href=\"#x\">x</a> &lt;y&gt; &amp;"),
+        "a pair of inner and x <y> &"
+    );
+}
+
 #[test]
 fn longhands_match_their_definition_tables() {
     let mut cache: HashMap<&str, HashMap<String, Def>> = HashMap::new();
@@ -121,6 +205,12 @@ fn longhands_match_their_definition_tables() {
             assert_eq!((l.name, l.initial), ("font-family", "serif"));
         } else {
             assert_eq!(l.initial, initial, "{} initial", l.name);
+        }
+        let computed = prose(&def["Computed value"]);
+        if std::env::var_os("PRINT_COMPUTED").is_some() {
+            println!("{}\t{computed}", l.name);
+        } else {
+            assert_eq!(l.computed, computed, "{} computed value", l.name);
         }
     }
 }
