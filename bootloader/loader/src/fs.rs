@@ -93,6 +93,40 @@ impl Volume {
     }
 }
 
+impl Volume {
+    /// Whether a file (not a directory) exists at `path`.
+    pub fn exists(&self, path: &str) -> bool {
+        let mut name: Vec<u16> = path
+            .bytes()
+            .map(|b| if b == b'/' { b'\\' as u16 } else { b as u16 })
+            .collect();
+        name.push(0);
+        let mut file = ptr::null_mut();
+        // SAFETY: root is the open volume; name is NUL-terminated UCS-2.
+        let s = unsafe {
+            ((*self.root).open)(self.root, &mut file, name.as_ptr(), efi::FILE_MODE_READ, 0)
+        };
+        if s != efi::SUCCESS {
+            return false;
+        }
+        let mut info = [0u64; 128];
+        let mut size = core::mem::size_of_val(&info);
+        // SAFETY: file is open; info is writable for `size` bytes.
+        let ok = unsafe {
+            ((*file).get_info)(
+                file,
+                &efi::FILE_INFO_GUID,
+                &mut size,
+                info.as_mut_ptr() as *mut u8,
+            )
+        } == efi::SUCCESS
+            && info[8] & efi::FILE_DIRECTORY == 0;
+        // SAFETY: file was opened above.
+        unsafe { ((*file).close)(file) };
+        ok
+    }
+}
+
 fn read_open(file: *mut efi::FileProtocol, max: u64) -> Result<(Pages, u64), FsError> {
     let mut info = [0u64; 128]; // 1 KiB, 8-byte aligned, room for the name
     let mut size = core::mem::size_of_val(&info);

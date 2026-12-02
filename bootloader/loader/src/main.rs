@@ -22,6 +22,7 @@ mod memory;
 mod menu;
 mod mp;
 mod platform;
+mod slots;
 mod tpm;
 
 use core::panic::PanicInfo;

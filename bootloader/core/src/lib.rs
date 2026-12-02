@@ -4,6 +4,7 @@
 #![no_std]
 
 pub mod acpi;
+pub mod bootstate;
 pub mod config;
 pub mod crc32;
 pub mod devpath;
