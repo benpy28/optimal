@@ -168,7 +168,7 @@ pub fn dispatch(frame: &mut InterruptFrame) {
         // Only the local APIC timer raises it (fixed delivery), so it is
         // in service.
         vectors::LAPIC_TIMER => {
-            crate::timer::interrupt();
+            crate::timer::interrupt(true);
             if let Some(l) = lapic {
                 l.eoi();
             }

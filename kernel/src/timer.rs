@@ -48,7 +48,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::x86_64::__cpuid_count;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use optimal_apic::lapic as regs;
 use optimal_apic::vectors;
@@ -319,6 +319,13 @@ static EARLY: AtomicU64 = AtomicU64::new(0);
 /// Interrupts before what the hardware was armed for that its own state
 /// shows are not the armed match (see [`interrupt`]).
 static STRAYS: AtomicU64 = AtomicU64::new(0);
+/// The LAPIC timer's vector was pending in the IRR at the last mode
+/// switch ([`set_mode`]): the next LAPIC timer interrupt was raised by the
+/// arming that switch stopped. The IRR holds one interrupt per vector, so
+/// it is exactly one interrupt; see [`interrupt`].
+static STALE: AtomicBool = AtomicBool::new(false);
+/// Interrupts from an arming a mode switch stopped, dropped unhandled.
+static STALE_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// How early (ns) the last early interrupt came, for failure reports.
 static LAST_EARLY: AtomicU64 = AtomicU64::new(0);
 /// One-shot armings that covered only a piece of their wait.
@@ -382,10 +389,24 @@ fn counter_name(c: Counter) -> &'static str {
     }
 }
 
-/// Put the LVT in the mode `e` programs with, unmasked but disarmed.
+/// Put the LVT in the mode `e` programs with, unmasked but disarmed, with
+/// interrupts off (the timer's lock held, or at boot). An interrupt the
+/// old arming already raised can still be pending in the IRR: it is
+/// noted ([`STALE`]) so that [`interrupt`] does not take it for one of the
+/// new mode's. The caller arms the new mode afterwards ([`program`]), so
+/// dropping that interrupt loses nothing.
 fn set_mode(l: Lapic, e: Option<Events>) {
-    // Disarm both ways first, so no stale arming fires in the new mode.
+    // Disarm every way first, so the old arming can raise nothing more:
+    // a count of 0 stops one-shot and periodic counts (and is ignored in
+    // TSC-deadline mode), and a deadline of 0 disarms TSC-deadline mode,
+    // whose LVT write below would also disarm it (SDM Vol. 3A 11.5.4.1).
     l.write(regs::TIMER_INITIAL, 0);
+    if lt::lvt_mode(l.read(regs::LVT_TIMER)) == Some(Mode::TscDeadline) {
+        // SAFETY: the LVT is in TSC-deadline mode, so IA32_TSC_DEADLINE
+        // exists (set_mode only puts it there when CPUID 01h ECX bit 24
+        // is set); 0 disarms it.
+        unsafe { cpu::write_msr(lt::TSC_DEADLINE_MSR, 0) };
+    }
     LAPIC_DCR.store(DCR_UNKNOWN, Ordering::Relaxed);
     match e {
         Some(Events::TscDeadline) => {
@@ -411,6 +432,13 @@ fn set_mode(l: Lapic, e: Option<Events>) {
             lt::lvt(vectors::LAPIC_TIMER, Mode::OneShot, true),
         ),
     }
+    // Read after the old arming stopped: what is pending now came from
+    // it, and nothing from it can follow. (Under KVM an expiry not yet
+    // injected is put in the IRR on the way back from the register write
+    // that stopped it, before the read.)
+    let (reg, bit) = optimal_apic::vector_bit(vectors::LAPIC_TIMER);
+    let pending = l.read(regs::IRR + 0x10 * reg as u16) & (1 << bit) != 0;
+    STALE.store(pending, Ordering::SeqCst);
 }
 
 /// Once, on the boot CPU, after crate::clock::init (interrupts on).
@@ -776,12 +804,37 @@ fn seen() -> Option<Seen> {
 /// was early. This checks the rate bound the arming used, which is what
 /// the early count is for; the expiry hook never runs early either way,
 /// because it is run by the clock.
-pub fn interrupt() {
+///
+/// `lapic` is true for the LAPIC timer's vector. The first LAPIC timer
+/// interrupt after a mode switch that found it pending ([`set_mode`]) was
+/// raised by the stopped arming. It is also the new mode's own only when
+/// the new mode's LAPIC arming has run out too (the IRR holds one
+/// interrupt per vector, so the two arrive as one); otherwise it is
+/// dropped, counted in [`stale_dropped`], and does nothing else: the new
+/// mode's arming is still in place, so nothing is lost, and nothing is
+/// counted as early or stray. With the LAPIC timer masked (HPET or PIT
+/// events) or periodic it is never the new mode's own; [`start_periodic`]
+/// takes it before arming.
+pub fn interrupt(lapic: bool) {
     FIRES.fetch_add(1, Ordering::Relaxed);
+    let stale = lapic && STALE.swap(false, Ordering::SeqCst);
     let seen = seen();
     // Reading the clock is also what keeps a narrow counter extended.
     let now = clock::now_ns();
     let mut a = ARMED.lock();
+    if stale {
+        let own = !a.periodic
+            && a.hw.is_some()
+            && matches!(
+                events_now(),
+                Some(Events::TscDeadline | Events::LapicOneShot)
+            )
+            && matches!(seen, Some(Seen::RanOut(true)));
+        if !own {
+            STALE_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
     if a.periodic {
         PERIODIC_TICKS.fetch_add(1, Ordering::Relaxed);
         return;
@@ -912,9 +965,33 @@ pub fn start_periodic(period_ns: u64) -> Result<lt::Arm, &'static str> {
         return Err("the period is longer than the clock's housekeeping gap");
     }
     let arm = lt::arm(e.freq, e.ppb, period_ns).ok_or("the period is too long")?;
+    // Periodic from here: no one-shot arming meanwhile (program).
     a.periodic = true;
     a.hw = None;
+    #[cfg(feature = "ktest")]
+    if LATCH_AT_PERIODIC.swap(false, Ordering::SeqCst) {
+        tests::latch(l);
+    }
     set_mode(l, None);
+    if STALE.load(Ordering::SeqCst) {
+        // A tick from a stale arming could not be told from a periodic
+        // one, so it is taken now, before arming: with the lock let go,
+        // interrupts are on (if they were on when this was called) and it
+        // arrives at once, dropped by interrupt().
+        drop(a);
+        let mut spins = 0u32;
+        while STALE.load(Ordering::SeqCst) && spins < 100_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        a = ARMED.lock();
+        if STALE.load(Ordering::SeqCst) {
+            a.periodic = false;
+            set_mode(l, events_now());
+            program(&mut a);
+            return Err("a stale timer interrupt is pending with interrupts off");
+        }
+    }
     l.write(
         regs::LVT_TIMER,
         lt::lvt(vectors::LAPIC_TIMER, Mode::Periodic, false),
@@ -940,6 +1017,18 @@ pub fn stop_periodic() {
         a.housekeeping = Some(clock::now_ns().saturating_add(hk));
     }
     program(&mut a);
+}
+
+/// Tests: have the next [`start_periodic`] find an interrupt pending
+/// from the arming it stops.
+#[cfg(feature = "ktest")]
+pub static LATCH_AT_PERIODIC: AtomicBool = AtomicBool::new(false);
+
+/// Interrupts dropped because a mode switch stopped the arming that
+/// raised them (see [`interrupt`]).
+#[cfg(feature = "ktest")]
+pub fn stale_dropped() -> u64 {
+    STALE_DROPPED.load(Ordering::SeqCst)
 }
 
 #[cfg_attr(
