@@ -33,6 +33,7 @@ use optimal_apic::lapic;
 use optimal_time::calibrate::{self, Estimate, Refused, Sample};
 use optimal_time::counter::{self, Extend};
 use optimal_time::cpuid::{self, Claimed, Source as CpuidSource};
+use optimal_time::errata::{self, Deadline, Fix};
 use optimal_time::freq::Freq;
 use optimal_time::hpet::{self, Capabilities};
 use optimal_time::lapic as lapic_timer;
@@ -466,6 +467,9 @@ pub struct Time {
     pub pm: Option<Pm>,
     pub reference: Option<Reference>,
     pub tsc_features: cpuid::Tsc,
+    /// TSC-deadline mode exists but is off because of a processor
+    /// erratum (optimal_time::errata); `tsc_features.deadline` is false.
+    pub deadline_erratum: bool,
     pub tsc: Option<TscFreq>,
     pub clock: Option<Clock>,
     pub warnings: Vec<String>,
@@ -523,6 +527,29 @@ fn tsc_features() -> (cpuid::Tsc, Option<Claimed>) {
         .filter(|&m| (0x4000_0010..0x5000_0000).contains(&m))
         .and_then(|_| cpuid::hypervisor(__cpuid_count(0x4000_0010, 0).eax));
     (features, cpuid::best(crystal, hv, base))
+}
+
+/// Whether this processor's TSC-deadline mode can be trusted
+/// (optimal_time::errata).
+fn deadline_errata() -> Deadline {
+    let l0 = __cpuid_count(0, 0);
+    let l1 = __cpuid_count(1, 0);
+    errata::deadline(
+        errata::intel(l0.ebx, l0.ecx, l0.edx),
+        l1.ecx & (1 << 31) != 0,
+        errata::Signature::decode(l1.eax),
+        || {
+            const IA32_BIOS_SIGN_ID: u32 = 0x8B;
+            // SAFETY: only reached on a GenuineIntel family 06h processor
+            // (errata::deadline), where IA32_BIOS_SIGN_ID exists. Writing 0
+            // then running CPUID leaf 01h makes it report the loaded
+            // microcode's revision (SDM Vol. 3A, "Determining the
+            // signature"); the write changes nothing else.
+            unsafe { cpu::write_msr(IA32_BIOS_SIGN_ID, 0) };
+            let _ = __cpuid_count(1, 0);
+            errata::microcode_revision(cpu::read_msr(IA32_BIOS_SIGN_ID))
+        },
+    )
 }
 
 fn find_hpet(info: &BootInfo, warnings: &mut Vec<String>) -> Option<Hpet> {
@@ -691,7 +718,6 @@ pub fn init(info: &BootInfo) -> &'static Time {
     let pit = pit_port_b.is_some();
     let reference = select::reference(hpet.is_some(), pm.is_some(), pit, hpet_check);
 
-    #[allow(unused_mut, reason = "only test builds change it")]
     let (mut tsc_features, tsc_claimed) = tsc_features();
     #[cfg(feature = "ktest")]
     let fake = fake::get(info);
@@ -699,12 +725,34 @@ pub fn init(info: &BootInfo) -> &'static Time {
     if fake.invariant {
         tsc_features.invariant = true;
     }
+    let mut deadline_erratum = false;
+    // Only checked when the mode exists. The boot CPU only, for now: APs
+    // are checked when they are brought up.
+    if tsc_features.deadline
+        && let Deadline::Erratum { sig, fix, running } = deadline_errata()
+    {
+        tsc_features.deadline = false;
+        deadline_erratum = true;
+        let need = match fix {
+            Fix::Microcode(rev) => format!("fixed in microcode {rev:#x} or later"),
+            _ => String::from("with no known fixed microcode for this stepping"),
+        };
+        warnings.push(format!(
+            "TSC-deadline mode is off: family {:#x} model {:#x} stepping {} has the \
+                 TSC-deadline erratum (an armed deadline can lose its interrupt after \
+                 IA32_TSC_ADJUST is written), {need}; this CPU runs microcode {running:#x}. \
+                 The LAPIC timer runs one-shot instead; a firmware or microcode update \
+                 brings TSC-deadline mode back",
+            sig.family, sig.model, sig.stepping
+        ));
+    }
     let mut t = Time {
         hpet,
         hpet_check,
         pm,
         reference,
         tsc_features,
+        deadline_erratum,
         tsc: None,
         clock: None,
         warnings,
@@ -864,6 +912,8 @@ pub fn report(t: &Time) {
             if t.tsc_features.invariant { "" } else { "not " },
             if t.tsc_features.deadline {
                 "TSC-deadline"
+            } else if t.deadline_erratum {
+                "TSC-deadline off (erratum)"
             } else {
                 "no TSC-deadline"
             }
