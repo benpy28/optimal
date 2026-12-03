@@ -184,11 +184,14 @@ boot_ok() {
     if [[ "$rest" != *"watchdog:"* ]]; then
         rest="$rest && ^watchdog: .*; 0 warnings\$"
     fi
+    if [[ "$rest" != *"pci:"* ]]; then
+        rest="$rest && ^pci: (ecam|legacy ports) .*; 0 warnings\$"
+    fi
     while :; do
         re="${rest%% && *}"
         if ! grep -qE -- "$re" "$log"; then
             echo "EXPECTED a line matching: $re"
-            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|time|timer|refine|watchdog|tscfake|OPTIMAL-QUIRK)" "$log"
+            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|time|timer|refine|watchdog|tscfake|pci|OPTIMAL-QUIRK)" "$log"
             return 1
         fi
         [ "$re" = "$rest" ] && return 0
@@ -678,6 +681,32 @@ fi
 
 # ---------------------------------------------------------------------------
 # A host fighting us for CPU.
+# ---------------------------------------------------------------------------
+# PCI topologies (step 1c4a). Root ports, a switch (upstream port and two
+# downstream ports), a PCI Express to PCI bridge with two conventional
+# devices, and a PCI expander (pxb-pcie) whose root bus 128 no bridge leads
+# to: every function must be found once, each bridge's bus range followed,
+# with nothing to warn about. 9 functions on bus 0 (the 6 q35 always has,
+# 2 root ports, the expander's host bridge), the switch's 3 ports and its
+# e1000e, the bridge and its 2 e1000s, and the expander's root port and
+# virtio NIC: 18 functions, 7 bridges.
+PCI_TOPO=(-device pcie-root-port,id=rp1,bus=pcie.0,chassis=1,slot=1
+    -device x3130-upstream,id=up,bus=rp1
+    -device xio3130-downstream,id=dn1,bus=up,chassis=2,slot=1
+    -device xio3130-downstream,id=dn2,bus=up,chassis=5,slot=2
+    -device e1000e,bus=dn1
+    -device pcie-root-port,id=rp2,chassis=3,slot=2
+    -device pcie-pci-bridge,id=pb,bus=rp2
+    -device e1000,bus=pb,addr=3 -device e1000,bus=pb,addr=5
+    -device pxb-pcie,id=pxb,bus_nr=128,bus=pcie.0
+    -device pcie-root-port,id=rp3,bus=pxb,chassis=4,slot=3
+    -device virtio-net-pci,bus=rp3)
+PCI_TOPO_EXPECT="boot:^acpi: .*; 0 warnings\$ && ^pci: ecam, segment 0 buses 0-255 at 0x[0-9a-f]+; 18 functions, 7 bridges; 0 warnings\$ && ^pci 0000:81:00.0 1af4:1041 "
+scenario "pci-topology" "$PCI_TOPO_EXPECT" "$ISO" bios q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
+has_uefi && scenario "pci-topology-uefi" "$PCI_TOPO_EXPECT" "$ISO" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
+# No MCFG (the pc machine): the legacy ports, with its 6 default functions.
+scenario "pci-pc-legacy-ports" "boot:^acpi: .*; 0 warnings\$ && ^pci: legacy ports \(no usable MCFG\), segment 0 buses 0-255; 6 functions, 0 bridges; 0 warnings\$" "$ISO" bios pc 512M 2 30 kvm
+
 # ---------------------------------------------------------------------------
 # Every vCPU of a 16-core VM squeezed onto one host core: vCPUs get preempted
 # at random points, like a laptop under heavy load or an oversold cloud VM.

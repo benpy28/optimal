@@ -15,6 +15,8 @@ optimal-acpi = { path = "../crates/acpi" }
 optimal-apic = { path = "../crates/apic" }
 # Clocks, frequencies and calibration maths, tested on the host.
 optimal-time = { path = "../crates/time" }
+# PCI configuration-space addressing, header decoding and enumeration, tested on the host.
+optimal-pci = { path = "../crates/pci" }
 
 [features]
 # Build the in-kernel test suite into the image (CI boots this build).

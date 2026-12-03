@@ -20,6 +20,7 @@ mod irq;
 #[cfg(feature = "ktest")]
 mod ktest;
 mod mm;
+mod pci;
 mod serial;
 mod sync;
 #[cfg(feature = "ktest")]
@@ -104,6 +105,7 @@ extern "C" fn kmain_on_own_tables() -> ! {
     time::report(t);
     clock::init(t);
     timer::report(timer::init(t));
+    pci::report(pci::init(info));
     // With a faked CPUID claim the clock runs wrong until the refinement
     // replaces it, so the tests start after it (crate::time::fake).
     #[cfg(feature = "ktest")]

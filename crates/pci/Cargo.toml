@@ -1,0 +1,14 @@
+[package]
+name = "optimal-pci"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "PCI configuration-space logic for the Optimal kernel: ECAM and legacy port addressing, header decoding, capability-list walks that refuse loops and bad pointers, and bus enumeration over any configuration-space reader. Pure, safe Rust with no hardware access, written from the PCI Local Bus Specification 3.0, the PCI-to-PCI Bridge Architecture Specification 1.2 and the PCI Express Base Specification 6.0, and tested on the host."
+
+[dependencies]
+# The MCFG entry type ECAM addresses are computed from.
+optimal-acpi = { path = "../acpi" }
+
+[dev-dependencies]
+# Property-based testing (MIT OR Apache-2.0).
+proptest = { version = "1", default-features = false, features = ["std"] }
