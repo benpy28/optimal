@@ -18,6 +18,7 @@ fn main() {
         "OB_EXPECT_CMDLINE",
         "OB_EXPECT_MODULES",
         "OB_EXPECT_VOLUME",
+        "OB_FIRMWARE",
     ] {
         println!("cargo:rerun-if-env-changed={v}");
     }

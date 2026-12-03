@@ -12,7 +12,7 @@
 # the 20-byte path).
 set -uo pipefail
 cd "$(dirname "$0")/.."
-B=bios/src/boot.rs M=bios/src/mem.rs D=bios/src/disk.rs N=bios/src/menu.rs
+B=bios/src/boot.rs M=bios/src/mem.rs D=bios/src/disk.rs N=bios/src/menu.rs H=bios/src/handoff.rs
 # name | file | text to find | replacement | case that must fail
 MUTANTS=(
   "no-self-crc|$B|if c.finish() != h.crc {|if false {|damaged-stage2"
@@ -24,11 +24,20 @@ MUTANTS=(
   "no-map-above-4g|$M|m.map(&mut src, start, start, end - start, rwx)|Ok::<(), optimal_boot_core::paging::MapError>(())|big"
   "bounce-offset|$D|core::slice::from_raw_parts(BOUNCE as *const u8, bytes)|core::slice::from_raw_parts((BOUNCE + 512) as *const u8, bytes)|gpt"
   "no-menu|$N|if cfg.timeout == 0 \\|\\| n == 0 {|if true {|menu"
+  # The handoff: what the BIOS side gives the shared code.
+  "allocs-not-reclaimable|$M|push(reclaim((a.start, a.end)), &mut no)?;|let _ = a;|gpt"
+  "efi-firmware-type|$H|const FIRMWARE_TYPE: u64 = lp::FIRMWARE_TYPE_X86BIOS;|const FIRMWARE_TYPE: u64 = lp::FIRMWARE_TYPE_EFI64;|gpt"
+  "no-rsdp|$H|rsdp: self.rsdp,|rsdp: None,|gpt"
+  "no-smbios|$H|let (smbios32, smbios64) = legacy::find_smbios(&mem);|let (smbios32, smbios64) = (None, None);|gpt"
+  "no-date|$H|legacy::cmos_unix(&read_cmos(century)?)|century.and(None)|gpt"
+  "no-ap-start-page|$H|Some(bios::BOUNCE)|None|smp"
+  "gpt-part-guid|$B|media.gpt_part_uuid = f.part.unique_guid;|media.gpt_part_uuid = f.disk_guid;|gpt"
+  "no-mbr-disk-id|$B|media.mbr_disk_id = u32::from_le_bytes(s0[440..444].try_into().unwrap());|media.mbr_disk_id = 0;|mbr"
 )
 want=("$@")
 backup=$(mktemp -d)
-for f in $B $M $D $N; do cp "$f" "$backup/$(basename "$f")"; done
-restore() { for f in $B $M $D $N; do cp "$backup/$(basename "$f")" "$f"; done; }
+for f in $B $M $D $N $H; do cp "$f" "$backup/$(basename "$f")"; done
+restore() { for f in $B $M $D $N $H; do cp "$backup/$(basename "$f")" "$f"; done; }
 trap 'restore; rm -rf "$backup"' EXIT
 killed=0; survived=(); stale=()
 for m in "${MUTANTS[@]}"; do

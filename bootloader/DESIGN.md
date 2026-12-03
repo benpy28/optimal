@@ -207,14 +207,13 @@ APIC is not available, and the loader leaves it alone.
   enabled with SVR `0x1FF`, so the `quirk-apic-off` case runs under Optimal
   Boot only.
 
-## BIOS stage (part 1 done: up to a verified, loaded kernel)
+## BIOS stage (parts 1 and 2 done: boots the kernel)
 
 `bios/` is Optimal Boot for machines without UEFI (boot tier B4 in
-boot.md). Part 1 runs everything up to the handoff, which it refuses with
-`the BIOS stage cannot hand over to the kernel yet`. Part 2 is the handoff
-(page tables, responses, machine state, the jump), shared with the UEFI
-loader rather than copied. Until then BIOS machines keep booting with
-Limine.
+boot.md). Part 1 runs everything up to a verified kernel file; part 2 hands
+over to it through the same code as the UEFI loader (`handoff/`, below).
+Still to come: TPM measurement (TCG BIOS INT 1Ah), CDs (El Torito) and
+4 KiB-sector disks.
 
 **Stage 1** (`bios/src/stage1.s`) is the 440 bytes of MBR code. It needs
 the INT 13h extensions, loads stage 2 to 0x8000 in 32 KiB requests (3 tries
@@ -241,7 +240,9 @@ Memory below 1 MiB while it runs:
 | 0x01000-0x07BFF | real-mode stack |
 | 0x07C00-0x07DFF | stage 1 |
 | 0x08000-0x6FFFF | stage 2 and its .bss (the linker script enforces the limit) |
-| 0x70000-0x7FFFF | disk bounce buffer (refused if the EBDA reaches it) |
+| 0x70000-0x7FFFF | disk bounce buffer (refused if the EBDA reaches it); its first page is the APs' start page once every file is read |
+
+All of 0x00500-0x7FFFF is reported to the kernel as bootloader-reclaimable.
 
 **What it checks, in order:**
 
@@ -267,8 +268,30 @@ Memory below 1 MiB while it runs:
    stops at the spec's 65 536 entries, and a file read never follows more
    clusters than its size needs, so a looped chain cannot hang the boot.
 5. From here as on UEFI: the config signature, strict parsing, the menu,
-   each file's SHA-512, then the ELF, KASLR and the Limine requests, with
-   the same core code.
+   and each file's SHA-512, with the same core code.
+
+**The handoff** (`handoff/`, shared). From the verified kernel file on,
+both loaders run `handoff::finish`: the ELF load with KASLR, the Limine
+requests, the memory map, the page tables (checked the way the CPU will
+walk them), the responses, PIC, I/O APIC, local APIC and IOMMU state, the
+MP request, and the trampoline. Firmware-specific steps come through a
+small trait; on BIOS they are:
+
+- Memory map: the E820 regions, with every stage 2 allocation and the low
+  stage area as bootloader-reclaimable, through the same `memmap::build`.
+  Leaving the firmware only stops BIOS calls; the map cannot change after.
+- ACPI: the RSDP is searched for in the first 1 KiB of the EBDA, then
+  0xE0000-0xFFFFF, on 16-byte boundaries, and taken only if its checksums
+  hold (ACPI 6.5, 5.2.5.1). SMBIOS: the `_SM3_` and `_SM_` entry points in
+  0xF0000-0xFFFFF, each with its checksums (and `_DMI_` for 2.1).
+- Date: the CMOS clock, read between updates and until two readings
+  agree, BCD or binary, 12- or 24-hour, with the FADT's century register
+  when there is one; taken as UTC.
+- Framebuffer: VBE 2.0+ modes with a linear framebuffer, direct colour and
+  16, 24 or 32 bits per pixel; the one asked for, else the display's EDID
+  preference, else 1024x768, else the largest. None (headless) is fine.
+- APs: started from the first page of the bounce buffer.
+- Firmware type `X86BIOS`; no EFI system table or EFI memory map.
 
 Not measured: the BIOS stage does not use the TPM yet (TCG BIOS INT 1Ah is
 a later part), and says so. Not supported yet: 4 KiB-sector disks (the
@@ -285,11 +308,14 @@ anything is written, and every write is read back.
 **Tests:** `scripts/bios-case.sh` boots the stage under SeaBIOS: GPT and
 MBR disks with FAT12, FAT16 and FAT32; PIIX IDE, AHCI, virtio-blk, NVMe,
 USB and SCSI; 128 MiB and 6 GiB (files above 4 GiB); KASLR off; the menu;
-and ten damage cases (tampered kernel, module and config, missing or
-foreign signature, damaged or missing stage 2, stage 1 not installed, a
-damaged primary GPT, both GPTs damaged), each of which must stop with its
-own named error. `scripts/bios-mutants.sh` checks that each of ten
-deliberate breaks of the stage is caught by a case.
+8 CPUs; no display; and ten damage cases (tampered kernel, module and
+config, missing or foreign signature, damaged or missing stage 2, stage 1
+not installed, a damaged primary GPT, both GPTs damaged), each of which
+must stop with its own named error. Every good case boots the conformance
+kernel (built with `OB_FIRMWARE=bios`) and must pass all its checks; the
+`limine` cases boot the same kernel through Limine's BIOS stage, the
+reference. `scripts/bios-mutants.sh` checks that each of 18 deliberate
+breaks of the stage is caught by a case.
 
 ## Planned mechanisms
 

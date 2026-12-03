@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # bios-case.sh [case...]
 # Boots Optimal Boot's BIOS stage under QEMU's SeaBIOS for each case and
-# checks what it reports on COM1. Until the BIOS handoff lands, a good boot
-# ends with "OPTIMAL-BOOT: BIOS stage: kernel verified and loaded" followed
-# by the fatal "cannot hand over to the kernel yet"; a refusal case must
-# end with its own named fatal error and must NOT reach that line.
+# checks what it reports on COM1. A good boot hands over to the conformance
+# kernel, which must print "OPTIMAL-CONFORMANCE: PASS" with no fatal error
+# from the loader; a refusal case must end with its own named fatal error
+# and must NOT reach the handoff.
 #
 # Layouts and file systems:  gpt (FAT32)  gpt-fat16  gpt-fat12  mbr (FAT16)
 #                            mbr-fat32  mbr-fat12
 # Controllers and machines:  i440fx (PIIX IDE)  virtio  nvme  usb  scsi
 # Memory and options:        tiny (128 MiB)  big (6 GiB: files above 4 GiB)
 #                            kaslr-off  menu (2 entries, 1 s countdown)
+# The handoff:               smp (8 CPUs: the APs start from below 1 MiB)
+#                            headless (no VGA: no VBE, no framebuffer)
+# The reference:             limine limine-smp (the same conformance kernel
+#                            booted by Limine's BIOS stage from its hybrid
+#                            ISO: a check that fails there is a bug in the
+#                            check, as in conformance-case.sh)
 # Damage and tampering:      tampered-kernel  tampered-module tampered-config
 #                            missing-sig  foreign-config  damaged-stage2
 #                            stage2-missing  not-installed  gpt-primary-damaged
@@ -18,18 +24,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
-ALL="gpt gpt-fat16 gpt-fat12 mbr mbr-fat32 mbr-fat12 i440fx virtio nvme usb scsi tiny big kaslr-off menu
+ALL="gpt gpt-fat16 gpt-fat12 mbr mbr-fat32 mbr-fat12 i440fx virtio nvme usb scsi tiny big kaslr-off menu smp headless limine limine-smp
      tampered-kernel tampered-module tampered-config missing-sig foreign-config damaged-stage2 stage2-missing
      not-installed gpt-primary-damaged gpt-both-damaged"
 cases="${*:-$ALL}"
 SIGN=target/release/optimal-boot-sign
-GOOD="OPTIMAL-BOOT: BIOS stage: kernel verified and loaded"
-NOT_YET="cannot hand over to the kernel yet"
+GOOD="OPTIMAL-CONFORMANCE: PASS"
+HANDOFF="OPTIMAL-BOOT: handing over to the kernel"
 
 python3 -c "import sys; sys.stdout.buffer.write(bytes((i*167+13)&0xff for i in range(100003)))" > "$OUT/pattern"
-export OB_REVISION=5 OB_EXPECT_CMDLINE="conformance case=bios" OB_EXPECT_MODULES=1 OB_EXPECT_VOLUME=gpt
-kernel="$OUT/conformance-bios"
-scripts/build-conformance.sh "$kernel"
+export OB_REVISION=5 OB_EXPECT_CMDLINE="conformance case=bios" OB_EXPECT_MODULES=1 OB_FIRMWARE=bios
+# One kernel per layout: each checks the boot volume's media fields.
+OB_EXPECT_VOLUME=gpt-bios scripts/build-conformance.sh "$OUT/conformance-bios-gpt"
+OB_EXPECT_VOLUME=mbr scripts/build-conformance.sh "$OUT/conformance-bios-mbr"
 cargo build -q --release -p optimal-boot-sign
 
 # flip <file> <byte offset>: XOR one byte with 0x01.
@@ -46,7 +53,7 @@ status=0
 for c in $cases; do
     img="$OUT/bios-$c.img"
     log="$OUT/bios-$c.log"
-    LAYOUT=gpt FAT="" EXTRA_ENV=()
+    LAYOUT=gpt FAT="" EXTRA_ENV=() REF=""
     QEMU=(-machine q35 -m 512M)
     drive=(-drive format=raw,file="$img")
     expect="$GOOD"      # the line the case must print
@@ -54,7 +61,7 @@ for c in $cases; do
     want_re=""          # an extended regex it must print
     refuse=""           # set: the case must stop with this fatal instead
     case "$c" in
-        gpt) want=("Boot volume: GPT partition 2" "Files: kernel and 1 module(s) match") ;;
+        gpt) want=("Boot volume: GPT partition 2" "Files: kernel and 1 module(s) match" "ok smbios") ;;
         gpt-fat16) FAT=16 ;;
         gpt-fat12) FAT=12 ;;
         mbr) LAYOUT=mbr; want=("Boot volume: MBR partition 1") ;;
@@ -69,6 +76,10 @@ for c in $cases; do
         # Files are allocated from the top of RAM, so with 6 GiB they land
         # above 4 GiB, past what stage 2's boot page tables map.
         big) QEMU=(-machine q35 -m 6G); want_re="kernel file at 0x[1-9a-f][0-9a-f]{8,}\)" ;;
+        smp) QEMU=(-machine q35 -m 2G -smp 8); want=("MP: 8 processor(s)") ;;
+        headless) QEMU+=(-vga none); want=("Framebuffer: none") ;;
+        limine) REF=1; want=("info bootloader: Limine") ;;
+        limine-smp) REF=1; QEMU=(-machine q35 -m 2G -smp 8); want=("info bootloader: Limine" "info mp: 8 CPUs") ;;
         kaslr-off) EXTRA_ENV=(CONFIG_EXTRA="kaslr off"); want=("KASLR off") ;;
         menu) EXTRA_ENV=(TIMEOUT=1 SECOND_ENTRY=1); want=("Booting \"Optimal\" in 1 s" "Booting: Optimal") ;;
         tampered-kernel) refuse="/boot/optimal-kernel: SHA-512 does not match the signed config" ;;
@@ -83,8 +94,15 @@ for c in $cases; do
         gpt-both-damaged) refuse="both GPT headers are damaged" ;;
         *) echo "unknown case $c"; exit 2 ;;
     esac
-    env LAYOUT="$LAYOUT" ${FAT:+FAT=$FAT} "${EXTRA_ENV[@]}" KERNEL="$kernel" CMDLINE="$OB_EXPECT_CMDLINE" \
-        MODULES="$OUT/pattern" scripts/bios-image.sh "$img" >/dev/null
+    kernel="$OUT/conformance-bios-$LAYOUT"
+    if [ -n "$REF" ]; then
+        img="$OUT/bios-$c.iso"
+        CMDLINE="$OB_EXPECT_CMDLINE" MODULES="$OUT/pattern" scripts/limine-image.sh "$kernel" "$img"
+        drive=(-cdrom "$img")
+    else
+        env LAYOUT="$LAYOUT" ${FAT:+FAT=$FAT} "${EXTRA_ENV[@]}" KERNEL="$kernel" CMDLINE="$OB_EXPECT_CMDLINE" \
+            MODULES="$OUT/pattern" scripts/bios-image.sh "$img" >/dev/null
+    fi
     vol=$(LAYOUT=$LAYOUT vol_of "$img")
     case "$c" in
         tampered-kernel)
@@ -115,10 +133,10 @@ for c in $cases; do
     ok=1
     if [ -n "$refuse" ]; then
         grep -aqF "OPTIMAL-BOOT: FATAL: " "$log" && grep -a "OPTIMAL-BOOT: FATAL: " "$log" | grep -aqF "$refuse" || ok=0
-        if grep -aqF "$GOOD" "$log"; then ok=0; fi
+        if grep -aqF "$HANDOFF" "$log"; then ok=0; fi
     else
         grep -aqF "$expect" "$log" || ok=0
-        grep -a "OPTIMAL-BOOT: FATAL: " "$log" | grep -aqF "$NOT_YET" || ok=0
+        if grep -aq "OPTIMAL-BOOT: FATAL: \|^FAIL" "$log"; then ok=0; fi
         if [ -n "$want_re" ] && ! grep -aqE "$want_re" "$log"; then echo "  missing: /$want_re/"; ok=0; fi
         for w in "${want[@]}"; do grep -aqF "$w" "$log" || { echo "  missing: $w"; ok=0; }; done
     fi

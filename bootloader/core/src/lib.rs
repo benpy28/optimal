@@ -14,6 +14,7 @@ pub mod fat;
 #[cfg(test)]
 pub mod fuzzkit;
 pub mod kaslr;
+pub mod legacy;
 pub mod memmap;
 pub mod mp;
 pub mod paging;
