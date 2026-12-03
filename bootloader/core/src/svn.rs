@@ -5,7 +5,7 @@
 //! The loader never raises the floor. It only reads it:
 //!
 //! - From the TPM anti-rollback counter, when the counter and its write-once
-//!   base both exist with their recorded names: floor = counter − base.
+//!   base both exist as Optimal defines them (`tpmnv`): floor = counter − base.
 //!   Configs on the ESP never move it, so a newer config copied there (or a
 //!   security update whose kernel hangs) cannot stop an older slot booting.
 //! - From the B2 floor variable on machines without a TPM.
@@ -19,8 +19,8 @@
 /// Where the loader's floor comes from on this boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Authority {
-    /// The TPM counter and its base were read and their names match the
-    /// record. `counter < base` cannot happen on an intact TPM (the counter
+    /// The TPM counter and its base were read and are defined as Optimal
+    /// defines them (`tpmnv::public_ok`). `counter < base` cannot happen on an intact TPM (the counter
     /// only increases and the base is locked), so it is treated as
     /// tampering.
     TpmCounter { counter: u64, base: u64 },
@@ -39,6 +39,8 @@ pub enum NoAuthority {
     /// The counter, its base or the SRK is missing or has another name, or
     /// the counter is below its base: the TPM was cleared or tampered with.
     TpmCleared,
+    /// The TPM did not answer the reads (or is in failure mode).
+    TpmUnreadable,
     /// The B2 floor variable is missing or malformed.
     VariableBad,
 }
@@ -73,6 +75,9 @@ impl Rule {
             }
             Rule::HighestPresent(NoAuthority::TpmCleared) => {
                 "the newest config present (WARNING: the TPM was cleared or tampered with)"
+            }
+            Rule::HighestPresent(NoAuthority::TpmUnreadable) => {
+                "the newest config present (WARNING: the TPM anti-rollback counter could not be read)"
             }
             Rule::HighestPresent(NoAuthority::VariableBad) => {
                 "the newest config present (the floor variable is missing or damaged)"
@@ -186,7 +191,7 @@ mod tests {
         assert_eq!(floor(3, A::Variable(9), Some(20)), f(9, Rule::Variable));
         assert_eq!(floor(3, A::Variable(2), Some(20)), f(3, Rule::BuiltIn));
         // No authority: the highest SVN present, never below the minimum.
-        for why in [N::NotSetUp, N::TpmCleared, N::VariableBad] {
+        for why in [N::NotSetUp, N::TpmCleared, N::TpmUnreadable, N::VariableBad] {
             assert_eq!(
                 floor(3, A::None(why), Some(8)),
                 f(8, Rule::HighestPresent(why))
@@ -270,7 +275,7 @@ mod tests {
             let min = v();
             let (c, b, var, hpv) = (v(), v(), v(), v());
             let hp = (hpv % 5 != 0).then_some(hpv);
-            let a = match rng.below(5) {
+            let a = match rng.below(6) {
                 0 => A::TpmCounter {
                     counter: c,
                     base: b,
@@ -281,6 +286,7 @@ mod tests {
                 },
                 2 => A::Variable(var),
                 3 => A::None(N::TpmCleared),
+                4 => A::None(N::TpmUnreadable),
                 _ => A::None(N::NotSetUp),
             };
             let got = floor(min, a, hp);

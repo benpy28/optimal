@@ -741,12 +741,15 @@ announced, and every machine reseals to the next key at its next update.
   (loader state is a runtime-writable UEFI variable, and the loader can't
   check the header block's tag), so the floor can't come from them alone.
   Whenever the anti-rollback counter and its base exist with their
-  recorded names (read at their handles and compared with the header
-  block's record), the floor is max(its built-in minimum, counter − base);
+  defined attributes (read at their fixed handles; bootloader/DESIGN.md
+  item 2), the floor is max(its built-in minimum, counter − base);
   configs on the ESP never raise it, so a newer config copied there, or a
   security update whose kernel hangs, can't stop the old slot booting. The
-  loader treats the TPM as cleared only when the SRK, the counter or the
-  base is missing or has a different name (reported as tampering): the
+  loader treats the TPM as cleared only when the counter or the base is
+  missing or not defined exactly as Optimal defines them (rules compiled
+  into the loader, since every record it could compare names with is
+  root-writable; an SRK that differs from the recorded name only warns;
+  bootloader/DESIGN.md item 2), reported as tampering: the
   floor is then max(its built-in minimum, the highest SVN among the
   bootable configs on the ESP, a config counting only if its slot's kernel
   and modules are present and match its hashes), so it is never above the

@@ -9,6 +9,7 @@ use crate::efi;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
+use optimal_boot_core::tpmnv;
 
 pub const PCR_CONFIG: u32 = 8;
 pub const PCR_IMAGES: u32 = 9;
@@ -114,6 +115,64 @@ impl Tpm {
         };
         // SAFETY: [first, first + len) is the firmware's event log.
         Some(unsafe { core::slice::from_raw_parts(first as *const u8, len) }.to_vec())
+    }
+
+    /// Sends one command through `SubmitCommand`. Returns false if the
+    /// firmware call fails; the response code is the caller's to check.
+    /// A TPM that answers "retry", "yielded" or "testing" gets the command
+    /// again, up to 8 times with a 10 ms pause.
+    fn submit(&self, cmd: &[u8], rsp: &mut [u8]) -> bool {
+        for _ in 0..8 {
+            // SAFETY: buffers valid for the given sizes.
+            let s = unsafe {
+                ((*self.proto).submit_command)(
+                    self.proto,
+                    cmd.len() as u32,
+                    cmd.as_ptr(),
+                    rsp.len() as u32,
+                    rsp.as_mut_ptr(),
+                )
+            };
+            if s != efi::SUCCESS || rsp.len() < 10 {
+                return false;
+            }
+            let rc = u32::from_be_bytes(rsp[6..10].try_into().unwrap());
+            if !tpmnv::is_retry(rc) {
+                return true;
+            }
+            (boot_services().stall)(10_000);
+        }
+        false
+    }
+
+    /// One anti-rollback NV index: its public area and its 8-byte value.
+    pub fn nv_index(&self, handle: u32) -> tpmnv::Index {
+        let mut rsp = [0u8; 512];
+        if !self.submit(&tpmnv::nv_read_public_cmd(handle), &mut rsp) {
+            return tpmnv::Index::Failed;
+        }
+        let public = match tpmnv::parse_nv_read_public(&rsp) {
+            Ok(p) => p,
+            Err(tpmnv::Fail::Rc(rc)) if tpmnv::is_missing_handle(rc) => {
+                return tpmnv::Index::Missing;
+            }
+            Err(_) => return tpmnv::Index::Failed,
+        };
+        let value = if self.submit(&tpmnv::nv_read_cmd(handle), &mut rsp) {
+            tpmnv::parse_nv_read(&rsp)
+        } else {
+            Err(tpmnv::Fail::Malformed)
+        };
+        tpmnv::Index::Present(public, value)
+    }
+
+    /// The name of the persistent object at `handle` (the SRK).
+    pub fn object_name(&self, handle: u32, out: &mut [u8; 66]) -> Option<usize> {
+        let mut rsp = [0u8; 1024];
+        if !self.submit(&tpmnv::read_public_cmd(handle), &mut rsp) {
+            return None;
+        }
+        tpmnv::parse_read_public_name(&rsp, out).ok()
     }
 
     /// Reads SHA-256 PCR values with TPM2_PCR_Read (for the CI report).
