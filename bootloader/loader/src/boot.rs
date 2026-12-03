@@ -22,7 +22,7 @@ use optimal_boot_core::memmap::{self, EfiRegion, Event, Override};
 use optimal_boot_core::paging::{self, FrameSource, Mapper};
 use optimal_boot_core::protocol::{self as lp, Feature, MemmapEntry};
 use optimal_boot_core::rng::Drbg;
-use optimal_boot_core::{config, elf, kaslr, scan, sig, svn};
+use optimal_boot_core::{config, elf, kaslr, scan, sig, svn, tpmnv};
 
 const MAX_KERNEL: u64 = 512 << 20;
 const MAX_MODULE: u64 = 1 << 30;
@@ -345,16 +345,54 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
     };
 
     // ---- Anti-rollback, before any file the config names is read ----
-    // No anti-rollback counter or floor variable is read yet (DESIGN.md
-    // lists that as still to do), so the floor is the newest config present
-    // and never below the built-in minimum. For now the configs counted are
-    // this boot's candidates (one slot, or both recovery copies), so the
-    // newest present is the chosen one.
-    let floor = svn::floor(
-        MIN_CONFIG_SVN,
-        svn::Authority::None(svn::NoAuthority::NotSetUp),
-        Some(cfg.svn),
-    );
+    // The TPM counter and its base, at fixed handles with fixed attribute
+    // rules (core/src/tpmnv.rs). Nothing the loader state says can lower
+    // the floor: the recorded SRK name only turns "not set up" into
+    // "cleared" (the same rule) and adds a warning.
+    let (srk_rec, srk_len) = slots::recorded_srk_name();
+    let srk_rec = &srk_rec[..srk_len];
+    let authority = match &tpm {
+        Some(t) => {
+            let counter = t.nv_index(tpmnv::COUNTER_HANDLE);
+            let base = t.nv_index(tpmnv::BASE_HANDLE);
+            tpmnv::authority(true, counter, base, !srk_rec.is_empty())
+        }
+        None => tpmnv::authority(
+            false,
+            tpmnv::Index::Missing,
+            tpmnv::Index::Missing,
+            !srk_rec.is_empty(),
+        ),
+    };
+    let mut srk_read = [0u8; 66];
+    let srk_read = tpm
+        .as_ref()
+        .and_then(|t| t.object_name(tpmnv::SRK_HANDLE, &mut srk_read))
+        .map(|n| &srk_read[..n]);
+    // A counter below its base cannot happen on an intact TPM, and
+    // svn::floor treats it as cleared too.
+    let cleared = match authority {
+        svn::Authority::None(svn::NoAuthority::TpmCleared) => true,
+        svn::Authority::TpmCounter { counter, base } => counter < base,
+        _ => false,
+    };
+    if cleared {
+        println!(
+            "TPM: WARNING: the anti-rollback counter is missing or not as Optimal defines it: the TPM was cleared or tampered with"
+        );
+    }
+    if authority == svn::Authority::None(svn::NoAuthority::TpmUnreadable) {
+        println!("TPM: WARNING: the anti-rollback counter could not be read");
+    }
+    if tpmnv::srk_check(srk_rec, srk_read) == tpmnv::SrkCheck::Differs {
+        println!(
+            "TPM: WARNING: the storage root key differs from the one recorded: the TPM was cleared or the record was changed"
+        );
+    }
+    // For the newest-config rule, the configs counted are this boot's
+    // candidates (one slot, or both recovery copies), so the newest present
+    // is the chosen one.
+    let floor = svn::floor(MIN_CONFIG_SVN, authority, Some(cfg.svn));
     if !svn::admits(floor, cfg.svn) {
         fail!(
             "{cfg_path}: config SVN {} is below the floor {} ({}); reinstall from signed media",
