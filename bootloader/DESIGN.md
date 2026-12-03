@@ -32,12 +32,16 @@ Rules for the code:
    SHA-512 hash DRBG (`core/src/rng.rs`), so one good source is enough and a
    bad source cannot weaken the others.
 2. Read `SecureBoot` and `SetupMode`, and report them.
-3. Read `/boot/optimal-boot.conf` (at most 64 KiB) and
-   `/boot/optimal-boot.conf.sig` from the loader's own volume. Verify the
+3. Pick the slot from the loader state and write the state change first
+   (item 3 below). Read that slot's `optimal-boot.conf` (at most 64 KiB)
+   and `optimal-boot.conf.sig` from the loader's own volume (from `/boot`
+   on a single-config volume). Verify the
    signature against the keys compiled into the loader. There is no build
-   or runtime option that skips this check.
+   or runtime option that skips this check. Measure the loader's SVN and
+   the signing key's ID into PCR 8.
 4. Parse the config strictly. Unknown statements, duplicates and bad values
-   are errors, never warnings.
+   are errors, never warnings. Refuse it if its SVN is below the floor
+   (Security version number, below).
 5. Measure the config into PCR 8.
 6. Pick the entry: the default, or the menu if `timeout` is above 0. The
    menu chooses between signed entries only. It cannot edit a command line.
@@ -59,7 +63,9 @@ runs.
 ## File formats (done)
 
 **Config** (`core/src/config.rs`). Printable ASCII, one statement per line,
-`#` starts a comment. The first statement must be `optimal-boot-config 1`.
+`#` starts a comment. The first statement must be `optimal-boot-config 1`
+or `optimal-boot-config 2`. Format 2 requires the global `svn <n>` (a u64);
+a format 1 config has SVN 0, so any non-zero floor refuses it.
 
 | Limit | Value |
 |---|---|
@@ -90,11 +96,11 @@ replayed as a config signature.
 `OPTIMAL_BOOT_PUBKEYS` at build time. Changing them means a new, signed
 loader binary.
 
-## Measurements (done, with SVN planned)
+## Measurements (done)
 
 | PCR | Event (EV_IPL, SHA-256 bank required) | Order |
 |---|---|---|
-| 8 | the loader's SVN (planned, see below) | first |
+| 8 | `optimal-boot svn loader=<n> config-key=<64 hex>` | first |
 | 8 | the whole config file | 2 |
 | 8 | `optimal-boot entry <id> cmdline <cmdline>` | 3 |
 | 9 | the kernel file, then each module file in config order | after PCR 8 |
@@ -106,7 +112,9 @@ If the SHA-256 bank is off, or a measurement fails, the loader boots with a
 warning: sealed secrets will not unlock, so failing safe is automatic. If
 there is no TPM, it boots unmeasured and says so. CI (`tpm` case) replays
 the event log against the PCRs, and checks that the PCR 9 kernel digest is
-the SHA-256 of the kernel.
+the SHA-256 of the kernel and that the SVN event comes first in PCR 8. The
+`measured` Secure Boot case and the `measured` SVN case compare PCR 8 with
+a replay computed on the host.
 
 ## Handoff (done)
 
@@ -315,67 +323,136 @@ each must fail before its code lands.
   boot of a correctly signed config whose image has a flipped block is
   refused by the kernel (Phase 4 test).
 
-### 2. Security version number and anti-rollback
+### 2. Security version number and anti-rollback (part 1 done)
 
-- **Config:** the global statement `svn <n>` (a u64) is already parsed, but
-  nothing enforces or measures it yet. It becomes required from config
-  format 2.
-- **Loader:** a built-in `MIN_CONFIG_SVN` is compiled in next to the trusted
-  keys. The loader also measures its own SVN (`LOADER_SVN`) as the first
-  PCR 8 event: `optimal-boot svn loader=<n> config-key=<key id>`.
-- **Floor:**
-  - B1: a TPM NV counter, with its index and policy as in boot.md.
-  - B2 (no TPM): an authenticated, boot-services-only UEFI variable
-    `OptimalBootFloor`. If the variable is missing or corrupt, the floor is
-    the highest SVN among the configs on the ESP.
-  - After a TPM clear, the floor is
-    `max(MIN_CONFIG_SVN, highest SVN present)`.
-- **Rule:** a config whose `svn` is below the floor is refused before
-  anything is read. A config at or above the floor boots.
+**Done** (`core/src/svn.rs`, `svn.txt`, `scripts/svn-case.sh`):
+
+- **Config:** format 2 requires `svn <n>` (a u64). Format 1 still parses,
+  as SVN 0.
+- **Loader:** `bootloader/svn.txt` (shared by the boot stages through `build-support/svn.rs`) holds `LOADER_SVN` and `MIN_CONFIG_SVN`,
+  compiled in next to the trusted keys (both 1 today). The environment
+  variables `OPTIMAL_BOOT_LOADER_SVN` and `OPTIMAL_BOOT_MIN_CONFIG_SVN`
+  override them for test loaders only. Release builds use the file.
+- **Measurement:** the first PCR 8 event, right after the signature check
+  of the chosen config, is the text
+  `optimal-boot svn loader=<n> config-key=<key id>` (the key id is the
+  SHA-256 of the Ed25519 public key, 64 lowercase hex digits). The event
+  data is the text itself, so a host replay can rebuild it.
+- **Floor rules** (`svn::floor`), the same for every source:
+  - TPM counter and base present with their recorded names:
+    `max(MIN_CONFIG_SVN, counter − base)`. A counter below its base cannot
+    happen on an intact TPM, so it is treated as a cleared TPM.
+  - B2 floor variable present and well formed:
+    `max(MIN_CONFIG_SVN, variable)`.
+  - Otherwise (nothing set up yet, a cleared TPM, a missing or corrupt
+    variable): `max(MIN_CONFIG_SVN, highest SVN among the bootable configs
+    on the ESP)`, so the floor is never above the newest config that can
+    boot unless the built-in minimum is.
+- **Rule:** a config below the floor is refused before any file it names is
+  read: `OPTIMAL-BOOT: FATAL: /boot/optimal-boot.conf: config SVN <s> is
+  below the floor <f> (<rule>); reinstall from signed media`. Otherwise the
+  console prints `SVN: loader <n>, config <s>, floor <f> (<rule>)`.
+- **Tests:** host tests work the rules by hand and fuzz them against a
+  model (never below the minimum; an authority ignores the ESP; without one
+  the floor never shuts out the newest config unless the minimum does).
+  `scripts/svn-case.sh` boots: a config at the minimum (boots), SVN 0
+  (refused), a loader built with minimum 5 against configs 5, 4 and
+  2^64 − 1, and a swtpm boot whose PCR 8 must equal a host replay with the
+  SVN event first. Four mutants of the floor code must each be caught by a
+  case.
+
+**Not done yet:**
+
+- Part 2, the TPM counter (B1). The loader reads the anti-rollback counter
+  and its write-once base with `TPM2_NV_ReadPublic` and `TPM2_NV_Read`,
+  compares their names with the record, and uses the counter rule. Until
+  then the loader runs the "nothing set up yet" rule. Tests (swtpm, with
+  the indexes defined on the host by a test tool we write): a counter
+  pre-incremented to 10^6 gives the right floor, a config below the floor
+  is refused, a config at it boots, a cleared TPM falls back to the newest
+  config and warns, and a counter below its base reads as cleared.
+- Part 3, the B2 floor variable `OptimalBootFloor` (authenticated,
+  boot-services-only). Missing or corrupt gives the highest-present rule.
+- With A/B slots (item 3), "the bootable configs on the ESP" becomes every
+  slot's config whose kernel and modules are present and match their
+  hashes. With one config today, it is that config.
 - **Raises:** the loader never raises the floor. User space does, after a
   health check, exactly as boot.md orders it.
 - **Key revocation:** a revoked config-signing key is removed from the
   trusted set by a loader SVN bump. Its key id is in PCR 8, so the TPM
-  policy also sees which key signed.
-- **Tests (swtpm):**
-  - A config below the floor is refused.
-  - A config at the floor boots.
-  - After a TPM clear, an old config below `MIN_CONFIG_SVN` is refused.
-  - The B2 variable missing gives the highest-present rule.
-  - A config signed by a revoked key is refused.
-  - A PCR 8 replay shows the SVN event first.
+  policy also sees which key signed. A config signed by a key the loader
+  does not trust is already refused (the `foreign-config` Secure Boot case).
 
-### 3. A/B slots, a 3-try counter and a recovery entry
+### 3. A/B slots, a 3-try counter and a recovery entry (part 1 done)
 
-- **State** lives in a non-volatile UEFI variable `OptimalBootState` (32
-  bytes, CRC-32 protected): `magic`, `version`, `slot_a_tries`,
-  `slot_b_tries`, `slot_a_good`, `slot_b_good`, `active`, `last_booted`. It
-  is readable and writable at runtime, so user space can mark a slot good.
-  It is not trusted for security: a forged state can only pick between
-  signed, above-floor slots.
-- **Config:** entries gain `slot a|b|recovery`. There is exactly one
-  `recovery` entry, a signed read-only recovery system.
-- **Order:**
-  1. Read the state. If it is missing or bad, use slot A with 3 tries.
-  2. If the active slot is not good, decrement its tries and write the
-     state **before** reading any file.
-  3. If its tries were already 0, switch to the other slot. If both are at
-     0, boot the recovery entry.
-  4. If the write fails, boot the current slot and report it on the console
-     and in the handoff, never loop.
-- **Loader updates** use their own trial: two loader directories, two
-  `Boot####` entries, and `\EFI\BOOT\BOOTX64.EFI` as the fallback. A new
-  loader is first started through `BootNext`. `BootOrder` changes only
-  after user space marks it good.
-- **Tests:**
-  - A kernel that hangs before user space is back on the old slot within 3
-    boots, with no key press.
-  - Both slots bad boots the recovery entry.
-  - A full variable store boots the current slot and reports it.
-  - A power cut during the state write is safe (QEMU `-no-reboot` with the
-    write interrupted).
-  - A loader that hangs after `ExitBootServices` is back on the old loader
-    on the next boot.
+boot.md ("The system image", "Boot counting", "Recovery image") sets the
+requirements; this is how the loader meets them.
+
+**Done** (`core/src/bootstate.rs`, `loader/src/slots.rs`,
+`scripts/slots-case.sh`):
+
+- **Layout.** `/EFI/optimal/slot-a/` and `slot-b/` each hold a signed
+  `optimal-boot.conf` (with its own SVN) and the files it names.
+  `/EFI/optimal/recovery-1/` and `recovery-2/` hold the two recovery
+  copies. A volume with neither slot config is a single-config install read
+  from `/boot`, with no boot counting (test images, removable media; boot.md
+  gives B4 no boot counting either).
+- **State** is a 256-byte record (layout in `bootstate.rs`: magic
+  `OPTBST01`, a version, the active slot, tries left per slot, good and bad
+  flags per slot, the loader tries counter, the hibernation image's slot,
+  a pending "commit SVN n" request, the RTC offset, the SRK name and the
+  PK, KEK and db digests of the last good boot, then a CRC-32C). It lives
+  in two non-volatile, boot-services-and-runtime UEFI variables,
+  `OptimalBootState1` and `OptimalBootState2`, under Optimal Boot's vendor
+  GUID `3cca6d73-d5eb-4d0b-bcf8-d3a3ab403d90`. The loader reads the valid
+  one with the higher version and writes the next state to the other, so a
+  power cut during a write leaves the previous state. Every reserved byte
+  must be zero and every field in range; a variable with other attributes
+  is ignored. Neither valid gives slot A on trial with 3 tries.
+- **Order**, before any config is read:
+  1. A pending hibernation image boots the slot that made it, writing
+     nothing (unless that slot is marked bad).
+  2. If the active slot is usable (not bad, and good or with a try left),
+     boot it. Otherwise, if the other slot is usable, make it active.
+     Otherwise boot the recovery image.
+  3. Booting a slot that is not marked good uses one try. The new state
+     (version + 1) is written before anything else is read.
+  4. If that write fails, boot the slot last marked good, never a slot on
+     trial; with none good, the recovery image. A version at its maximum is
+     handled the same way. The loader never loops.
+- **Recovery** boots the newest of the two copies whose config is valid and
+  at or above the floor.
+- **Not trusted for security:** a forged state can only pick between
+  signed, above-floor slots and the recovery image.
+- **Tests:** host tests work the record layout and every decision by hand,
+  fuzz decode (only what encode writes is accepted), decide (against a
+  model) and a torn write (old or new state, never anything else), and
+  simulate the hanging update. `scripts/slots-case.sh` boots OVMF with a
+  persistent variable store that `scripts/bootstate.py`, a second encoder
+  of the record, sets and reads: no state, a good slot, an update whose
+  kernel never gets marked good (three boots of B, then A), a bad flag, both
+  slots failed (the newer recovery copy), both failed with the newer copy's
+  config torn (the older copy), a torn
+  second variable and a newer second variable. Six mutants must each be
+  caught by a case.
+
+**Not done yet:**
+
+- A failing state write in a boot test (needs a quirk-injector hook on
+  `SetVariable`), and a power cut during the write on a real boot (the
+  torn-write property is tested on the host).
+- Handing the booted slot, the reason and the boot disk's GPT GUID to the
+  kernel (a new Optimal-specific request), so user space can mark the slot
+  good or bad.
+- The safe-mode entry, whose boots leave tries, flags and the floor alone.
+- Counting every slot's and recovery copy's config for the SVN floor's
+  "highest present" rule (today: this boot's candidates).
+- **Loader updates** with their own trial: two loader directories
+  (`\EFI\optimal\loader-a`, `loader-b`), two `Boot####` entries and
+  `\EFI\BOOT\BOOTX64.EFI` as the fallback. A new loader is first started
+  through `BootNext`; `BootOrder` changes only after user space marks it
+  good. Test: a loader that hangs after `ExitBootServices` is back on the
+  old loader on the next boot.
 
 ### 4. PIN entry page
 

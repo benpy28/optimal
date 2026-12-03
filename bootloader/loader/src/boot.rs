@@ -7,7 +7,10 @@ use crate::handoff::{self, Block};
 use crate::memory::{self, Arena, PAGE, Pages};
 use crate::platform::{self, Identity};
 use crate::tpm::{self, Tpm};
-use crate::{NAME, TRUSTED_KEYS, VERSION, fatal, gop, hw, menu, mp, println};
+use crate::{
+    LOADER_SVN, MIN_CONFIG_SVN, NAME, TRUSTED_KEYS, VERSION, fatal, gop, hw, menu, mp, println,
+    slots,
+};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -19,10 +22,8 @@ use optimal_boot_core::memmap::{self, EfiRegion, Event, Override};
 use optimal_boot_core::paging::{self, FrameSource, Mapper};
 use optimal_boot_core::protocol::{self as lp, Feature, MemmapEntry};
 use optimal_boot_core::rng::Drbg;
-use optimal_boot_core::{config, elf, kaslr, scan, sig};
+use optimal_boot_core::{config, elf, kaslr, scan, sig, svn};
 
-const CONFIG_PATH: &str = "/boot/optimal-boot.conf";
-const SIG_PATH: &str = "/boot/optimal-boot.conf.sig";
 const MAX_KERNEL: u64 = 512 << 20;
 const MAX_MODULE: u64 = 1 << 30;
 const BELOW_4G: u64 = 0xffff_f000;
@@ -36,6 +37,34 @@ struct Loaded {
     string: String,
     pages: Pages,
     size: u64,
+}
+
+/// Reads `<dir>/optimal-boot.conf` and its `.sig` and checks the signature
+/// against the built-in keys. The config's pages stay allocated for the
+/// whole boot. Returns the bytes and the index of the key that signed them,
+/// or the message to fail with.
+fn read_signed_config(vol: &Volume, dir: &str) -> Result<(&'static [u8], usize), String> {
+    let cfg_path = format!("{dir}/optimal-boot.conf");
+    let sig_path = format!("{cfg_path}.sig");
+    let (mut cfg_pages, cfg_len) = vol
+        .read(&cfg_path, config::MAX_CONFIG_SIZE as u64)
+        .map_err(|e| format!("{cfg_path}: {}", e.describe()))?;
+    let (mut sig_pages, sig_len) = vol
+        .read(&sig_path, 4096)
+        .map_err(|e| format!("{sig_path}: {} (the config must be signed)", e.describe()))?;
+    let cfg_bytes: &'static [u8] = {
+        let b = cfg_pages.bytes();
+        // SAFETY: Pages has no Drop: the allocation lives until the kernel
+        // runs; nothing frees it.
+        unsafe { core::slice::from_raw_parts(b.as_ptr(), cfg_len as usize) }
+    };
+    let key = sig::verify(
+        cfg_bytes,
+        &sig_pages.bytes()[..sig_len as usize],
+        &TRUSTED_KEYS,
+    )
+    .map_err(|e| format!("{cfg_path}: {}", e.describe()))?;
+    Ok((cfg_bytes, key))
 }
 
 fn read_var_u8(name: &[u16]) -> Option<u8> {
@@ -261,41 +290,91 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
         Ok(v) => v,
         Err(e) => fail!("{}", e.describe()),
     };
-    let (mut cfg_pages, cfg_len) = match vol.read(CONFIG_PATH, config::MAX_CONFIG_SIZE as u64) {
-        Ok(f) => f,
-        Err(e) => fail!("{CONFIG_PATH}: {}", e.describe()),
+    // The slot (and the state write that uses one of its tries) comes
+    // before any config is read.
+    let chosen = slots::choose(&vol);
+    // One directory, or the two recovery copies: the newest valid config.
+    let mut best: Option<(&'static str, &'static [u8], usize, u64)> = None;
+    let mut first_err: Option<String> = None;
+    for &dir in chosen.dirs {
+        match read_signed_config(&vol, dir) {
+            Ok((bytes, key)) => match config::parse(bytes) {
+                Ok(c) => {
+                    if best.is_none_or(|b| c.svn > b.3) {
+                        best = Some((dir, bytes, key, c.svn));
+                    }
+                }
+                Err(e) => {
+                    first_err.get_or_insert(format!(
+                        "{dir}/optimal-boot.conf line {}: {}",
+                        e.line,
+                        e.kind.describe()
+                    ));
+                }
+            },
+            Err(m) => {
+                first_err.get_or_insert(m);
+            }
+        }
+    }
+    let Some((cfg_dir, cfg_bytes, key_index, _)) = best else {
+        fail!("{}", first_err.unwrap_or_default());
     };
-    let (mut sig_pages, sig_len) = match vol.read(SIG_PATH, 4096) {
-        Ok(f) => f,
-        Err(e) => fail!("{SIG_PATH}: {} (the config must be signed)", e.describe()),
-    };
-    // SAFETY-free: Pages::bytes gives the file contents; keep them alive.
-    let cfg_bytes: &'static [u8] = {
-        let b = cfg_pages.bytes();
-        // SAFETY: the pages live until the kernel runs; nothing frees them.
-        unsafe { core::slice::from_raw_parts(b.as_ptr(), cfg_len as usize) }
-    };
-    let sig_bytes = &sig_pages.bytes()[..sig_len as usize];
-    let key_index = match sig::verify(cfg_bytes, sig_bytes, &TRUSTED_KEYS) {
-        Ok(i) => i,
-        Err(e) => fail!("{CONFIG_PATH}: {}", e.describe()),
-    };
+    let cfg_path = format!("{cfg_dir}/optimal-boot.conf");
+    let key_id = sig::key_id(&TRUSTED_KEYS[key_index]);
     println!(
-        "Config: signature valid (key {})",
-        Hex(&sig::key_id(&TRUSTED_KEYS[key_index])[..8])
+        "Config: {cfg_path} ({}), signature valid (key {})",
+        chosen.label,
+        Hex(&key_id[..8])
     );
-    let cfg = match config::parse(cfg_bytes) {
-        Ok(c) => c,
-        Err(e) => fail!("{CONFIG_PATH} line {}: {}", e.line, e.kind.describe()),
-    };
 
+    // The first PCR 8 event: the loader's SVN and the key that signed the
+    // config, so a policy sees both before anything the config says.
     let tpm = Tpm::find();
     let mut measured_ok = true;
+    if let Some(t) = &tpm {
+        let mut ev = [0u8; 128];
+        let n = svn::event_text(LOADER_SVN, &key_id, &mut ev);
+        let text = core::str::from_utf8(&ev[..n]).unwrap_or("");
+        measured_ok &= t.measure(tpm::PCR_CONFIG, text.as_bytes(), text);
+    }
+
+    let cfg = match config::parse(cfg_bytes) {
+        Ok(c) => c,
+        Err(e) => fail!("{cfg_path} line {}: {}", e.line, e.kind.describe()),
+    };
+
+    // ---- Anti-rollback, before any file the config names is read ----
+    // No anti-rollback counter or floor variable is read yet (DESIGN.md
+    // lists that as still to do), so the floor is the newest config present
+    // and never below the built-in minimum. For now the configs counted are
+    // this boot's candidates (one slot, or both recovery copies), so the
+    // newest present is the chosen one.
+    let floor = svn::floor(
+        MIN_CONFIG_SVN,
+        svn::Authority::None(svn::NoAuthority::NotSetUp),
+        Some(cfg.svn),
+    );
+    if !svn::admits(floor, cfg.svn) {
+        fail!(
+            "{cfg_path}: config SVN {} is below the floor {} ({}); reinstall from signed media",
+            cfg.svn,
+            floor.value,
+            floor.rule.describe()
+        );
+    }
+    println!(
+        "SVN: loader {LOADER_SVN}, config {}, floor {} ({})",
+        cfg.svn,
+        floor.value,
+        floor.rule.describe()
+    );
+
     if let Some(t) = &tpm {
         measured_ok &= t.measure(
             tpm::PCR_CONFIG,
             cfg_bytes,
-            &format!("optimal-boot config {CONFIG_PATH}"),
+            &format!("optimal-boot config {cfg_path}"),
         );
     }
 

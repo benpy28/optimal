@@ -1766,6 +1766,9 @@ fn tpm_log(t: &mut T, c: &Ctx) {
     let algs = &algs[..n];
     let mut events = 0;
     let mut kernel_digest_ok = None;
+    // Our PCR 8 events in order: (is it the SVN event, its data is well formed).
+    let mut pcr8_first: Option<bool> = None;
+    let mut pcr8_count = 0;
     let file = req::response(&req::EXEC_FILE);
     while at < b.len() {
         let Some(len) = tcg::event2_size(b, at, algs) else {
@@ -1791,6 +1794,12 @@ fn tpm_log(t: &mut T, c: &Ctx) {
         }
         let dlen = u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
         let data = &b[o + 4..o + 4 + dlen];
+        if pcr == 8 && typ == 0xd && data.starts_with(b"optimal-boot ") {
+            pcr8_count += 1;
+            if pcr8_first.is_none() {
+                pcr8_first = Some(svn_event_ok(data));
+            }
+        }
         if pcr == 9
             && typ == 0xd
             && data.starts_with(b"optimal-boot kernel ")
@@ -1809,8 +1818,40 @@ fn tpm_log(t: &mut T, c: &Ctx) {
             kernel_digest_ok == Some(true),
             "PCR 9 kernel event: {kernel_digest_ok:?}"
         );
+        // DESIGN.md: the loader's SVN and the config key come first in
+        // PCR 8, then the config, then the entry.
+        check!(
+            t,
+            "tpm-svn-first",
+            pcr8_first == Some(true) && pcr8_count == 3,
+            "first PCR 8 event is the SVN event: {pcr8_first:?}, {pcr8_count} PCR 8 events (want 3)"
+        );
     }
     println!("info tpm: {events} events");
+}
+
+/// `optimal-boot svn loader=<decimal u64> config-key=<64 lowercase hex>`.
+fn svn_event_ok(data: &[u8]) -> bool {
+    let Some(rest) = data.strip_prefix(b"optimal-boot svn loader=") else {
+        return false;
+    };
+    let Some(sp) = rest.iter().position(|&b| b == b' ') else {
+        return false;
+    };
+    let (num, key) = (&rest[..sp], &rest[sp + 1..]);
+    let num_ok = !num.is_empty()
+        && num.len() <= 20
+        && num.iter().all(u8::is_ascii_digit)
+        && (num.len() == 1 || num[0] != b'0')
+        && core::str::from_utf8(num).is_ok_and(|s| s.parse::<u64>().is_ok());
+    let Some(hex) = key.strip_prefix(b"config-key=") else {
+        return false;
+    };
+    num_ok
+        && hex.len() == 64
+        && hex
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
 fn bootloader_name(c: &Ctx) -> Option<&'static str> {
