@@ -159,6 +159,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "optimal-style"
+version = "0.1.0"
+dependencies = [
+ "optimal-css",
+ "optimal-dom",
+ "optimal-html",
+ "optimal-selectors",
+ "optimal-wtf8",
+ "proptest",
+]
+
+[[package]]
 name = "optimal-wtf8"
 version = "0.1.0"
 dependencies = [
