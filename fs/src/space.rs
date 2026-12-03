@@ -163,6 +163,72 @@ fn fresh_free(total: u64, level: u32, idx: u64) -> u64 {
     blocks_in(total, level, idx) - reserved
 }
 
+/// Marks blocks `[b, end)` used (`used`) or free in one bitmap whose bit 0
+/// is block `first`. Refuses, changing nothing, if any of them is already
+/// in that state, returning the first such block.
+fn flip_run(
+    words: &mut [u64],
+    first: u64,
+    b: u64,
+    end: u64,
+    used: bool,
+) -> core::result::Result<(), u64> {
+    for x in b..end {
+        let bit = x - first;
+        let (w, m) = ((bit / 64) as usize, 1u64 << (bit % 64));
+        if (words[w] & m != 0) == used {
+            return Err(x);
+        }
+    }
+    for x in b..end {
+        let bit = x - first;
+        words[(bit / 64) as usize] ^= 1u64 << (bit % 64);
+    }
+    Ok(())
+}
+
+/// First fit in one bitmap whose bit 0 is block `first`: the first block in
+/// `[from, end)` that is free and not quarantined, extended while the next
+/// block is too, up to `want` blocks. `quarantined_until(b)` is the end of
+/// the quarantined run starting at `b`, if `b` is quarantined.
+fn find_run(
+    words: &[u64],
+    first: u64,
+    end: u64,
+    from: u64,
+    want: u64,
+    quarantined_until: impl Fn(u64) -> Option<u64>,
+) -> Option<(u64, u64)> {
+    let mut b = from.max(first);
+    while b < end {
+        let bit = b - first;
+        let w = words[(bit / 64) as usize];
+        if bit.is_multiple_of(64) && w == u64::MAX {
+            b += 64;
+            continue;
+        }
+        if w & (1 << (bit % 64)) != 0 {
+            b += 1;
+            continue;
+        }
+        if let Some(qe) = quarantined_until(b) {
+            b = qe;
+            continue;
+        }
+        let mut e = b + 1;
+        while e < end && e - b < want {
+            let bit = e - first;
+            if words[(bit / 64) as usize] & (1 << (bit % 64)) != 0 || quarantined_until(e).is_some()
+            {
+                break;
+            }
+            e += 1;
+        }
+        return Some((b, e - b));
+    }
+    None
+}
+
 impl Space {
     pub fn total_blocks(&self) -> u64 {
         self.total
@@ -556,23 +622,15 @@ impl Space {
             let chunk_end = end.min((i + 1) * BITS_PER_BMP);
             let first = i * BITS_PER_BMP;
             let bm = self.load(io, i)?;
-            for x in b..chunk_end {
-                let bit = x - first;
-                let (w, m) = ((bit / 64) as usize, 1u64 << (bit % 64));
-                if (bm.words[w] & m != 0) == used {
-                    return Err(Error::Corrupt(
-                        if used {
-                            "allocating a used block"
-                        } else {
-                            "double free"
-                        },
-                        x,
-                    ));
-                }
-            }
-            for x in b..chunk_end {
-                let bit = x - first;
-                bm.words[(bit / 64) as usize] ^= 1u64 << (bit % 64);
+            if let Err(x) = flip_run(&mut bm.words[..], first, b, chunk_end, used) {
+                return Err(Error::Corrupt(
+                    if used {
+                        "allocating a used block"
+                    } else {
+                        "double free"
+                    },
+                    x,
+                ));
             }
             let n = (chunk_end - b) as i64;
             self.touch(io, i, if used { -n } else { n })?;
@@ -1174,36 +1232,10 @@ impl Space {
         let first = i * BITS_PER_BMP;
         let end = (first + BITS_PER_BMP).min(self.total);
         self.load(io, i)?;
-        let mut b = from.max(first);
-        while b < end {
-            let words = &self.bmps[&i].words;
-            let bit = b - first;
-            let w = words[(bit / 64) as usize];
-            if bit.is_multiple_of(64) && w == u64::MAX {
-                b += 64;
-                continue;
-            }
-            if w & (1 << (bit % 64)) != 0 {
-                b += 1;
-                continue;
-            }
-            if let Some(qe) = self.quarantined_until(b) {
-                b = qe;
-                continue;
-            }
-            let mut e = b + 1;
-            while e < end && e - b < want {
-                let bit = e - first;
-                if words[(bit / 64) as usize] & (1 << (bit % 64)) != 0
-                    || self.quarantined_until(e).is_some()
-                {
-                    break;
-                }
-                e += 1;
-            }
-            return Ok(Some((b, e - b)));
-        }
-        Ok(None)
+        let words = &self.bmps[&i].words[..];
+        Ok(find_run(words, first, end, from, want, |b| {
+            self.quarantined_until(b)
+        }))
     }
 
     /// Writes the space map, the chunk table and the free log for commit
@@ -1697,5 +1729,92 @@ mod proofs {
     #[kani::unwind(6)]
     fn children_tile_level_5() {
         children_tile_their_parent(5);
+    }
+
+    /// The helpers only split a block into (word, bit) and never depend on
+    /// where a block sits otherwise, so the proofs use two words and let
+    /// runs, starts and ends range over blocks LO..HI, a window across the
+    /// word boundary (which also reaches the whole-word skip at block 64).
+    /// With all 128 blocks and any `want`, the solver ran out of memory.
+    const LO: u64 = 56;
+    const HI: u64 = 72;
+    const MAX_WANT: u64 = 4;
+
+    fn bit(words: &[u64; 2], x: u64) -> bool {
+        words[(x / 64) as usize] >> (x % 64) & 1 == 1
+    }
+
+    /// `flip_run` either sets every block of the run to the wanted state
+    /// and touches nothing else, or refuses at the first block already in
+    /// that state and changes nothing. So allocating never takes a used
+    /// block and freeing never frees a free one.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn flip_run_changes_exactly_the_run_or_nothing() {
+        let before: [u64; 2] = kani::any();
+        let mut words = before;
+        let (b, end, used): (u64, u64, bool) = (kani::any(), kani::any(), kani::any());
+        kani::assume(LO <= b && b <= end && end <= HI);
+        let x: u64 = kani::any();
+        kani::assume(x < 128);
+        match flip_run(&mut words, 0, b, end, used) {
+            Ok(()) => {
+                if b <= x && x < end {
+                    assert!(bit(&before, x) != used && bit(&words, x) == used);
+                } else {
+                    assert_eq!(bit(&words, x), bit(&before, x));
+                }
+            }
+            Err(f) => {
+                assert_eq!(words, before);
+                assert!(b <= f && f < end && bit(&before, f) == used);
+                if b <= x && x < f {
+                    assert!(bit(&before, x) != used);
+                }
+            }
+        }
+    }
+
+    /// `find_run` returns the first block at or after `from` that is free
+    /// and not quarantined, with as many following blocks as are too (up to
+    /// `want`), and `None` only when there is no such block. So the
+    /// allocator never hands out a used or quarantined block. Quarantine is
+    /// any set of blocks; `quarantined_until` reports the end of the run
+    /// that starts at a block, as `Space::quarantined_until` does.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn find_run_is_first_fit_over_free_unquarantined_blocks() {
+        let words: [u64; 2] = kani::any();
+        // Quarantine: any set of blocks in the window (bit x - LO).
+        let quarantine: u64 = kani::any();
+        kani::assume(quarantine >> (HI - LO) == 0);
+        let held = |x: u64| (LO..HI).contains(&x) && quarantine >> (x - LO) & 1 == 1;
+        let until = |b: u64| held(b).then(|| b + (quarantine >> (b - LO)).trailing_ones() as u64);
+        let ok = |x: u64| !bit(&words, x) && !held(x);
+        let (end, from, want): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        kani::assume(LO <= from && from <= HI && end <= HI);
+        kani::assume((1..=MAX_WANT).contains(&want));
+        let x: u64 = kani::any();
+        kani::assume(x < 128);
+        match find_run(&words, 0, end, from, want, until) {
+            Some((s, l)) => {
+                assert!(from <= s && l >= 1 && l <= want && s + l <= end);
+                // Every block of the run is free and not quarantined.
+                if s <= x && x < s + l {
+                    assert!(ok(x));
+                }
+                // First fit: nothing usable between `from` and the run.
+                if from <= x && x < s {
+                    assert!(!ok(x));
+                }
+                // The run stops at `want`, the end, or an unusable block.
+                assert!(l == want || s + l == end || !ok(s + l));
+            }
+            None => {
+                if from <= x && x < end {
+                    assert!(!ok(x));
+                }
+            }
+        }
     }
 }
