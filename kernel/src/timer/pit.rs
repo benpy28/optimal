@@ -68,5 +68,5 @@ pub fn release() {
 }
 
 fn interrupt(_frame: &mut InterruptFrame) {
-    super::interrupt();
+    super::interrupt(false);
 }

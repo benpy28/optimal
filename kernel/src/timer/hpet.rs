@@ -627,5 +627,5 @@ fn interrupt(_frame: &mut InterruptFrame) {
         PROBED.fetch_add(1, Ordering::SeqCst);
         return;
     }
-    super::interrupt();
+    super::interrupt(false);
 }
