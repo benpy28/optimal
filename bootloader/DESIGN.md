@@ -352,7 +352,7 @@ each must fail before its code lands.
   boot of a correctly signed config whose image has a flipped block is
   refused by the kernel (Phase 4 test).
 
-### 2. Security version number and anti-rollback (part 1 done)
+### 2. Security version number and anti-rollback (parts 1 and 2 done)
 
 **Done** (`core/src/svn.rs`, `svn.txt`, `scripts/svn-case.sh`):
 
@@ -390,16 +390,85 @@ each must fail before its code lands.
   SVN event first. Four mutants of the floor code must each be caught by a
   case.
 
+**Done, part 2: the TPM counter (B1)** (`core/src/tpmnv.rs`,
+`loader/src/tpm.rs`, `scripts/tpm-nv.py`):
+
+- **Where.** The counter is the NV index `0x01B00B00` and its base
+  `0x01B00B01`, in the owner range of the TCG handle registry
+  (`0x01800000` to `0x01BFFFFF`); the SRK is the persistent key
+  `0x81000001`. The handles are compiled in. Phase 4b's first-boot sealing
+  defines the indexes there, and install refuses a TPM where another owner
+  already uses them.
+- **Reading.** Before any file the config names is read, the loader sends
+  `TPM2_NV_ReadPublic` and then `TPM2_NV_Read` (8 bytes at offset 0, the
+  index authorising itself with an empty password) for each index, and
+  `TPM2_ReadPublic` for the SRK, through TCG2 `SubmitCommand`. A TPM that
+  answers retry, yielded or testing gets the command again, up to 8 times
+  10 ms apart. Responses are parsed strictly: the header size must cover
+  exactly the fields the command defines.
+- **What Optimal defines** (the contract for Phase 4b; every bit outside
+  the optional set must match exactly):
+  - both: name algorithm SHA-256, data size 8, the TPM's name equal to
+    SHA-256 of the public area, `TPMA_NV_WRITTEN`, `TPMA_NV_AUTHREAD`
+    (empty authValue: the values are not secret, only writes are guarded)
+    and `TPMA_NV_NO_DA` (so a dictionary-attack lockout cannot hide the
+    floor);
+  - the counter: `TPM_NT_COUNTER`; never orderly (an orderly counter can
+    jump forward at a TPM reset), platform-created or `AUTHWRITE` (an
+    empty-password write would let anyone raise the floor);
+  - the base: an ordinary index with `WRITEALL`, `WRITEDEFINE` and
+    `WRITELOCKED`, so it was written whole once and cannot change until it
+    is undefined; its 8 bytes are a big-endian u64, the order
+    `TPM2_PolicyNV` compares in;
+  - optional on both: `OWNERWRITE`, `OWNERREAD`, `POLICYWRITE`,
+    `POLICYREAD`, `POLICY_DELETE` (the authPolicy is per release key and,
+    on `-pm` machines, per machine, so the loader cannot check it).
+- **Clear detection (settled 3 Dec).** Every record the loader could
+  compare names with is writable by root (the loader state) or cannot be
+  authenticated before capping (the header block), so the loader compares
+  the indexes with the compiled-in rules above, never with a record. Root
+  cannot define or undefine an index (the owner secret is wrapped only by
+  the recovery key, and the loader disables an empty platform hierarchy),
+  so rules it cannot change are enough. The outcomes:
+  - both indexes as defined: floor = max(minimum, counter − base);
+  - neither present: "not set up yet", or "cleared" if the loader state
+    records an SRK name (only a system that set its TPM up writes one);
+    both use the newest-config rule, so a forged record changes the
+    warning, never the floor;
+  - one present, either not as defined, a value that cannot be read, or a
+    counter below its base: cleared or tampered with (newest-config rule,
+    and a `TPM: WARNING` line);
+  - `TPM2_NV_ReadPublic` failing other than "no such handle": unreadable
+    (newest-config rule and a warning); no TPM at all counts as "not set
+    up" or "cleared" the same way as no indexes.
+  - The SRK is compared with the name the loader state records only for a
+    warning. A wrong name never lowers the floor: boot.md's test where root
+    writes a wrong SRK name and the floor stays counter − base is the
+    `tpm-root-srk` case.
+- **Limit.** Someone who clears the TPM from firmware setup and redefines
+  both indexes exactly as above (with a base giving floor 0) and the SRK,
+  and writes the new SRK name into the loader state, is not detected by
+  the loader: the floor is then the built-in minimum, which is the most a
+  clear can ever reach. The warning in that case comes from Phase 4b:
+  every sealed object is gone, so nothing unseals and no anti-phishing
+  code is shown.
+- **Tests:** host tests work the commands, the three parsers, the
+  attribute rules (each required bit removed, each forbidden bit added)
+  and the outcomes by hand, and fuzz the parsers (damaged responses never
+  panic) and the attribute rule against a model. `scripts/svn-case.sh`
+  adds seven swtpm boots. `scripts/tpm-nv.py`, a second encoder of the TPM
+  commands, first raises a scratch orderly counter to 10^6 and undefines
+  it, so the real counter starts above 10^6 as on a well-used TPM, then
+  defines the counter and a base of counter − 7: config 7 boots at floor 7,
+  6 is refused, 9 boots with the floor still 7 (the ESP never raises it), a
+  base above the counter and an unlocked base read as cleared, no indexes
+  with a recorded SRK name reads as cleared, and a wrong recorded SRK name
+  warns while 6 is still refused. Five mutants (counter not read,
+  attributes ignored, a counter below its base trusted, the record able to
+  lower the floor, the record ignored) must each be caught by a case.
+
 **Not done yet:**
 
-- Part 2, the TPM counter (B1). The loader reads the anti-rollback counter
-  and its write-once base with `TPM2_NV_ReadPublic` and `TPM2_NV_Read`,
-  compares their names with the record, and uses the counter rule. Until
-  then the loader runs the "nothing set up yet" rule. Tests (swtpm, with
-  the indexes defined on the host by a test tool we write): a counter
-  pre-incremented to 10^6 gives the right floor, a config below the floor
-  is refused, a config at it boots, a cleared TPM falls back to the newest
-  config and warns, and a counter below its base reads as cleared.
 - Part 3, the B2 floor variable `OptimalBootFloor` (authenticated,
   boot-services-only). Missing or corrupt gives the highest-present rule.
 - With A/B slots (item 3), "the bootable configs on the ESP" becomes every

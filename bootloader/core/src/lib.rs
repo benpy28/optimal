@@ -29,3 +29,4 @@ pub mod tcg;
 #[cfg(test)]
 pub mod testrng;
 pub mod time;
+pub mod tpmnv;
