@@ -57,6 +57,11 @@ pub fn init() {
     }
 }
 
+/// Stops writing to the VGA text screen (a graphics mode is set).
+pub fn vga_off() {
+    VGA_BASE.store(0, Ordering::Relaxed);
+}
+
 fn serial(b: u8) {
     if !SERIAL.load(Ordering::Relaxed) {
         return;

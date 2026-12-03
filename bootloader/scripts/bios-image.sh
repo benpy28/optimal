@@ -5,7 +5,7 @@
 #   LAYOUT=mbr            MBR: one FAT partition at 1 MiB, stage 2 in the gap
 #   FAT=12|16|32          the boot volume's FAT type (default 32 on GPT, 16 on MBR)
 # and, like build-images.sh: KERNEL (required), CMDLINE, MODULES, KEYDIR,
-# CONFIG_EXTRA, plus TIMEOUT (menu seconds) and SECOND_ENTRY=1. Fixed GUIDs and disk id, so the tests can check what the
+# CONFIG_EXTRA, CONFIG_SVN (default 1), plus TIMEOUT (menu seconds) and SECOND_ENTRY=1. Fixed GUIDs and disk id, so the tests can check what the
 # loader reports.
 set -euo pipefail
 out=$(realpath -m "$1")
@@ -31,7 +31,8 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/boot"
 cp "$KERNEL" "$STAGE/boot/optimal-kernel"
 {
-    echo "optimal-boot-config 1"
+    echo "optimal-boot-config 2"
+    echo "svn ${CONFIG_SVN:-1}"
     echo "timeout ${TIMEOUT:-0}"
     [ -n "${CONFIG_EXTRA:-}" ] && printf '%b\n' "$CONFIG_EXTRA"
     echo "entry optimal"

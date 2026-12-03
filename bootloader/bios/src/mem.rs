@@ -13,7 +13,9 @@ use core::cell::UnsafeCell;
 use optimal_boot_core::e820::{self, Converted, E820Entry};
 use optimal_boot_core::memmap::{self, EfiRegion, Event, Override};
 use optimal_boot_core::paging::{Flags, FrameSource, Mapper};
-use optimal_boot_core::protocol::{MEMMAP_BAD_MEMORY, MEMMAP_USABLE, MemmapEntry};
+use optimal_boot_core::protocol::{
+    MEMMAP_BAD_MEMORY, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_RESERVED, MEMMAP_USABLE, MemmapEntry,
+};
 
 pub const PAGE: u64 = 4096;
 pub const MAX_E820: usize = 256;
@@ -22,22 +24,12 @@ const MAX_ALLOCS: usize = 512;
 const LOW_LIMIT: u64 = 0x10_0000;
 const HEAP_BYTES: u64 = 4 << 20;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// Loader data, reclaimable once the kernel runs.
-    Loader,
-    /// The kernel image and modules.
-    Kernel,
-}
-
-// What each allocation holds is what the handoff (the BIOS stage's next
-// part) reports in the kernel's memory map; until then it is only recorded.
-#[allow(dead_code)]
+/// A loader allocation. All of them are bootloader-reclaimable in the
+/// kernel's memory map; the handoff marks the kernel and modules itself.
 #[derive(Clone, Copy)]
 pub struct Alloc {
     pub start: u64,
     pub end: u64,
-    pub kind: Kind,
 }
 
 pub struct State {
@@ -64,11 +56,7 @@ static STATE: Global = Global(UnsafeCell::new(State {
     e820_count: 0,
     usable: [(0, 0); MAX_USABLE],
     usable_count: 0,
-    allocs: [Alloc {
-        start: 0,
-        end: 0,
-        kind: Kind::Loader,
-    }; MAX_ALLOCS],
+    allocs: [Alloc { start: 0, end: 0 }; MAX_ALLOCS],
     alloc_count: 0,
     heap: (0, 0, 0),
 }));
@@ -208,6 +196,71 @@ pub fn firmware_map(
     .map_err(|_| MemError::BadMap)
 }
 
+/// The most overrides `handoff_map` can produce.
+pub const MAX_OVERRIDES: usize = MAX_E820 + MAX_ALLOCS + 1;
+/// Stage 1 and 2, their data, the thunk's buffers and the disk bounce
+/// buffer: loader memory below 1 MiB, free once the kernel runs.
+const LOW_STAGE: (u64, u64) = (0x500, 0x8_0000);
+
+/// The firmware's memory for the kernel's map: the E820 regions (as EFI
+/// types) into `regions`, and into `overrides` the bad ranges, then every
+/// loader allocation and the low stage area as bootloader-reclaimable.
+/// Returns how many of each it wrote, or None if they do not fit.
+pub fn handoff_map(
+    regions: &mut [EfiRegion],
+    overrides: &mut [Override],
+) -> Option<(usize, usize)> {
+    let s = state();
+    let (mut nr, mut no) = (0, 0);
+    let mut push = |o: Override, no: &mut usize| -> Option<()> {
+        *overrides.get_mut(*no)? = o;
+        *no += 1;
+        Some(())
+    };
+    for e in &s.e820[..s.e820_count] {
+        match e820::convert(e) {
+            Some(Converted::Region(r)) => {
+                *regions.get_mut(nr)? = r;
+                nr += 1;
+            }
+            Some(Converted::Bad { start, end }) => push(
+                Override {
+                    start,
+                    end,
+                    typ: MEMMAP_BAD_MEMORY,
+                },
+                &mut no,
+            )?,
+            None => {}
+        }
+    }
+    let reclaim = |(start, end)| Override {
+        start,
+        end,
+        typ: MEMMAP_BOOTLOADER_RECLAIMABLE,
+    };
+    for a in &s.allocs[..s.alloc_count] {
+        push(reclaim((a.start, a.end)), &mut no)?;
+    }
+    push(reclaim(LOW_STAGE), &mut no)?;
+    Some((nr, no))
+}
+
+/// The end of the memory the kernel's HHDM must cover: every E820 range
+/// that is not plain reserved.
+pub fn phys_end(revision: u64) -> u64 {
+    let s = state();
+    let mut end = 0;
+    for e in &s.e820[..s.e820_count] {
+        if let Some(Converted::Region(r)) = e820::convert(e)
+            && memmap::efi_to_limine(r.typ, revision) != MEMMAP_RESERVED
+        {
+            end = end.max(r.start.saturating_add(r.pages * PAGE));
+        }
+    }
+    end
+}
+
 pub fn init() -> Result<(), MemError> {
     read_e820(state())?;
     let mut map = [MemmapEntry {
@@ -230,8 +283,7 @@ pub fn init() -> Result<(), MemError> {
         }
     }
     identity_map(&map[..n])?;
-    let heap =
-        alloc_pages(HEAP_BYTES / PAGE, Some(1 << 32), Kind::Loader).ok_or(MemError::NoMemory)?;
+    let heap = alloc_pages(HEAP_BYTES / PAGE, Some(1 << 32)).ok_or(MemError::NoMemory)?;
     state().heap = (heap, heap, heap + HEAP_BYTES);
     let s = state();
     let usable: u64 = s.usable[..s.usable_count].iter().map(|&(a, b)| b - a).sum();
@@ -252,7 +304,7 @@ struct LowFrames;
 
 impl FrameSource for LowFrames {
     fn alloc(&mut self) -> Option<u64> {
-        alloc_pages(1, Some(1 << 32), Kind::Loader)
+        alloc_pages(1, Some(1 << 32))
     }
     fn table(&mut self, phys: u64) -> &mut [u64; 512] {
         // SAFETY: frames come from alloc() above: ours, below 4 GiB, and
@@ -305,11 +357,11 @@ fn overlaps_alloc(s: &State, a: u64, b: u64) -> Option<u64> {
         .max()
 }
 
-fn record(s: &mut State, start: u64, end: u64, kind: Kind) -> bool {
+fn record(s: &mut State, start: u64, end: u64) -> bool {
     if s.alloc_count == MAX_ALLOCS {
         return false;
     }
-    s.allocs[s.alloc_count] = Alloc { start, end, kind };
+    s.allocs[s.alloc_count] = Alloc { start, end };
     s.alloc_count += 1;
     true
 }
@@ -317,7 +369,7 @@ fn record(s: &mut State, start: u64, end: u64, kind: Kind) -> bool {
 /// `pages` zero-filled pages at the lowest free address that ends at or
 /// below `below` (exclusive limit), aligned to `align` (a power of two, at
 /// least a page).
-pub fn alloc_aligned(pages: u64, align: u64, below: Option<u64>, kind: Kind) -> Option<u64> {
+pub fn alloc_aligned(pages: u64, align: u64, below: Option<u64>) -> Option<u64> {
     let s = state();
     let len = pages.checked_mul(PAGE)?;
     if len == 0 {
@@ -334,7 +386,7 @@ pub fn alloc_aligned(pages: u64, align: u64, below: Option<u64>, kind: Kind) -> 
             match overlaps_alloc(s, a, b) {
                 Some(next) => a = next.checked_add(align - 1)? & !(align - 1),
                 None => {
-                    if !record(s, a, b, kind) {
+                    if !record(s, a, b) {
                         return None;
                     }
                     // SAFETY: [a, b) is usable RAM nobody else owns, and is
@@ -348,14 +400,14 @@ pub fn alloc_aligned(pages: u64, align: u64, below: Option<u64>, kind: Kind) -> 
     None
 }
 
-pub fn alloc_pages(pages: u64, below: Option<u64>, kind: Kind) -> Option<u64> {
-    alloc_aligned(pages, PAGE, below, kind)
+pub fn alloc_pages(pages: u64, below: Option<u64>) -> Option<u64> {
+    alloc_aligned(pages, PAGE, below)
 }
 
 /// `pages` zero-filled pages at the highest free address. Files go here,
 /// so on machines with RAM above 4 GiB they land there, and the
 /// low memory stays free for the tables that must sit below 4 GiB.
-pub fn alloc_high(pages: u64, kind: Kind) -> Option<u64> {
+pub fn alloc_high(pages: u64) -> Option<u64> {
     let s = state();
     let len = pages.checked_mul(PAGE)?;
     if len == 0 {
@@ -377,7 +429,7 @@ pub fn alloc_high(pages: u64, kind: Kind) -> Option<u64> {
             match clash {
                 Some(start) => b = start & !(PAGE - 1),
                 None => {
-                    if !record(s, a, b, kind) {
+                    if !record(s, a, b) {
                         return None;
                     }
                     // SAFETY: as in alloc_aligned.
@@ -391,7 +443,7 @@ pub fn alloc_high(pages: u64, kind: Kind) -> Option<u64> {
 }
 
 /// Claims exactly `[addr, addr + pages * PAGE)` if all of it is free.
-pub fn alloc_at(addr: u64, pages: u64, kind: Kind) -> bool {
+pub fn alloc_at(addr: u64, pages: u64) -> bool {
     let s = state();
     let Some(end) = pages.checked_mul(PAGE).and_then(|l| addr.checked_add(l)) else {
         return false;
@@ -402,7 +454,7 @@ pub fn alloc_at(addr: u64, pages: u64, kind: Kind) -> bool {
     let inside = s.usable[..s.usable_count]
         .iter()
         .any(|&(us, ue)| us <= addr && end <= ue);
-    if !inside || overlaps_alloc(s, addr, end).is_some() || !record(s, addr, end, kind) {
+    if !inside || overlaps_alloc(s, addr, end).is_some() || !record(s, addr, end) {
         return false;
     }
     // SAFETY: as in alloc_aligned.
@@ -439,12 +491,6 @@ pub fn free_ranges(out: &mut [(u64, u64)]) -> usize {
     n
 }
 
-#[allow(dead_code)] // used by the handoff, next part
-pub fn allocations() -> &'static [Alloc] {
-    let s = state();
-    &s.allocs[..s.alloc_count]
-}
-
 /// Pages holding a file or a table, with their byte length.
 pub struct Pages {
     pub phys: u64,
@@ -452,9 +498,9 @@ pub struct Pages {
 }
 
 impl Pages {
-    pub fn new(bytes: u64, kind: Kind) -> Option<Pages> {
+    pub fn new(bytes: u64) -> Option<Pages> {
         let pages = bytes.div_ceil(PAGE).max(1);
-        let phys = alloc_high(pages, kind)?;
+        let phys = alloc_high(pages)?;
         Some(Pages {
             phys,
             len: pages * PAGE,

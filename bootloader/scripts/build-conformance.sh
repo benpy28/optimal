@@ -7,6 +7,8 @@
 #   OB_PIE=1           position independent, linked in the lower half
 #   OB_EXPECT_CMDLINE  the exact command line the kernel must receive
 #   OB_EXPECT_MODULES  the number of modules it must receive
+#   OB_EXPECT_VOLUME   gpt, gpt-bios, mbr or optical: the boot volume's media fields
+#   OB_FIRMWARE=bios   booted by a BIOS: that firmware type, and no EFI responses
 set -euo pipefail
 out="$1"
 cd "$(dirname "$0")/.."

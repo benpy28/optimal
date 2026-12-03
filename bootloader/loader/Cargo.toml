@@ -13,3 +13,4 @@ bench = false
 
 [dependencies]
 optimal-boot-core = { path = "../core" }
+optimal-boot-handoff = { path = "../handoff" }
