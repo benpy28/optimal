@@ -18,6 +18,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod adjust;
 pub mod calibrate;
 pub mod counter;
 pub mod cpuid;
