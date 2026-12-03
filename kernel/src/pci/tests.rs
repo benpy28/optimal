@@ -137,7 +137,10 @@ ktest!(pci_ecam_is_mapped_uncached_in_2mib_pages, {
             let t = paging::translate(w.virt + off).expect("ECAM not mapped");
             assert_eq!(t.phys, span.start + off);
             assert_eq!(t.flags.cache, Cache::Uncached);
-            assert!(t.flags.writable && !t.flags.executable && !t.flags.user);
+            // Without NX every page is executable (the CPU cannot say otherwise).
+            assert!(
+                t.flags.writable && (!t.flags.executable || !paging::layout().nx) && !t.flags.user
+            );
             // QEMU's ECAM is 256 MiB aligned: every page can be 2 MiB.
             if span.start % (2 << 20) == 0 {
                 assert_eq!(t.size, PageSize::Size2M);
