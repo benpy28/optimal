@@ -185,7 +185,7 @@ boot_ok() {
         rest="$rest && ^watchdog: .*; 0 warnings\$"
     fi
     if [[ "$rest" != *"pci:"* ]]; then
-        rest="$rest && ^pci: (ecam|legacy ports) .*; 0 warnings\$"
+        rest="$rest && ^pci: (ecam, |legacy ports ).*; 0 warnings\$"
     fi
     while :; do
         re="${rest%% && *}"

@@ -19,17 +19,17 @@ fn bdf(bus: u8, dev: u8, func: u8) -> Bdf {
 
 /// (function, vendor, device, class, subclass) for each chipset function
 /// QEMU always puts on bus 0.
-const Q35: [(u8, u8, u16, u16, u8, u8); 4] = [
+const Q35: &[(u8, u8, u16, u16, u8, u8)] = &[
     (0x00, 0, 0x8086, 0x29C0, 0x06, 0x00), // MCH host bridge
     (0x1F, 0, 0x8086, 0x2918, 0x06, 0x01), // ICH9 LPC (ISA) bridge
     (0x1F, 2, 0x8086, 0x2922, 0x01, 0x06), // ICH9 AHCI
     (0x1F, 3, 0x8086, 0x2930, 0x0C, 0x05), // ICH9 SMBus
 ];
-const I440FX: [(u8, u8, u16, u16, u8, u8); 4] = [
+/// (The PIIX4 ACPI/PM function 01.3 is not there with acpi=off.)
+const I440FX: &[(u8, u8, u16, u16, u8, u8)] = &[
     (0x00, 0, 0x8086, 0x1237, 0x06, 0x00), // i440FX host bridge
     (0x01, 0, 0x8086, 0x7000, 0x06, 0x01), // PIIX3 ISA bridge
     (0x01, 1, 0x8086, 0x7010, 0x01, 0x01), // PIIX3 IDE
-    (0x01, 3, 0x8086, 0x7113, 0x06, 0x80), // PIIX4 ACPI/PM
 ];
 
 ktest!(pci_finds_the_chipset_functions, {
@@ -41,7 +41,7 @@ ktest!(pci_finds_the_chipset_functions, {
         other => panic!("unknown host bridge {other:#010x}: not a QEMU q35 or pc machine"),
     };
     assert_eq!(p.mechanism, mechanism);
-    for (dev, func, vendor, device, class, subclass) in expect {
+    for &(dev, func, vendor, device, class, subclass) in expect {
         let f = p
             .functions()
             .find(|(s, f)| *s == 0 && f.bdf == bdf(0, dev, func))
@@ -118,7 +118,7 @@ ktest!(pci_ecam_and_legacy_ports_agree, {
         assert_eq!(ecam, ports, "{:?}", f.bdf);
         checked += 1;
     }
-    assert!(checked >= 4);
+    assert!(checked >= 3);
     // The legacy ports cannot reach past 256 bytes or another segment.
     assert_eq!(legacy_read(bdf(0, 0, 0), 0x100), u32::MAX);
     assert_eq!(p.read(1, bdf(0, 0, 0), 0), u32::MAX);
