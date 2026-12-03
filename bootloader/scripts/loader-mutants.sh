@@ -7,9 +7,9 @@
 # The file is restored after every mutant, whatever happens.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-P=loader/src/platform.rs
-B=loader/src/boot.rs
-M=loader/src/mp.rs
+P=handoff/src/platform.rs
+B=handoff/src/finish.rs
+M=handoff/src/mp.rs
 # name # file # perl substitution # case that must fail
 MUTANTS=(
   "no-pic-mask#$B#s/^\s*platform::mask_pics\(&plat\);\n//m#quirk"
@@ -32,7 +32,7 @@ MUTANTS=(
 want=("$@")
 backup=$(mktemp -d)
 cp "$P" "$B" "$M" "$backup/"
-restore() { cp "$backup/platform.rs" "$P"; cp "$backup/boot.rs" "$B"; cp "$backup/mp.rs" "$M"; }
+restore() { cp "$backup/platform.rs" "$P"; cp "$backup/finish.rs" "$B"; cp "$backup/mp.rs" "$M"; }
 trap 'restore; rm -rf "$backup"' EXIT
 killed=0; survived=(); stale=()
 for m in "${MUTANTS[@]}"; do
