@@ -5,38 +5,7 @@ use crate::efi;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
-
-#[derive(Clone, Copy, Default)]
-pub struct Format {
-    pub bpp: u16,
-    pub red: (u8, u8),
-    pub green: (u8, u8),
-    pub blue: (u8, u8),
-}
-
-#[derive(Clone, Copy)]
-pub struct Mode {
-    pub number: u32,
-    pub width: u32,
-    pub height: u32,
-    pub pitch: u64,
-    pub format: Format,
-}
-
-pub struct Display {
-    pub base: u64,
-    pub size: u64,
-    pub current: Mode,
-    pub modes: Vec<Mode>,
-    pub edid: Vec<u8>,
-}
-
-fn mask_info(mask: u32) -> (u8, u8) {
-    if mask == 0 {
-        return (0, 0);
-    }
-    (mask.count_ones() as u8, mask.trailing_zeros() as u8)
-}
+pub use optimal_boot_handoff::display::{Display, Format, Mode, mask_info};
 
 fn format(info: &efi::GopModeInfo) -> Option<Format> {
     match info.pixel_format {
