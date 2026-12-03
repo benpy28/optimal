@@ -120,6 +120,7 @@ name = "optimal-boot"
 version = "0.1.0"
 dependencies = [
  "optimal-boot-core",
+ "optimal-boot-handoff",
 ]
 
 [[package]]
@@ -127,6 +128,7 @@ name = "optimal-boot-bios"
 version = "0.1.0"
 dependencies = [
  "optimal-boot-core",
+ "optimal-boot-handoff",
 ]
 
 [[package]]
@@ -142,6 +144,13 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "sha2",
+]
+
+[[package]]
+name = "optimal-boot-handoff"
+version = "0.1.0"
+dependencies = [
+ "optimal-boot-core",
 ]
 
 [[package]]

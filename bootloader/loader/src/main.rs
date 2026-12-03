@@ -16,17 +16,17 @@ mod console;
 mod efi;
 mod fs;
 mod gop;
-mod handoff;
-mod hw;
 mod memory;
 mod menu;
-mod mp;
-mod platform;
+mod slots;
 mod tpm;
+
+pub use optimal_boot_handoff::hw;
 
 use core::panic::PanicInfo;
 
 include!(concat!(env!("OUT_DIR"), "/keys.rs"));
+include!(concat!(env!("OUT_DIR"), "/svn.rs"));
 
 pub const NAME: &str = "Optimal Boot";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -47,6 +47,7 @@ pub fn fatal(msg: core::fmt::Arguments) -> efi::Status {
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> efi::Status {
     console::init(st);
+    optimal_boot_handoff::sys::init(&boot::SERVICES);
     match boot::run(image) {
         Ok(never) => never,
         Err(status) => status,
