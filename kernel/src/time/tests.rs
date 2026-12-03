@@ -238,3 +238,18 @@ ktest!(tsc_time_matches_reference_time, {
     let exact = e.freq.ticks_to_ns(s1.target - s0.target);
     assert!(exact.abs_diff(tsc_ns) <= 1, "{exact} vs {tsc_ns}");
 });
+
+// IA32_TSC_ADJUST holds what boot decided (optimal_time::adjust): 0 when
+// it was 0 or reset, the firmware's value when kept. Nothing since boot
+// writes it, so a mismatch means the reset was not done or was undone.
+ktest!(tsc_adjust_holds_the_boot_decision, {
+    use optimal_time::adjust::{self, BootAdjust};
+    let Some(a) = get().unwrap().tsc_adjust else {
+        return;
+    };
+    let now = cpu::read_msr(adjust::MSR) as i64;
+    match a {
+        BootAdjust::Zero | BootAdjust::Reset(_) => assert_eq!(now, 0, "{a:?}"),
+        BootAdjust::Kept(v) => assert_eq!(now, v),
+    }
+});

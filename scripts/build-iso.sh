@@ -59,6 +59,11 @@ make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-fast.iso" "tscf
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-slow.iso" "tscfake=invariant,skew-1500"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-drift.iso" "tscfake=invariant,skew+200"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-back.iso" "tscfake=invariant,back"
+# Firmware leaving IA32_TSC_ADJUST set (optimal_time::adjust): -2^40
+# (reset), 2^31 (first value reset) and 2^31 - 1 (last value kept).
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-adjust-neg.iso" "tscfake=adjust-1099511627776"
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-adjust-past.iso" "tscfake=adjust+2147483648"
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-adjust-kept.iso" "tscfake=adjust+2147483647"
 # Timer events without the LAPIC timer (kernel/src/timer.rs, notimer=):
 # from the HPET, and with the HPET ruled out too, from the PIT.
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-notimer-lapic.iso" "notimer=lapic"
