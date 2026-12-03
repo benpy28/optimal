@@ -158,6 +158,26 @@ fn bad_bus_numbers_are_reported() {
             .count();
         assert_eq!(on_sec, if sec <= last { 2 } else { 0 });
     }
+    // Only both 0 means unconfigured; secondary 0 or subordinate 0 alone
+    // are bad bus numbers.
+    for (secondary, subordinate) in [(0u8, 4u8), (4, 0)] {
+        let mut m = Model::new();
+        m.bridge(
+            bdf(3, 0, 0),
+            Kind::Conventional,
+            secondary,
+            subordinate,
+            false,
+        );
+        let numbers = n(3, secondary, subordinate);
+        assert_eq!(
+            scan(&mut m).warnings,
+            [Warning::BusNumbers {
+                bdf: bdf(3, 0, 0),
+                numbers
+            }]
+        );
+    }
     // Unconfigured (0, 0): its own warning. Primary 0 alone is fine on bus 0.
     let mut m = Model::new();
     m.bridge(bdf(3, 0, 0), Kind::Conventional, 0, 0, false);
