@@ -29,10 +29,15 @@
 #   Pinned bit for bit by hpet::fsb_hand_worked, legacy_hand_worked,
 #   fsb_one_shot_bits, legacy_one_shot_bits, legacy_running_bits and
 #   fsb_route_halves.
+# - `replace | with ^` in Signature::decode: it ORs the extended model
+#   shifted to bits 7:4 with the base model in bits 3:0, which cannot
+#   overlap, so OR and XOR give the same value. Pinned by
+#   errata::signature_hand_worked in src/suite.
 exclude_re = [
     "replace \\| with \\^ in (halted|quiet)",
     "replace \\| with \\^ in (lvt|dcr|dcr_log2)",
     "replace \\| with \\^ in level_one_shot",
     "replace \\| with \\^ in (fsb_route|fsb_one_shot|legacy_one_shot)",
     "hpet.rs:[0-9]+:21: replace \\| with \\^ in legacy_running",
+    "replace \\| with \\^ in Signature::decode",
 ]

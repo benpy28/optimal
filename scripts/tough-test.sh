@@ -360,6 +360,15 @@ if [ "$KVM" = yes ] && grep -qw constant_tsc /proc/cpuinfo && grep -qw nonstop_t
     # The same without TSC-deadline mode: one-shot, measured against the TSC.
     scenario "time-invtsc-no-deadline" "boot:^time: reference hpet .*, invariant, no TSC-deadline; clock tsc; 0 warnings$ && ^timer: lapic .* against the tsc .*; events lapic one-shot; .*; 0 warnings$" "$ISO" bios q35 512M 2 30 kvm -- -cpu host,+invtsc,-tsc-deadline
     scenario "time-invtsc-no-acpi" "boot:$NOACPI && ^time: reference pit; tsc .*, invariant, .*; clock tsc; 0 warnings$ && $REFPIT" "$ISO" bios pc,acpi=off 512M 1 30 kvm -- -cpu host,+invtsc
+    # TSC-deadline erratum (optimal_time::errata): a Haswell (06-3C-03)
+    # with the hypervisor bit hidden is judged like bare metal. At microcode
+    # revision 21h, one below the fix (22h), the kernel must refuse the
+    # mode and run one-shot; at 22h it must use it. (The revision is set
+    # explicitly: QEMU 8.2 under KVM on the AMD runners reports 0 by
+    # default, not the 1 its source suggests.)
+    HSW=(-cpu host,+invtsc,vendor=GenuineIntel,family=6,model=60,stepping=3,-hypervisor)
+    scenario "time-deadline-erratum-kvm" "boot:^time: .*, invariant, TSC-deadline off \(erratum\); clock tsc; 1 warnings$ && ^time: warning: TSC-deadline mode is off: family 0x6 model 0x3c stepping 3 has the TSC-deadline erratum .*, fixed in microcode 0x22 or later; this CPU runs microcode 0x21\. && ^timer: lapic .* against the tsc .*; events lapic one-shot; .*; 0 warnings$" "$ISO" bios q35 512M 2 30 kvm -- "${HSW[0]}" "${HSW[1]},ucode-rev=0x2100000000"
+    scenario "time-deadline-erratum-fixed-kvm" "boot:^time: .*, invariant, TSC-deadline; clock tsc; 0 warnings$ && ^timer: lapic .* against the tsc .*; events tsc-deadline; .*; 0 warnings$" "$ISO" bios q35 512M 2 30 kvm -- "${HSW[0]}" "${HSW[1]},ucode-rev=0x2200000000"
 else
     echo "SKIP: time-invtsc (the host has no invariant TSC for KVM to offer)"
     skipped=$((skipped + 1))
