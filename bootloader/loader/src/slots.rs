@@ -133,6 +133,18 @@ pub fn choose(vol: &Volume) -> Chosen {
     }
 }
 
+/// The SRK name the loader state records (empty if none, or if neither
+/// variable is valid). Read on every boot, single-config volumes included;
+/// it only decides warnings, never the floor.
+pub fn recorded_srk_name() -> ([u8; bootstate::MAX_SRK_NAME], usize) {
+    let mut first = [0u8; bootstate::LEN];
+    let mut second = [0u8; bootstate::LEN];
+    let f = read_var(Var::First, &mut first);
+    let s = read_var(Var::Second, &mut second);
+    let (state, _) = bootstate::current(f.then_some(&first[..]), s.then_some(&second[..]));
+    (state.srk_name, state.srk_name_len as usize)
+}
+
 fn report(old: &State, t: Target, how: Option<(Why, Option<State>)>) {
     let after = how.and_then(|h| h.1).unwrap_or(*old);
     let why = match how.map(|h| h.0) {
