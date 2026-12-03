@@ -9,6 +9,7 @@
 #   MODULES  space-separated module files to add (default: none)
 #   KEYDIR   where the signing key lives (default build/ob/keys; made if missing)
 #   CONFIG_EXTRA  extra global config lines (e.g. "kaslr off")
+#   CONFIG_SVN    the config's svn (default 1)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=../build/ob
@@ -36,7 +37,8 @@ mkdir -p "$STAGE/EFI/BOOT" "$STAGE/boot"
 cp "$LOADER" "$STAGE/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL" "$STAGE/boot/optimal-kernel"
 {
-    echo "optimal-boot-config 1"
+    echo "optimal-boot-config 2"
+    echo "svn ${CONFIG_SVN:-1}"
     echo "timeout 0"
     [ -n "${CONFIG_EXTRA:-}" ] && printf '%b\n' "$CONFIG_EXTRA"
     echo "entry optimal"

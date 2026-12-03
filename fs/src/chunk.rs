@@ -200,6 +200,26 @@ fn overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
     a < b + blen && b < a + alen
 }
 
+/// Logical address of block `off` of chunk `id` with `1 << shift`-block
+/// chunks.
+fn join(shift: u32, id: u64, off: u64) -> u64 {
+    debug_assert!(off < 1 << shift);
+    LOGICAL | (id << shift) | off
+}
+
+/// (chunk id, offset) of a logical address with `1 << shift`-block chunks.
+fn split(shift: u32, l: u64) -> Result<(u64, u64)> {
+    if !is_logical(l) {
+        return Err(Error::Corrupt("metadata pointer is not logical", l));
+    }
+    let v = l & !LOGICAL;
+    let id = v >> shift;
+    if id >= ids_at(MAX_DEPTH) {
+        return Err(Error::Corrupt("logical address out of range", l));
+    }
+    Ok((id, v & ((1 << shift) - 1)))
+}
+
 #[derive(Debug)]
 pub struct ChunkTable {
     shift: u32,
@@ -284,21 +304,12 @@ impl ChunkTable {
 
     /// Logical address of block `off` of chunk `id`.
     pub fn join(&self, id: u64, off: u64) -> u64 {
-        debug_assert!(off < self.chunk_blocks());
-        LOGICAL | (id << self.shift) | off
+        join(self.shift, id, off)
     }
 
     /// (chunk id, offset) of a logical address.
     pub fn split(&self, l: u64) -> Result<(u64, u64)> {
-        if !is_logical(l) {
-            return Err(Error::Corrupt("metadata pointer is not logical", l));
-        }
-        let v = l & !LOGICAL;
-        let id = v >> self.shift;
-        if id >= ids_at(MAX_DEPTH) {
-            return Err(Error::Corrupt("logical address out of range", l));
-        }
-        Ok((id, v & (self.chunk_blocks() - 1)))
+        split(self.shift, l)
     }
 
     fn read_node<D: BlockDevice>(
@@ -747,5 +758,89 @@ impl ChunkTable {
             }
         }
         Ok(n)
+    }
+}
+
+/// Kani proofs (`cargo kani`, CI job "proofs" in fs.yml): logical addresses and
+/// chunk entry arithmetic, for every input.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_shift() -> u32 {
+        let shift: u32 = kani::any();
+        kani::assume(shift <= MAX_CHUNK_SHIFT);
+        shift
+    }
+
+    /// Every (chunk id, offset) the table can hold joins to a logical
+    /// address that splits back to it.
+    #[kani::proof]
+    fn join_then_split_round_trips() {
+        let shift = any_shift();
+        let (id, off): (u64, u64) = (kani::any(), kani::any());
+        kani::assume(id < ids_at(MAX_DEPTH) && off < 1 << shift);
+        let l = join(shift, id, off);
+        assert!(is_logical(l));
+        assert_eq!(split(shift, l).unwrap(), (id, off));
+    }
+
+    /// `split` accepts exactly the joined addresses: whatever it returns
+    /// is in range and joins back to the same address, so two different
+    /// addresses never name the same block.
+    #[kani::proof]
+    fn split_accepts_only_joined_addresses() {
+        let shift = any_shift();
+        let l: u64 = kani::any();
+        match split(shift, l) {
+            Ok((id, off)) => {
+                assert!(id < ids_at(MAX_DEPTH) && off < 1 << shift);
+                assert_eq!(join(shift, id, off), l);
+            }
+            Err(_) => assert!(!is_logical(l) || (l & !LOGICAL) >> shift >= ids_at(MAX_DEPTH)),
+        }
+    }
+
+    /// `mask(len)` has exactly the low `len` bits set (all 64 from 64 on),
+    /// and an entry whose used bits lie inside it (decode refuses any
+    /// other) never reports more free slots than it has.
+    #[kani::proof]
+    fn entry_mask_and_free_slots() {
+        let len: u32 = kani::any();
+        let m = Entry::mask(len);
+        assert_eq!(m.count_ones(), len.min(64));
+        assert_eq!(m.trailing_ones(), len.min(64));
+        kani::assume(len <= 1 << MAX_CHUNK_SHIFT);
+        let used: u64 = kani::any();
+        kani::assume(used & !m == 0);
+        let e = Entry {
+            p0: 0,
+            p1: 0,
+            used,
+            len,
+        };
+        assert_eq!(e.free_slots(), (len - used.count_ones()) as u64);
+        let off: u64 = kani::any();
+        kani::assume(off < len as u64);
+        assert_eq!(e.is_used(off), used >> off & 1 == 1);
+    }
+
+    /// `in_usable` and `overlap` agree with the same tests done in u128
+    /// (no wrap-around), for any device the superblock accepts and any
+    /// runs that start inside it.
+    #[kani::proof]
+    fn range_tests_match_wide_arithmetic() {
+        let total: u64 = kani::any();
+        kani::assume((16..=crate::space::MAX_BLOCKS).contains(&total));
+        let (p, len): (u64, u64) = (kani::any(), kani::any());
+        let wide = p as u128 >= SB_RESERVED_FRONT as u128
+            && p as u128 + len as u128 <= (total - SB_RESERVED_BACK) as u128;
+        assert_eq!(in_usable(total, p, len), wide);
+
+        let (a, alen, b, blen): (u64, u64, u64, u64) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(a < total && b < total && alen <= total && blen <= total);
+        let wide = (a as u128) < b as u128 + blen as u128 && (b as u128) < a as u128 + alen as u128;
+        assert_eq!(overlap(a, alen, b, blen), wide);
     }
 }

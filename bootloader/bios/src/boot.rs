@@ -6,14 +6,14 @@ use crate::console::Hex;
 use crate::disk::BiosDisk;
 use crate::handoff::Bios;
 use crate::mem::{self, Pages};
-use crate::{NAME, TRUSTED_KEYS, VERSION, fatal, hw, menu, println};
+use crate::{LOADER_SVN, MIN_CONFIG_SVN, NAME, TRUSTED_KEYS, VERSION, fatal, hw, menu, println};
 use alloc::vec::Vec;
 use optimal_boot_core::crc32::Crc32;
 use optimal_boot_core::disk::{BlockDevice, Window};
 use optimal_boot_core::fat::{Fat, FatError, FileRef};
 use optimal_boot_core::part::{self, Mbr};
 use optimal_boot_core::rng::Drbg;
-use optimal_boot_core::{config, sig};
+use optimal_boot_core::{config, sig, svn};
 use optimal_boot_handoff::finish::{File, Input, Media, Module, finish};
 
 const CONFIG_PATH: &str = "/boot/optimal-boot.conf";
@@ -260,6 +260,29 @@ pub fn run(drive: u8, self_check: Result<(), &'static str>, t_init: u64) -> ! {
             e.kind.describe()
         )),
     };
+    // ---- Anti-rollback, before any file the config names is read ----
+    // As on UEFI (loader/src/boot.rs): no counter or floor variable is read
+    // yet, so the floor is the built-in minimum (or this config, if newer).
+    // BIOS has one config directory, so this config is the newest present.
+    let floor = svn::floor(
+        MIN_CONFIG_SVN,
+        svn::Authority::None(svn::NoAuthority::NotSetUp),
+        Some(cfg.svn),
+    );
+    if !svn::admits(floor, cfg.svn) {
+        fatal(format_args!(
+            "{CONFIG_PATH}: config SVN {} is below the floor {} ({}); reinstall from signed media",
+            cfg.svn,
+            floor.value,
+            floor.rule.describe()
+        ));
+    }
+    println!(
+        "SVN: loader {LOADER_SVN}, config {}, floor {} ({})",
+        cfg.svn,
+        floor.value,
+        floor.rule.describe()
+    );
     let entry = cfg.entry(menu::choose(&cfg));
     println!("Booting: {}", entry.title);
     println!("TPM: not used by the BIOS stage yet, boot is not measured");

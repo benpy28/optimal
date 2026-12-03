@@ -4,6 +4,7 @@
 #![no_std]
 
 pub mod acpi;
+pub mod bootstate;
 pub mod config;
 pub mod crc32;
 pub mod devpath;
@@ -23,6 +24,7 @@ pub mod protocol;
 pub mod rng;
 pub mod scan;
 pub mod sig;
+pub mod svn;
 pub mod tcg;
 #[cfg(test)]
 pub mod testrng;

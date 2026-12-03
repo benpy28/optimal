@@ -18,6 +18,7 @@ mod fs;
 mod gop;
 mod memory;
 mod menu;
+mod slots;
 mod tpm;
 
 pub use optimal_boot_handoff::hw;
@@ -25,6 +26,7 @@ pub use optimal_boot_handoff::hw;
 use core::panic::PanicInfo;
 
 include!(concat!(env!("OUT_DIR"), "/keys.rs"));
+include!(concat!(env!("OUT_DIR"), "/svn.rs"));
 
 pub const NAME: &str = "Optimal Boot";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

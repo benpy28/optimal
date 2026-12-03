@@ -24,6 +24,7 @@ MUTANTS=(
   "no-map-above-4g|$M|m.map(&mut src, start, start, end - start, rwx)|Ok::<(), optimal_boot_core::paging::MapError>(())|big"
   "bounce-offset|$D|core::slice::from_raw_parts(BOUNCE as *const u8, bytes)|core::slice::from_raw_parts((BOUNCE + 512) as *const u8, bytes)|gpt"
   "no-menu|$N|if cfg.timeout == 0 \\|\\| n == 0 {|if true {|menu"
+  "no-svn-floor|$B|if !svn::admits(floor, cfg.svn) {|if false {|svn-below"
   # The handoff: what the BIOS side gives the shared code.
   "allocs-not-reclaimable|$M|push(reclaim((a.start, a.end)), &mut no)?;|let _ = a;|gpt"
   "efi-firmware-type|$H|const FIRMWARE_TYPE: u64 = lp::FIRMWARE_TYPE_X86BIOS;|const FIRMWARE_TYPE: u64 = lp::FIRMWARE_TYPE_EFI64;|gpt"

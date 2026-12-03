@@ -31,6 +31,7 @@ core::arch::global_asm!(include_str!("stage1.s"), options(att_syntax));
 core::arch::global_asm!(include_str!("stage2.s"), options(att_syntax));
 
 include!(concat!(env!("OUT_DIR"), "/keys.rs"));
+include!(concat!(env!("OUT_DIR"), "/svn.rs"));
 
 pub const NAME: &str = "Optimal Boot";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

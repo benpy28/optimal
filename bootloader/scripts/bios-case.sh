@@ -21,12 +21,15 @@
 #                            missing-sig  foreign-config  damaged-stage2
 #                            stage2-missing  not-installed  gpt-primary-damaged
 #                            gpt-both-damaged
+# Anti-rollback (SVN):       svn-below (config SVN 0, built-in minimum 1)
+#                            svn-raised, svn-raised-below (stage built with
+#                            minimum 5; config SVN 5 boots, 4 is refused)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
 ALL="gpt gpt-fat16 gpt-fat12 mbr mbr-fat32 mbr-fat12 i440fx virtio nvme usb scsi tiny big kaslr-off menu smp headless limine limine-smp
      tampered-kernel tampered-module tampered-config missing-sig foreign-config damaged-stage2 stage2-missing
-     not-installed gpt-primary-damaged gpt-both-damaged"
+     not-installed gpt-primary-damaged gpt-both-damaged svn-below svn-raised svn-raised-below"
 cases="${*:-$ALL}"
 SIGN=target/release/optimal-boot-sign
 GOOD="OPTIMAL-CONFORMANCE: PASS"
@@ -92,6 +95,10 @@ for c in $cases; do
         not-installed) refuse="stage 1: not installed" ;;
         gpt-primary-damaged) want=("WARNING: the primary GPT is damaged; using the backup copy") ;;
         gpt-both-damaged) refuse="both GPT headers are damaged" ;;
+        svn-below) EXTRA_ENV=(CONFIG_SVN=0); refuse="config SVN 0 is below the floor 1 (the loader's built-in minimum)" ;;
+        svn-raised) EXTRA_ENV=(OPTIMAL_BOOT_MIN_CONFIG_SVN=5 CONFIG_SVN=5); want=("SVN: loader 1, config 5, floor 5") ;;
+        svn-raised-below) EXTRA_ENV=(OPTIMAL_BOOT_MIN_CONFIG_SVN=5 CONFIG_SVN=4)
+            refuse="config SVN 4 is below the floor 5 (the loader's built-in minimum)" ;;
         *) echo "unknown case $c"; exit 2 ;;
     esac
     kernel="$OUT/conformance-bios-$LAYOUT"

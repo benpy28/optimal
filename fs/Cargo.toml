@@ -30,3 +30,6 @@ debug = true
 opt-level = 2
 debug-assertions = true
 overflow-checks = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

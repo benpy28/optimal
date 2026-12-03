@@ -198,9 +198,11 @@ jobs:
   # wrongly signed, tampered or dbx-listed loader is refused by the firmware;
   # a tampered kernel, module or config, a foreign config key or a missing
   # signature is refused by the loader.
+  # Anti-rollback and A/B slot boots run here too: they need swtpm and the
+  # variable-store tools this job installs.
   secure-boot:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     defaults:
       run:
         working-directory: bootloader
@@ -220,10 +222,24 @@ jobs:
       - name: Secure Boot and tamper cases
         run: scripts/secureboot-case.sh
 
+      # The anti-rollback floor: configs at and below it, a raised built-in
+      # minimum, the SVN event first in PCR 8, and the floor code's mutants.
+      - name: Anti-rollback (SVN) cases and mutants
+        run: scripts/svn-case.sh
+
+      # A/B slots: boot counting with a persistent variable store, the bad
+      # flag, recovery, torn and newer state variables, and their mutants.
+      - name: A/B slot cases and mutants
+        run: scripts/slots-case.sh
+
       - name: Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: secure-boot
-          path: build/ob/sb-*.log
+          path: |
+            build/ob/sb-*.log
+            build/ob/svn-*
+            build/ob/slots/*.log
+            build/ob/slots/*.out
           if-no-files-found: ignore
