@@ -367,7 +367,7 @@ if [ "$KVM" = yes ] && grep -qw constant_tsc /proc/cpuinfo && grep -qw nonstop_t
     # explicitly: QEMU 8.2 under KVM on the AMD runners reports 0 by
     # default, not the 1 its source suggests.)
     HSW=(-cpu host,+invtsc,vendor=GenuineIntel,family=6,model=60,stepping=3,-hypervisor)
-    scenario "time-deadline-erratum-kvm" "boot:^time: .*, invariant, TSC-deadline off \(erratum\); clock tsc; 1 warnings$ && ^time: warning: TSC-deadline mode is off: family 0x6 model 0x3c stepping 3 has the TSC-deadline erratum .*, fixed in microcode 0x22 or later; this CPU runs microcode 0x1\. && ^timer: lapic .* against the tsc .*; events lapic one-shot; .*; 0 warnings$" "$ISO" bios q35 512M 2 30 kvm -- "${HSW[0]}" "${HSW[1]},ucode-rev=0x2100000000"
+    scenario "time-deadline-erratum-kvm" "boot:^time: .*, invariant, TSC-deadline off \(erratum\); clock tsc; 1 warnings$ && ^time: warning: TSC-deadline mode is off: family 0x6 model 0x3c stepping 3 has the TSC-deadline erratum .*, fixed in microcode 0x22 or later; this CPU runs microcode 0x21\. && ^timer: lapic .* against the tsc .*; events lapic one-shot; .*; 0 warnings$" "$ISO" bios q35 512M 2 30 kvm -- "${HSW[0]}" "${HSW[1]},ucode-rev=0x2100000000"
     scenario "time-deadline-erratum-fixed-kvm" "boot:^time: .*, invariant, TSC-deadline; clock tsc; 0 warnings$ && ^timer: lapic .* against the tsc .*; events tsc-deadline; .*; 0 warnings$" "$ISO" bios q35 512M 2 30 kvm -- "${HSW[0]}" "${HSW[1]},ucode-rev=0x2200000000"
 else
     echo "SKIP: time-invtsc (the host has no invariant TSC for KVM to offer)"
