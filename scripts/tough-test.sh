@@ -369,6 +369,15 @@ if [ "$KVM" = yes ] && grep -qw constant_tsc /proc/cpuinfo && grep -qw nonstop_t
     HSW=(-cpu host,+invtsc,vendor=GenuineIntel,family=6,model=60,stepping=3,-hypervisor)
     scenario "time-deadline-erratum-kvm" "boot:^time: .*, invariant, TSC-deadline off \(erratum\); clock tsc; 1 warnings$ && ^time: warning: TSC-deadline mode is off: family 0x6 model 0x3c stepping 3 has the TSC-deadline erratum .*, fixed in microcode 0x22 or later; this CPU runs microcode 0x21\. && ^timer: lapic .* against the tsc .*; events lapic one-shot; .*; 0 warnings$" "$ISO" bios q35 512M 2 30 kvm -- "${HSW[0]}" "${HSW[1]},ucode-rev=0x2100000000"
     scenario "time-deadline-erratum-fixed-kvm" "boot:^time: .*, invariant, TSC-deadline; clock tsc; 0 warnings$ && ^timer: lapic .* against the tsc .*; events tsc-deadline; .*; 0 warnings$" "$ISO" bios q35 512M 2 30 kvm -- "${HSW[0]}" "${HSW[1]},ucode-rev=0x2200000000"
+    # IA32_TSC_ADJUST on the boot CPU (optimal_time::adjust): 0 is left
+    # alone; firmware's -2^40 and 2^31 are set to 0 with a warning, before
+    # the TSC is measured, and the TSC is still the clock; 2^31 - 1 is kept.
+    ADJ_OK="^time: .*; clock tsc; 0 warnings$ && ^timer: .*; events tsc-deadline; .*; 0 warnings$"
+    ADJ_RESET="^time: .*; clock tsc; 1 warnings$ && ^timer: .*; events tsc-deadline; .*; 0 warnings$ && ^refine: .*; 0 warnings$"
+    scenario "time-tsc-adjust-zero-kvm" "boot:^tsc-adjust: boot CPU 0$ && $ADJ_OK" "$ISO" bios q35 512M 2 30 kvm -- -cpu host,+invtsc
+    scenario "time-tsc-adjust-negative-kvm" "boot:^tscfake: applied: adjust-1099511627776$ && ^tsc-adjust: boot CPU -1099511627776 from firmware, set to 0$ && ^time: warning: firmware left IA32_TSC_ADJUST at -1099511627776 on the boot CPU, outside 0 to 2147483647; set to 0$ && $ADJ_RESET" build/optimal-ktest-tsc-adjust-neg.iso bios q35 512M 2 40 kvm -- -cpu host,+invtsc
+    scenario "time-tsc-adjust-past-kvm" "boot:^tsc-adjust: boot CPU 2147483648 from firmware, set to 0$ && ^time: warning: firmware left IA32_TSC_ADJUST at 2147483648 on the boot CPU, .*; set to 0$ && $ADJ_RESET" build/optimal-ktest-tsc-adjust-past.iso bios q35 512M 2 40 kvm -- -cpu host,+invtsc
+    scenario "time-tsc-adjust-kept-kvm" "boot:^tsc-adjust: boot CPU 2147483647 from firmware, kept$ && $ADJ_OK" build/optimal-ktest-tsc-adjust-kept.iso bios q35 512M 2 40 kvm -- -cpu host,+invtsc
 else
     echo "SKIP: time-invtsc (the host has no invariant TSC for KVM to offer)"
     skipped=$((skipped + 1))

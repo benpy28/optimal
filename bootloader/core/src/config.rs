@@ -5,7 +5,8 @@
 //! Format, one statement per line, `#` starts a comment:
 //!
 //! ```text
-//! optimal-boot-config 1
+//! optimal-boot-config 2
+//! svn 4
 //! timeout 3
 //! default optimal
 //! kaslr on
@@ -17,6 +18,9 @@
 //!   cmdline quiet
 //!   module /boot/initrd sha512:<hex> optional string
 //! ```
+//!
+//! Format 2 is format 1 with `svn` required. Format 1 configs still parse,
+//! with SVN 0, so any non-zero floor refuses them.
 //!
 //! Parsing is strict: unknown keys, bad values and duplicates are errors,
 //! because a silently ignored line in a security-critical file is a bug.
@@ -54,6 +58,7 @@ pub enum ErrorKind {
     MissingKernel,
     NoEntries,
     UnknownDefault,
+    MissingSvn,
 }
 
 impl ErrorKind {
@@ -61,7 +66,7 @@ impl ErrorKind {
         match self {
             ErrorKind::TooLarge => "config file is larger than 64 KiB",
             ErrorKind::NotText => "config file contains characters other than printable ASCII",
-            ErrorKind::MissingHeader => "first statement must be `optimal-boot-config 1`",
+            ErrorKind::MissingHeader => "first statement must be `optimal-boot-config <version>`",
             ErrorKind::UnsupportedVersion => "config format version is not supported",
             ErrorKind::UnknownKey => "unknown statement",
             ErrorKind::MissingValue => "statement needs a value",
@@ -75,6 +80,7 @@ impl ErrorKind {
             ErrorKind::MissingKernel => "entry has no kernel",
             ErrorKind::NoEntries => "config has no entries",
             ErrorKind::UnknownDefault => "default names an entry that does not exist",
+            ErrorKind::MissingSvn => "format 2 configs must give their `svn`",
         }
     }
 }
@@ -116,11 +122,14 @@ impl<'a> Entry<'a> {
 
 #[derive(Debug)]
 pub struct Config<'a> {
+    /// The format version from the header line: 1 or 2.
+    pub version: u32,
     pub timeout: u32,
     pub default: usize,
     pub kaslr: bool,
     pub resolution: Option<(u32, u32)>,
-    /// Security version number, for anti-rollback (enforced in a later stage).
+    /// Security version number, for anti-rollback (see `svn`). Required
+    /// from format 2; a format 1 config has SVN 0.
     pub svn: u64,
     /// Print the PCR values after measuring (for tests and audits).
     pub report_pcrs: bool,
@@ -224,6 +233,7 @@ pub fn parse(text: &[u8]) -> Result<Config<'_>, ConfigError> {
     let text = core::str::from_utf8(text).map_err(|_| err(0, ErrorKind::NotText))?;
 
     let mut cfg = Config {
+        version: 0,
         timeout: 3,
         default: 0,
         kaslr: true,
@@ -255,9 +265,11 @@ pub fn parse(text: &[u8]) -> Result<Config<'_>, ConfigError> {
             if key != "optimal-boot-config" {
                 return Err(err(line_no, ErrorKind::MissingHeader));
             }
-            if value != "1" {
-                return Err(err(line_no, ErrorKind::UnsupportedVersion));
-            }
+            cfg.version = match value {
+                "1" => 1,
+                "2" => 2,
+                _ => return Err(err(line_no, ErrorKind::UnsupportedVersion)),
+            };
             seen_header = true;
             continue;
         }
@@ -398,6 +410,9 @@ pub fn parse(text: &[u8]) -> Result<Config<'_>, ConfigError> {
     if !seen_header {
         return Err(err(0, ErrorKind::MissingHeader));
     }
+    if cfg.version >= 2 && !seen[4] {
+        return Err(err(0, ErrorKind::MissingSvn));
+    }
     if cfg.entry_count == 0 {
         return Err(err(0, ErrorKind::NoEntries));
     }
@@ -467,7 +482,15 @@ mod tests {
         let k = format!("kernel /boot/k sha512:{}", h('a'));
         assert_eq!(kind("timeout 3\n"), ErrorKind::MissingHeader);
         assert_eq!(
-            kind("optimal-boot-config 2\n"),
+            kind("optimal-boot-config 3\n"),
+            ErrorKind::UnsupportedVersion
+        );
+        assert_eq!(
+            kind("optimal-boot-config 0\n"),
+            ErrorKind::UnsupportedVersion
+        );
+        assert_eq!(
+            kind("optimal-boot-config 02\n"),
             ErrorKind::UnsupportedVersion
         );
         assert_eq!(kind("optimal-boot-config 1\n"), ErrorKind::NoEntries);
@@ -545,6 +568,56 @@ mod tests {
             kind("optimal-boot-config 1\nentry a\u{e9}\n"),
             ErrorKind::NotText
         );
+    }
+
+    /// Format 2 makes `svn` required: a config that forgets it would
+    /// otherwise read as SVN 0 and dodge no floor at all by accident.
+    #[test]
+    fn format_2_requires_svn() {
+        let k = format!("kernel /boot/k sha512:{}", h('a'));
+        let t = format!("optimal-boot-config 2\nsvn 4\nentry a\n{k}\n");
+        let c = parse(t.as_bytes()).unwrap();
+        assert_eq!((c.version, c.svn), (2, 4));
+        let t = format!("optimal-boot-config 2\nsvn 0\nentry a\n{k}\n");
+        let c = parse(t.as_bytes()).unwrap();
+        assert_eq!((c.version, c.svn), (2, 0));
+        let t = format!("optimal-boot-config 2\nsvn 18446744073709551615\nentry a\n{k}\n");
+        let c = parse(t.as_bytes()).unwrap();
+        assert_eq!(c.svn, u64::MAX);
+        let t = format!("optimal-boot-config 2\nentry a\n{k}\n");
+        let e = parse(t.as_bytes()).unwrap_err();
+        assert_eq!(
+            e,
+            ConfigError {
+                line: 0,
+                kind: ErrorKind::MissingSvn
+            }
+        );
+        assert_eq!(
+            kind(&format!(
+                "optimal-boot-config 2\nsvn 18446744073709551616\nentry a\n{k}\n"
+            )),
+            ErrorKind::BadValue
+        );
+        assert_eq!(
+            kind(&format!("optimal-boot-config 2\nsvn\nentry a\n{k}\n")),
+            ErrorKind::BadValue
+        );
+        assert_eq!(
+            kind(&format!(
+                "optimal-boot-config 2\nsvn 1\nsvn 1\nentry a\n{k}\n"
+            )),
+            ErrorKind::Duplicate
+        );
+        assert_eq!(
+            kind(&format!("optimal-boot-config 2\nentry a\n{k}\nsvn 1\n")),
+            ErrorKind::BadValue
+        );
+        // Format 1 still parses, its SVN defaulting to 0 (below any
+        // non-zero floor).
+        let t = format!("optimal-boot-config 1\nentry a\n{k}\n");
+        let c = parse(t.as_bytes()).unwrap();
+        assert_eq!((c.version, c.svn), (1, 0));
     }
 
     #[test]

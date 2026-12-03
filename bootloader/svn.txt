@@ -1,0 +1,7 @@
+# Optimal Boot's security version numbers (DESIGN.md, "Security version
+# number and anti-rollback"). Raise `loader` with every release that fixes a
+# security bug in the loader or drops a config-signing key. Raise
+# `min-config` to the SVN of the security-fix release before the newest one
+# when this loader is built. Neither ever goes down.
+loader 1
+min-config 1

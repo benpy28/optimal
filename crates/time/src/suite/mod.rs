@@ -1,6 +1,7 @@
 //! Tests: hand-worked values (with the working in comments), small
 //! reference models, and random inputs checked against exact arithmetic.
 
+mod adjust;
 mod calibrate;
 mod counter;
 mod cpuid;

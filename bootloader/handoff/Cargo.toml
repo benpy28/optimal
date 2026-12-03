@@ -1,0 +1,13 @@
+[package]
+name = "optimal-boot-handoff"
+description = "Optimal Boot: the firmware-free handoff to the kernel, shared by the UEFI loader and the BIOS stage."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
+optimal-boot-core = { path = "../core" }

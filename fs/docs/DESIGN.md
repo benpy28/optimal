@@ -705,10 +705,16 @@ the file system track is done.
    addresses (join and split are inverse, split accepts only joined
    addresses), entry masks and range tests for every input. `cargo kani`
    in CI job `proofs` (11 harnesses, under a minute). Each property was
-   checked to fail on a deliberately broken copy of the code. Open: the
-   bitmap allocator never hands out a used or quarantined block (needs
-   the search pulled out of the I/O path), the B+tree node invariants,
-   and the two storage.md proof targets built on them. `RangeSet` is left
+   checked to fail on a deliberately broken copy of the code. K2: the
+   bitmap search and flip are pure functions (`find_run`, `flip_run`);
+   Kani proves a search returns the first free, unquarantined run (never a
+   used or quarantined block) and a flip changes exactly its run or
+   refuses and changes nothing. Their domain is two bitmap words with
+   starts, ends and runs inside a 16-block window across the word
+   boundary, runs of up to 4 and any quarantine set in the window (all
+   128 blocks ran the solver out of 15 GiB). The seeded allocator tests
+   cover full-size bitmaps. Open: the B+tree node invariants, and the two
+   storage.md proof targets built on these. `RangeSet` is left
    to the seeded tests: Kani did not finish two operations on its
    `BTreeMap` in 40 minutes.
 4. Inline data for small files and an AES-GCM-style suite.

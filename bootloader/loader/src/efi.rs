@@ -210,7 +210,8 @@ pub struct RuntimeServices {
     pub get_variable:
         extern "efiapi" fn(*const u16, *const Guid, *mut u32, *mut usize, *mut c_void) -> Status,
     pub get_next_variable_name: *const c_void,
-    pub set_variable: *const c_void,
+    pub set_variable:
+        extern "efiapi" fn(*const u16, *const Guid, u32, usize, *const c_void) -> Status,
     pub get_next_high_monotonic_count: *const c_void,
     pub reset_system: extern "efiapi" fn(u32, Status, usize, *const c_void) -> !,
     pub update_capsule: *const c_void,

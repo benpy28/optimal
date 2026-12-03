@@ -30,6 +30,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use optimal_acpi::fadt::PmTimer;
 use optimal_apic::lapic;
+use optimal_time::adjust::{self, BootAdjust};
 use optimal_time::calibrate::{self, Estimate, Refused, Sample};
 use optimal_time::counter::{self, Extend};
 use optimal_time::cpuid::{self, Claimed, Source as CpuidSource};
@@ -470,6 +471,9 @@ pub struct Time {
     /// TSC-deadline mode exists but is off because of a processor
     /// erratum (optimal_time::errata); `tsc_features.deadline` is false.
     pub deadline_erratum: bool,
+    /// The boot CPU's IA32_TSC_ADJUST as firmware left it, and what was
+    /// done (optimal_time::adjust); `None` without the MSR.
+    pub tsc_adjust: Option<BootAdjust>,
     pub tsc: Option<TscFreq>,
     pub clock: Option<Clock>,
     pub warnings: Vec<String>,
@@ -725,6 +729,31 @@ pub fn init(info: &BootInfo) -> &'static Time {
     if fake.invariant {
         tsc_features.invariant = true;
     }
+    // IA32_TSC_ADJUST, before the TSC is measured: a reset moves it.
+    let max_leaf = __cpuid_count(0, 0).eax;
+    let tsc_adjust = (tsc_features.present
+        && max_leaf >= 7
+        && adjust::supported(__cpuid_count(7, 0).ebx))
+    .then(|| {
+        #[cfg(feature = "ktest")]
+        if let Some(v) = fake.adjust {
+            // SAFETY: the MSR exists (CPUID 07h EBX bit 1); this plays
+            // firmware leaving it at `v`, before anything reads the TSC.
+            unsafe { cpu::write_msr(adjust::MSR, v as u64) };
+        }
+        let a = adjust::boot_cpu(cpu::read_msr(adjust::MSR));
+        if let BootAdjust::Reset(v) = a {
+            // SAFETY: the MSR exists; nothing has read the TSC for timing
+            // yet, so moving it now changes no measurement or deadline.
+            unsafe { cpu::write_msr(adjust::MSR, 0) };
+            warnings.push(format!(
+                "firmware left IA32_TSC_ADJUST at {v} on the boot CPU, outside 0 to {}; \
+                 set to 0",
+                adjust::KEEP_MAX
+            ));
+        }
+        a
+    });
     let mut deadline_erratum = false;
     // Only checked when the mode exists. The boot CPU only, for now: APs
     // are checked when they are brought up.
@@ -753,6 +782,7 @@ pub fn init(info: &BootInfo) -> &'static Time {
         reference,
         tsc_features,
         deadline_erratum,
+        tsc_adjust,
         tsc: None,
         clock: None,
         warnings,
@@ -934,6 +964,17 @@ pub fn report(t: &Time) {
     crate::println!("{line}");
     for w in &t.warnings {
         crate::println!("time: warning: {w}");
+    }
+    match t.tsc_adjust {
+        None if t.tsc_features.present => crate::println!("tsc-adjust: not supported"),
+        None => {}
+        Some(BootAdjust::Zero) => crate::println!("tsc-adjust: boot CPU 0"),
+        Some(BootAdjust::Kept(v)) => {
+            crate::println!("tsc-adjust: boot CPU {v} from firmware, kept")
+        }
+        Some(BootAdjust::Reset(v)) => {
+            crate::println!("tsc-adjust: boot CPU {v} from firmware, set to 0")
+        }
     }
 }
 

@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Reads and writes Optimal Boot's loader state in an OVMF variable store.
+
+An independent encoder of the record in core/src/bootstate.rs, so the boot
+tests check the loader against a second implementation of the layout.
+
+  bootstate.py get <vars.fd>
+      prints each variable as `<name> <version> <active> <triesA> <triesB>
+      <flagsA> <flagsB>` or `<name> invalid` / `<name> missing`
+  bootstate.py set <vars.fd> <out.fd> <var 1|2> <version> <active A|B>
+                   <triesA> <triesB> <flagsA> <flagsB>
+      flags: g (good), b (bad), gb, or -
+  bootstate.py raw <vars.fd> <out.fd> <var 1|2> <hex bytes>
+      stores arbitrary bytes (a torn or forged record)
+"""
+import struct
+import sys
+
+from virt.firmware.efi import efivar, guids, ucs16
+from virt.firmware.varstore import autodetect
+
+GUID = "3cca6d73-d5eb-4d0b-bcf8-d3a3ab403d90"
+NAMES = {"1": "OptimalBootState1", "2": "OptimalBootState2"}
+ATTRS = 0x7  # non-volatile, boot services, runtime
+LEN = 256
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+assert crc32c(b"123456789") == 0xE3069283
+
+
+def flags(s):
+    return (1 if "g" in s else 0) | (2 if "b" in s else 0)
+
+
+def encode(version, active, ta, tb, fa, fb):
+    b = bytearray(LEN)
+    b[0:8] = b"OPTBST01"
+    b[8:16] = struct.pack("<Q", version)
+    b[16] = {"A": 0, "B": 1}[active]
+    b[17], b[18], b[19], b[20] = ta, tb, flags(fa), flags(fb)
+    b[21] = 3  # loader tries
+    b[252:256] = struct.pack("<I", crc32c(bytes(b[:252])))
+    return bytes(b)
+
+
+def decode(b):
+    if len(b) != LEN or b[:8] != b"OPTBST01":
+        return None
+    if struct.unpack("<I", b[252:256])[0] != crc32c(b[:252]):
+        return None
+    f = lambda x: ("g" if x & 1 else "") + ("b" if x & 2 else "") or "-"
+    return "%d %s %d %d %s %s" % (
+        struct.unpack("<Q", b[8:16])[0], "AB"[b[16]], b[17], b[18], f(b[19]), f(b[20]))
+
+
+def store_var(src, dst, which, data):
+    store = autodetect.open_varstore(src)
+    vl = store.get_varlist()
+    name = NAMES[which]
+    vl[name] = efivar.EfiVar(ucs16.from_string(name), guid=guids.parse_str(GUID), attr=ATTRS, data=data)
+    store.write_varstore(dst, vl)
+
+
+def main():
+    cmd = sys.argv[1]
+    if cmd == "get":
+        vl = autodetect.open_varstore(sys.argv[2]).get_varlist()
+        for which in ("1", "2"):
+            name = NAMES[which]
+            var = vl.get(name)
+            if var is None or str(var.guid) != GUID:
+                print(name, "missing")
+            elif var.attr != ATTRS:
+                print(name, "attributes %#x" % var.attr)
+            else:
+                print(name, decode(bytes(var.data)) or "invalid")
+    elif cmd == "set":
+        src, dst, which, version, active, ta, tb, fa, fb = sys.argv[2:]
+        store_var(src, dst, which, encode(int(version), active, int(ta), int(tb), fa, fb))
+    elif cmd == "raw":
+        src, dst, which, hexdata = sys.argv[2:]
+        store_var(src, dst, which, bytes.fromhex(hexdata))
+    else:
+        sys.exit(__doc__)
+
+
+main()
