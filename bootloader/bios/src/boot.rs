@@ -1,20 +1,20 @@
-//! The BIOS boot sequence, from the boot volume to a verified, loaded
-//! kernel. It mirrors the UEFI loader's (loader/src/boot.rs) step for step;
-//! the handoff itself (page tables, responses, the jump) is the next part
-//! of the BIOS stage, shared with the UEFI loader rather than copied.
+//! The BIOS boot sequence, from the boot volume to verified files. It
+//! mirrors the UEFI loader's (loader/src/boot.rs) step for step; from the
+//! kernel load on, both run the same code (handoff/src/finish.rs).
 
 use crate::console::Hex;
 use crate::disk::BiosDisk;
-use crate::mem::{self, Kind, PAGE, Pages};
-use crate::{NAME, TRUSTED_KEYS, VERSION, fatal, hw, menu, println};
+use crate::handoff::Bios;
+use crate::mem::{self, Pages};
+use crate::{LOADER_SVN, MIN_CONFIG_SVN, NAME, TRUSTED_KEYS, VERSION, fatal, hw, menu, println};
 use alloc::vec::Vec;
 use optimal_boot_core::crc32::Crc32;
 use optimal_boot_core::disk::{BlockDevice, Window};
 use optimal_boot_core::fat::{Fat, FatError, FileRef};
 use optimal_boot_core::part::{self, Mbr};
-use optimal_boot_core::protocol as lp;
 use optimal_boot_core::rng::Drbg;
-use optimal_boot_core::{config, elf, kaslr, scan, sig};
+use optimal_boot_core::{config, sig, svn};
+use optimal_boot_handoff::finish::{File, Input, Media, Module, finish};
 
 const CONFIG_PATH: &str = "/boot/optimal-boot.conf";
 const SIG_PATH: &str = "/boot/optimal-boot.conf.sig";
@@ -112,6 +112,7 @@ struct Volume {
     disk: BiosDisk,
     start: u64,
     sectors: u64,
+    media: Media,
 }
 
 impl Volume {
@@ -121,13 +122,13 @@ impl Volume {
     }
 
     /// Reads a whole file of at most `max` bytes into fresh pages.
-    fn read(&mut self, path: &str, max: u64, kind: Kind) -> Result<(Pages, u64), FatError> {
+    fn read(&mut self, path: &str, max: u64) -> Result<(Pages, u64), FatError> {
         let mut fat = self.fat()?;
         let f: FileRef = fat.open(path)?;
         if f.size as u64 > max {
             return Err(FatError::TooLarge);
         }
-        let mut pages = Pages::new(f.size as u64, kind).ok_or(FatError::TooLarge)?;
+        let mut pages = Pages::new(f.size as u64).ok_or(FatError::TooLarge)?;
         fat.read(&f, &mut pages.bytes()[..f.size as usize])?;
         Ok((pages, f.size as u64))
     }
@@ -148,9 +149,14 @@ fn open_volume(drive: u8) -> Volume {
         Ok(m) => m,
         Err(e) => fatal(format_args!("boot disk: {}", e.describe())),
     };
+    // The limine_file media fields: like the UEFI loader, a GPT disk
+    // reports its GUIDs and an MBR disk its signature (bytes 440-443).
+    let mut media = Media::default();
     let (start, sectors, what) = match h.volume_kind {
         VOLUME_GPT => match part::gpt_find(&mut disk, &h.gpt_guid, h.volume_lba) {
             Ok(f) => {
+                media.gpt_disk_uuid = f.disk_guid;
+                media.gpt_part_uuid = f.part.unique_guid;
                 if f.used_backup {
                     println!(
                         "WARNING: the primary GPT is damaged; using the backup copy (repair the disk)"
@@ -165,7 +171,10 @@ fn open_volume(drive: u8) -> Volume {
             Err(e) => fatal(format_args!("boot volume: {}", e.describe())),
         },
         VOLUME_MBR => match mbr.volume(h.mbr_index, h.volume_lba) {
-            Ok(e) => (e.start_lba as u64, e.sectors as u64, h.mbr_index as u32),
+            Ok(e) => {
+                media.mbr_disk_id = u32::from_le_bytes(s0[440..444].try_into().unwrap());
+                (e.start_lba as u64, e.sectors as u64, h.mbr_index as u32)
+            }
             Err(e) => fatal(format_args!("boot volume: {}", e.describe())),
         },
         _ => fatal(format_args!(
@@ -181,10 +190,12 @@ fn open_volume(drive: u8) -> Volume {
         },
         sectors
     );
+    media.partition_index = what;
     Volume {
         disk,
         start,
         sectors,
+        media,
     }
 }
 
@@ -211,17 +222,16 @@ pub fn run(drive: u8, self_check: Result<(), &'static str>, t_init: u64) -> ! {
     if let Err(e) = mem::init() {
         fatal(format_args!("{}", e.describe()));
     }
-    let mut rng = gather_entropy(&feat);
+    let rng = gather_entropy(&feat);
     println!("Secure Boot: not available (BIOS); boot tier B4");
 
     // ---- The signed config ----
     let mut vol = open_volume(drive);
-    let (mut cfg_pages, cfg_len) =
-        match vol.read(CONFIG_PATH, config::MAX_CONFIG_SIZE as u64, Kind::Loader) {
-            Ok(f) => f,
-            Err(e) => fatal(format_args!("{CONFIG_PATH}: {}", e.describe())),
-        };
-    let (mut sig_pages, sig_len) = match vol.read(SIG_PATH, 4096, Kind::Loader) {
+    let (mut cfg_pages, cfg_len) = match vol.read(CONFIG_PATH, config::MAX_CONFIG_SIZE as u64) {
+        Ok(f) => f,
+        Err(e) => fatal(format_args!("{CONFIG_PATH}: {}", e.describe())),
+    };
+    let (mut sig_pages, sig_len) = match vol.read(SIG_PATH, 4096) {
         Ok(f) => f,
         Err(e) => fatal(format_args!(
             "{SIG_PATH}: {} (the config must be signed)",
@@ -250,13 +260,36 @@ pub fn run(drive: u8, self_check: Result<(), &'static str>, t_init: u64) -> ! {
             e.kind.describe()
         )),
     };
+    // ---- Anti-rollback, before any file the config names is read ----
+    // As on UEFI (loader/src/boot.rs): no counter or floor variable is read
+    // yet, so the floor is the built-in minimum (or this config, if newer).
+    // BIOS has one config directory, so this config is the newest present.
+    let floor = svn::floor(
+        MIN_CONFIG_SVN,
+        svn::Authority::None(svn::NoAuthority::NotSetUp),
+        Some(cfg.svn),
+    );
+    if !svn::admits(floor, cfg.svn) {
+        fatal(format_args!(
+            "{CONFIG_PATH}: config SVN {} is below the floor {} ({}); reinstall from signed media",
+            cfg.svn,
+            floor.value,
+            floor.rule.describe()
+        ));
+    }
+    println!(
+        "SVN: loader {LOADER_SVN}, config {}, floor {} ({})",
+        cfg.svn,
+        floor.value,
+        floor.rule.describe()
+    );
     let entry = cfg.entry(menu::choose(&cfg));
     println!("Booting: {}", entry.title);
     println!("TPM: not used by the BIOS stage yet, boot is not measured");
 
     // ---- Every file, verified against the config's hashes ----
     let mut load = |path: &str, want: &[u8; 64], max: u64| -> (Pages, u64) {
-        let (mut pages, size) = match vol.read(path, max, Kind::Kernel) {
+        let (mut pages, size) = match vol.read(path, max) {
             Ok(f) => f,
             Err(e) => fatal(format_args!("{path}: {}", e.describe())),
         };
@@ -268,10 +301,19 @@ pub fn run(drive: u8, self_check: Result<(), &'static str>, t_init: u64) -> ! {
         (pages, size)
     };
     let kref = entry.kernel();
-    let (mut kfile, ksize) = load(kref.path, &kref.sha512, MAX_KERNEL);
-    let mut modules: Vec<(Pages, u64)> = Vec::new();
+    let (kfile, ksize) = load(kref.path, &kref.sha512, MAX_KERNEL);
+    let mut modules: Vec<Module> = Vec::new();
     for m in entry.modules() {
-        modules.push(load(m.file.path, &m.file.sha512, MAX_MODULE));
+        let (pages, size) = load(m.file.path, &m.file.sha512, MAX_MODULE);
+        modules.push(Module {
+            path: m.file.path.into(),
+            string: m.string.into(),
+            file: File {
+                phys: pages.phys,
+                len: pages.len,
+                size,
+            },
+        });
     }
     println!(
         "Files: kernel and {} module(s) match the signed config (kernel file at {:#x})",
@@ -279,71 +321,29 @@ pub fn run(drive: u8, self_check: Result<(), &'static str>, t_init: u64) -> ! {
         kfile.phys
     );
 
-    // ---- The kernel image ----
-    let kbytes: &[u8] = {
-        let b = kfile.bytes();
-        // SAFETY: the file pages stay allocated for the whole boot.
-        unsafe { core::slice::from_raw_parts(b.as_ptr(), ksize as usize) }
-    };
-    let layout = match elf::parse(kbytes) {
-        Ok(l) => l,
-        Err(e) => fatal(format_args!("{}: {}", kref.path, e.describe())),
-    };
-    let (slide_min, slide_count) = match elf::slide_range(&layout) {
-        Ok(r) => r,
-        Err(e) => fatal(format_args!("{}: {}", kref.path, e.describe())),
-    };
-    let slide = if layout.pie && cfg.kaslr {
-        slide_min + rng.below(slide_count) * layout.align
-    } else {
-        slide_min
-    };
-    let phys_align = layout.align.clamp(PAGE, 2 << 20);
-    let mut kphys = None;
-    if cfg.kaslr {
-        let mut free = [(0u64, 0u64); 512];
-        let n = mem::free_ranges(&mut free);
-        for _ in 0..4 {
-            if let Some(a) =
-                kaslr::pick_physical(&free[..n], layout.span, phys_align, 16 << 20, &mut rng)
-                && mem::alloc_at(a, layout.span / PAGE, Kind::Kernel)
-            {
-                kphys = Some(a);
-                break;
-            }
-        }
-    }
-    let kphys = match kphys
-        .or_else(|| mem::alloc_aligned(layout.span / PAGE, phys_align, None, Kind::Kernel))
-    {
-        Some(p) => p,
-        None => fatal(format_args!("out of memory for the kernel image")),
-    };
-    // SAFETY: we own `span` bytes at kphys (identity mapped).
-    let img = unsafe { core::slice::from_raw_parts_mut(kphys as *mut u8, layout.span as usize) };
-    elf::load(kbytes, &layout, img);
-    if let Err(e) = elf::relocate(&layout, img, slide) {
-        fatal(format_args!("{}: {}", kref.path, e.describe()));
-    }
-    let reqs = match scan::scan(img) {
-        Ok(s) => s,
-        Err(e) => fatal(format_args!("{}: bad Limine requests: {e:?}", kref.path)),
-    };
-    let rev = reqs.requested_revision;
-    if !(lp::MIN_BASE_REVISION..=lp::MAX_BASE_REVISION).contains(&rev) {
-        fatal(format_args!(
-            "kernel asks for Limine base revision {rev}; {NAME} supports 3 to 6"
-        ));
-    }
-    println!(
-        "Kernel: {} bytes at {:#x} (physical {kphys:#x}), base revision {rev}, KASLR {}",
-        ksize,
-        layout.base.wrapping_add(slide),
-        if cfg.kaslr { "on" } else { "off" }
-    );
+    // ---- The handoff (shared with the UEFI loader) ----
     let tsc = hw::rdtsc() - t_init;
-    println!("OPTIMAL-BOOT: BIOS stage: kernel verified and loaded ({tsc} TSC ticks)");
-    fatal(format_args!(
-        "the BIOS stage cannot hand over to the kernel yet (that is its next part)"
-    ))
+    println!("OPTIMAL-BOOT: BIOS stage: files verified ({tsc} TSC ticks)");
+    let input = Input {
+        name: NAME,
+        version: VERSION,
+        feat,
+        rng,
+        t_init,
+        kaslr: cfg.kaslr,
+        resolution: cfg.resolution,
+        cmdline: entry.cmdline,
+        kernel_path: kref.path,
+        kernel: File {
+            phys: kfile.phys,
+            len: kfile.len,
+            size: ksize,
+        },
+        modules,
+        media: vol.media,
+    };
+    match finish(&mut Bios::new(), input) {
+        Ok(never) => match never {},
+        Err(e) => fatal(format_args!("{e}")),
+    }
 }

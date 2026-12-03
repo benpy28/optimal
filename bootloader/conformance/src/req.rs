@@ -72,6 +72,24 @@ pub const WANT_X2APIC: bool = env_u64(option_env!("OB_X2APIC"), 0) == 1;
 /// OB_MP=0 leaves the MP request out (cases that test the loader's
 /// handling of firmware APIC state without the MP request's mode change).
 pub const WANT_MP: bool = env_u64(option_env!("OB_MP"), 1) == 1;
+/// OB_FIRMWARE=bios: booted by a BIOS (firmware type, no EFI responses).
+pub const BIOS: bool = env_is(option_env!("OB_FIRMWARE"), "bios");
+
+const fn env_is(v: Option<&str>, want: &str) -> bool {
+    let Some(v) = v else { return false };
+    let (a, b) = (v.as_bytes(), want.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 #[used]
 #[unsafe(link_section = ".requests_start_marker")]

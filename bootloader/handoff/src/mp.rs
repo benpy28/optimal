@@ -23,11 +23,10 @@
 //! AP reloads CR3 before jumping, which drops any TLB entries it still holds
 //! for those identity pages.
 
-use crate::efi;
-use crate::handoff::{self, Block};
 use crate::hw::{self, mmio_read32, mmio_write32};
-use crate::memory;
 use crate::platform::{self, Platform};
+use crate::sys::{self, Use};
+use crate::trampoline::{self as handoff, Block};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
@@ -400,7 +399,7 @@ pub fn prepare(
     let aps = cpus.len() as u64 - 1;
     let tsc_hz = platform::tsc_frequency(plat).unwrap_or_else(|| {
         let t0 = hw::rdtsc();
-        (crate::console::boot_services().stall)(10_000);
+        sys::stall_us(10_000);
         (hw::rdtsc() - t0) * 100
     });
     let call = Box::new(ApCall {
@@ -437,13 +436,13 @@ pub fn prepare(
     }
     // The start page: anywhere in conventional memory below 1 MiB, but not
     // page 0. Freed again if it lands there.
-    let mut low = memory::alloc_pages(1, efi::LOADER_CODE, Some(0x9_ffff));
+    let mut low = sys::alloc(1, Some(0x9_ffff), Use::Code);
     if low == Some(0) {
-        low = memory::alloc_pages(1, efi::LOADER_CODE, Some(0x9_ffff));
-        memory::free_pages(0, 1);
+        low = sys::alloc(1, Some(0x9_ffff), Use::Code);
+        sys::free(0, 1);
     }
-    let root = memory::alloc_pages(1, efi::LOADER_DATA, Some(0xffff_f000));
-    let stacks = memory::alloc_pages(aps * stack_size.div_ceil(PAGE), efi::LOADER_DATA, None);
+    let root = sys::alloc(1, Some(0xffff_f000), Use::Data);
+    let stacks = sys::alloc(aps * stack_size.div_ceil(PAGE), None, Use::Data);
     match (low, root, stacks) {
         (Some(l), Some(r), Some(s)) if cmp::startup_vector(l).is_some() => {
             plan.start_page = l;

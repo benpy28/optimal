@@ -20,6 +20,10 @@
 //!   behind, as a TSC reset by firmware would be. The watchdog must catch
 //!   it going backwards at its next check.
 //!
+//! - `adjust+N` or `adjust-N`: before the kernel reads IA32_TSC_ADJUST,
+//!   write N to it, as firmware would leave it (crate::time, the boot
+//!   CPU's TSC_ADJUST policy in optimal_time::adjust).
+//!
 //! Only the clock's readings (crate::clock) are faked: the refinement and
 //! TSC-deadline arming read the real TSC, which is still steady, so the
 //! fault is the clock's alone, as for a TSC that really went wrong.
@@ -59,6 +63,7 @@ pub struct Fake {
     pub invariant: bool,
     pub claim_ppm: Option<i64>,
     pub fault: Option<Fault>,
+    pub adjust: Option<i64>,
 }
 
 /// The fault's start, a real TSC reading; 0 while not armed.
@@ -99,6 +104,13 @@ pub fn get(info: &BootInfo) -> Fake {
             );
             assert!(f.fault.is_none(), "tscfake: one fault at a time");
             f.fault = Some(Fault::Skew(ppm));
+        } else if let Some(n) = w.strip_prefix("adjust") {
+            let v: i64 = n
+                .strip_prefix('+')
+                .unwrap_or(n)
+                .parse()
+                .unwrap_or_else(|_| panic!("tscfake: bad adjust {w:?}"));
+            f.adjust = Some(v);
         } else if w == "back" {
             assert!(f.fault.is_none(), "tscfake: one fault at a time");
             f.fault = Some(Fault::Back);
@@ -107,7 +119,7 @@ pub fn get(info: &BootInfo) -> Fake {
         }
     }
     crate::println!(
-        "tscfake: applied:{}{}{}",
+        "tscfake: applied:{}{}{}{}",
         if f.invariant { " invariant" } else { "" },
         f.claim_ppm
             .map(|p| alloc::format!(" claim{p:+}"))
@@ -116,7 +128,10 @@ pub fn get(info: &BootInfo) -> Fake {
             Some(Fault::Skew(p)) => alloc::format!(" skew{p:+}"),
             Some(Fault::Back) => alloc::string::String::from(" back"),
             None => alloc::string::String::new(),
-        }
+        },
+        f.adjust
+            .map(|v| alloc::format!(" adjust{v:+}"))
+            .unwrap_or_default()
     );
     *FAKE.set(f)
 }

@@ -99,31 +99,3 @@ impl Pages {
         free_pages(self.phys, self.pages);
     }
 }
-
-/// Simple bump allocator over a block of pages, for data handed to the kernel.
-pub struct Arena {
-    pub base: u64,
-    pub size: u64,
-    pub used: u64,
-}
-
-impl Arena {
-    pub fn new(base: u64, size: u64) -> Arena {
-        Arena {
-            base,
-            size,
-            used: 0,
-        }
-    }
-    pub fn alloc(&mut self, bytes: u64, align: u64) -> Option<u64> {
-        let start = (self.base + self.used).checked_add(align - 1)? & !(align - 1);
-        let end = start.checked_add(bytes)?;
-        if end > self.base + self.size {
-            return None;
-        }
-        self.used = end - self.base;
-        // SAFETY: inside the arena's pages, which we own.
-        unsafe { core::ptr::write_bytes(start as *mut u8, 0, bytes as usize) };
-        Some(start)
-    }
-}

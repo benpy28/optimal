@@ -1154,12 +1154,12 @@ fn simple_responses(t: &mut T, c: &Ctx) {
     }
     if let Some(r) = c.need(t, "firmware-type", &req::FIRMWARE_TYPE, 2) {
         let ft = rd64(r + 8);
-        check!(
-            t,
-            "firmware-type",
-            ft == lp::FIRMWARE_TYPE_EFI64 || ft == lp::FIRMWARE_TYPE_X86BIOS,
-            "type {ft}"
-        );
+        let want = if req::BIOS {
+            lp::FIRMWARE_TYPE_X86BIOS
+        } else {
+            lp::FIRMWARE_TYPE_EFI64
+        };
+        check!(t, "firmware-type", ft == want, "type {ft}, expected {want}");
     }
     if let Some(r) = c.need(t, "cmdline", &req::CMDLINE, 2) {
         let s = cstr(c, rd64(r + 8));
@@ -1402,12 +1402,14 @@ const PART_GUID: lp::Uuid = lp::Uuid {
 
 /// With OB_EXPECT_VOLUME=gpt (the kernel is booted from build-images.sh's
 /// disk, on any controller), the executable file's volume must be that
-/// disk's partition 1; with OB_EXPECT_VOLUME=optical (its CD), a CD.
+/// disk's partition 1; with gpt-bios (bios-image.sh's GPT disk, the same
+/// GUIDs after a BIOS boot partition) partition 2; with mbr (bios-image.sh's
+/// MBR disk) partition 1 and the disk signature; with optical (its CD), a CD.
 /// This is the end-to-end check of the device-path reading in core::devpath
 /// and of the GPT header read that finds the disk GUID.
 fn boot_volume(t: &mut T, c: &Ctx, f: &lp::File) {
     let want = option_env!("OB_EXPECT_VOLUME");
-    if !matches!(want, Some("gpt") | Some("optical")) {
+    if !matches!(want, Some("gpt" | "gpt-bios" | "mbr" | "optical")) {
         return;
     }
     if !c.ours {
@@ -1434,14 +1436,19 @@ fn boot_volume(t: &mut T, c: &Ctx, f: &lp::File) {
         );
         return;
     }
+    let (index, mbr_id, disk, part) = match want {
+        Some("mbr") => (1, 0x0b00_71a1, lp::Uuid::default(), lp::Uuid::default()),
+        Some("gpt-bios") => (2, 0, DISK_GUID, PART_GUID),
+        _ => (1, 0, DISK_GUID, PART_GUID),
+    };
     check!(
         t,
         "ob-boot-volume",
         f.media_type == 0
-            && f.partition_index == 1
-            && f.mbr_disk_id == 0
-            && f.gpt_disk_uuid == DISK_GUID
-            && f.gpt_part_uuid == PART_GUID,
+            && f.partition_index == index
+            && f.mbr_disk_id == mbr_id
+            && f.gpt_disk_uuid == disk
+            && f.gpt_part_uuid == part,
         "media {} partition {} mbr {:#x} disk {:x?} part {:x?}",
         f.media_type,
         f.partition_index,
@@ -1597,7 +1604,16 @@ fn firmware_tables(t: &mut T, c: &Ctx) {
             );
         }
     }
-    if let Some(r) = c.need(t, "efi-system-table", &req::EFI_ST, 2) {
+    if req::BIOS {
+        // No EFI on a BIOS boot: the request must go unanswered.
+        let p = req::response(&req::EFI_ST);
+        check!(
+            t,
+            "efi-system-table",
+            p == 0,
+            "a BIOS boot answered it ({p:#x})"
+        );
+    } else if let Some(r) = c.need(t, "efi-system-table", &req::EFI_ST, 2) {
         {
             let (v, form) = table_ptr(c, rd64(r + 8), 5);
             let ok = form
@@ -1618,6 +1634,11 @@ fn firmware_tables(t: &mut T, c: &Ctx) {
 }
 
 fn efi_memmap(t: &mut T, c: &Ctx) {
+    if req::BIOS {
+        let p = req::response(&req::EFI_MEMMAP);
+        check!(t, "efi-memmap", p == 0, "a BIOS boot answered it ({p:#x})");
+        return;
+    }
     let Some(r) = c.need(t, "efi-memmap", &req::EFI_MEMMAP, 5) else {
         return;
     };
@@ -1766,6 +1787,9 @@ fn tpm_log(t: &mut T, c: &Ctx) {
     let algs = &algs[..n];
     let mut events = 0;
     let mut kernel_digest_ok = None;
+    // Our PCR 8 events in order: (is it the SVN event, its data is well formed).
+    let mut pcr8_first: Option<bool> = None;
+    let mut pcr8_count = 0;
     let file = req::response(&req::EXEC_FILE);
     while at < b.len() {
         let Some(len) = tcg::event2_size(b, at, algs) else {
@@ -1791,6 +1815,12 @@ fn tpm_log(t: &mut T, c: &Ctx) {
         }
         let dlen = u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
         let data = &b[o + 4..o + 4 + dlen];
+        if pcr == 8 && typ == 0xd && data.starts_with(b"optimal-boot ") {
+            pcr8_count += 1;
+            if pcr8_first.is_none() {
+                pcr8_first = Some(svn_event_ok(data));
+            }
+        }
         if pcr == 9
             && typ == 0xd
             && data.starts_with(b"optimal-boot kernel ")
@@ -1809,8 +1839,40 @@ fn tpm_log(t: &mut T, c: &Ctx) {
             kernel_digest_ok == Some(true),
             "PCR 9 kernel event: {kernel_digest_ok:?}"
         );
+        // DESIGN.md: the loader's SVN and the config key come first in
+        // PCR 8, then the config, then the entry.
+        check!(
+            t,
+            "tpm-svn-first",
+            pcr8_first == Some(true) && pcr8_count == 3,
+            "first PCR 8 event is the SVN event: {pcr8_first:?}, {pcr8_count} PCR 8 events (want 3)"
+        );
     }
     println!("info tpm: {events} events");
+}
+
+/// `optimal-boot svn loader=<decimal u64> config-key=<64 lowercase hex>`.
+fn svn_event_ok(data: &[u8]) -> bool {
+    let Some(rest) = data.strip_prefix(b"optimal-boot svn loader=") else {
+        return false;
+    };
+    let Some(sp) = rest.iter().position(|&b| b == b' ') else {
+        return false;
+    };
+    let (num, key) = (&rest[..sp], &rest[sp + 1..]);
+    let num_ok = !num.is_empty()
+        && num.len() <= 20
+        && num.iter().all(u8::is_ascii_digit)
+        && (num.len() == 1 || num[0] != b'0')
+        && core::str::from_utf8(num).is_ok_and(|s| s.parse::<u64>().is_ok());
+    let Some(hex) = key.strip_prefix(b"config-key=") else {
+        return false;
+    };
+    num_ok
+        && hex.len() == 64
+        && hex
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
 fn bootloader_name(c: &Ctx) -> Option<&'static str> {

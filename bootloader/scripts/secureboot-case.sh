@@ -128,12 +128,17 @@ PY
             put "$SB/loader-signed.efi" ::EFI/BOOT/BOOTX64.EFI
             get ::boot/optimal-boot.conf "$SB/conf"
             # TPM2 extend: new = SHA-256(old || SHA-256(data)), from 32 zero bytes.
-            read -r want8 want9 < <(python3 -I - "$SB/conf" "$OUT/conformance-sb" "$OUT/pattern" "$OB_EXPECT_CMDLINE" <<'PY'
+            # PCR 8 starts with the loader's SVN and the config key's ID.
+            lsvn=$(awk '$1 == "loader" {print $2}' svn.txt)
+            read -r want8 want9 < <(python3 -I - "$SB/conf" "$OUT/conformance-sb" "$OUT/pattern" "$OB_EXPECT_CMDLINE" "$OUT/keys/config.pub" "$lsvn" <<'PY'
 import hashlib, sys
-conf, kernel, module, cmdline = sys.argv[1:]
+conf, kernel, module, cmdline, pub, lsvn = sys.argv[1:]
+key = next(l.strip() for l in open(pub) if l.strip() and not l.startswith('#'))
+kid = hashlib.sha256(bytes.fromhex(key)).hexdigest()
 def ext(pcr, data):
     return hashlib.sha256(pcr + hashlib.sha256(data).digest()).digest()
-p8 = ext(ext(bytes(32), open(conf, 'rb').read()), f"optimal-boot entry optimal cmdline {cmdline}".encode())
+p8 = ext(bytes(32), f"optimal-boot svn loader={lsvn} config-key={kid}".encode())
+p8 = ext(ext(p8, open(conf, 'rb').read()), f"optimal-boot entry optimal cmdline {cmdline}".encode())
 p9 = ext(ext(bytes(32), open(kernel, 'rb').read()), open(module, 'rb').read())
 print(p8.hex(), p9.hex())
 PY
