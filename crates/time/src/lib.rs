@@ -21,6 +21,7 @@
 pub mod calibrate;
 pub mod counter;
 pub mod cpuid;
+pub mod errata;
 pub mod freq;
 pub mod hpet;
 pub mod lapic;

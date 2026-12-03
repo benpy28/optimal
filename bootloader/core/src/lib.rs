@@ -15,6 +15,7 @@ pub mod fat;
 pub mod fuzzkit;
 pub mod kaslr;
 pub mod memmap;
+pub mod mp;
 pub mod paging;
 pub mod part;
 pub mod protocol;

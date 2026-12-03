@@ -136,6 +136,33 @@ fn span(level: u32) -> u64 {
     BITS_PER_BMP << (6 * level)
 }
 
+/// Valid (in-device) blocks inside node `(level, idx)` of a `total`-block
+/// device.
+fn blocks_in(total: u64, level: u32, idx: u64) -> u64 {
+    let s = span(level);
+    let start = idx.saturating_mul(s);
+    if start >= total {
+        0
+    } else {
+        (total - start).min(s)
+    }
+}
+
+/// Free blocks inside node `(level, idx)` of a brand-new `total`-block
+/// volume: its valid blocks minus the superblock slots among them.
+fn fresh_free(total: u64, level: u32, idx: u64) -> u64 {
+    let s = span(level);
+    let start = idx * s;
+    let end = start + blocks_in(total, level, idx);
+    let mut reserved = 0;
+    for b in [0, 1, total - 2, total - 1] {
+        if b >= start && b < end {
+            reserved += 1;
+        }
+    }
+    blocks_in(total, level, idx) - reserved
+}
+
 impl Space {
     pub fn total_blocks(&self) -> u64 {
         self.total
@@ -154,27 +181,12 @@ impl Space {
 
     /// Valid (in-device) blocks inside node `(level, idx)`.
     fn blocks_in(&self, level: u32, idx: u64) -> u64 {
-        let s = span(level);
-        let start = idx.saturating_mul(s);
-        if start >= self.total {
-            0
-        } else {
-            (self.total - start).min(s)
-        }
+        blocks_in(self.total, level, idx)
     }
 
     /// Free blocks inside node `(level, idx)` of a brand-new volume.
     fn fresh_free(&self, level: u32, idx: u64) -> u64 {
-        let s = span(level);
-        let start = idx * s;
-        let end = start + self.blocks_in(level, idx);
-        let mut reserved = 0;
-        for b in [0, 1, self.total - 2, self.total - 1] {
-            if b >= start && b < end {
-                reserved += 1;
-            }
-        }
-        self.blocks_in(level, idx) - reserved
+        fresh_free(self.total, level, idx)
     }
 
     fn empty(total: u64, levels: u32, root_ptr: BlockPtr, chunks: ChunkTable) -> Space {
@@ -1559,5 +1571,131 @@ impl Space {
     /// All quarantined logical blocks from earlier commits (for fsck).
     pub fn held_lranges(&self) -> Vec<(u64, u64)> {
         self.held.iter().flat_map(|h| h.lset.to_vec()).collect()
+    }
+}
+
+/// Kani proofs (`cargo kani`, CI job "proofs" in fs.yml): the space map's
+/// geometry for every device size the superblock accepts.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Smallest `total` a superblock decodes (superblock.rs); format asks
+    /// for more ([`crate::fs::MIN_BLOCKS`]).
+    const MIN_TOTAL: u64 = 16;
+
+    fn any_total() -> u64 {
+        let total: u64 = kani::any();
+        kani::assume((MIN_TOTAL..=MAX_BLOCKS).contains(&total));
+        total
+    }
+
+    /// `levels_for` refuses exactly the devices above [`MAX_BLOCKS`] and
+    /// otherwise picks the fewest levels whose root covers the device.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn levels_for_is_the_smallest_cover() {
+        let total: u64 = kani::any();
+        kani::assume(total >= 1);
+        match Space::levels_for(total) {
+            Err(_) => assert!(total > MAX_BLOCKS),
+            Ok(l) => {
+                assert!(total <= MAX_BLOCKS);
+                assert!((1..=MAX_LEVELS).contains(&l));
+                assert!(span(l) >= total);
+                assert!(l == 1 || span(l - 1) < total);
+            }
+        }
+    }
+
+    /// The root covers the whole device, and a new volume's root counts
+    /// every block free except the four superblock slots.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn root_covers_the_device() {
+        let total = any_total();
+        let l = Space::levels_for(total).unwrap();
+        assert_eq!(blocks_in(total, l, 0), total);
+        assert_eq!(fresh_free(total, l, 0), total - 4);
+    }
+
+    /// The in-device blocks of node `(level, idx)` as `[begin, end)`.
+    fn interval(total: u64, level: u32, idx: u64) -> (u64, u64) {
+        let begin = (idx * span(level)).min(total);
+        (begin, begin + blocks_in(total, level, idx))
+    }
+
+    /// Superblock slots inside `[begin, end)`.
+    fn reserved_in(total: u64, (begin, end): (u64, u64)) -> u64 {
+        [0, 1, total - 2, total - 1]
+            .iter()
+            .filter(|&&b| begin <= b && b < end)
+            .count() as u64
+    }
+
+    /// A node's [`FANOUT`] children tile its in-device blocks: the first
+    /// starts where the parent starts, each ends where the next starts,
+    /// and the last ends where the parent ends. A new node's free count is
+    /// its in-device blocks minus the superblock slots in them. Together
+    /// (by telescoping the sums over the children) a node's valid and
+    /// fresh-free counts are exactly the sums over its children, with no
+    /// block counted twice or lost between levels. Mount checks a null
+    /// child's free count against `fresh_free` and format sums them into
+    /// the totals, so both rest on this. Proved for every device size the
+    /// superblock accepts, every node inside the largest root and every
+    /// child; each harness fixes the level so that every multiply is by a
+    /// constant power of two. (Summing all 64 children in one harness
+    /// instead took the solver over 30 minutes at level 1.)
+    fn children_tile_their_parent(level: u32) {
+        let total = any_total();
+        let idx: u64 = kani::any();
+        kani::assume(idx < 1 << (6 * (MAX_LEVELS - level)));
+        let parent = interval(total, level, idx);
+        assert!(parent.1 <= total && parent.1 - parent.0 <= span(level));
+        assert_eq!(
+            fresh_free(total, level, idx),
+            parent.1 - parent.0 - reserved_in(total, parent)
+        );
+        let j: u64 = kani::any();
+        kani::assume(j < FANOUT);
+        let child = interval(total, level - 1, idx * FANOUT + j);
+        if j == 0 {
+            assert_eq!(child.0, parent.0);
+        }
+        if j == FANOUT - 1 {
+            assert_eq!(child.1, parent.1);
+        } else {
+            assert_eq!(child.1, interval(total, level - 1, idx * FANOUT + j + 1).0);
+        }
+        assert_eq!(
+            fresh_free(total, level - 1, idx * FANOUT + j),
+            child.1 - child.0 - reserved_in(total, child)
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn children_tile_level_1() {
+        children_tile_their_parent(1);
+    }
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn children_tile_level_2() {
+        children_tile_their_parent(2);
+    }
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn children_tile_level_3() {
+        children_tile_their_parent(3);
+    }
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn children_tile_level_4() {
+        children_tile_their_parent(4);
+    }
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn children_tile_level_5() {
+        children_tile_their_parent(5);
     }
 }
