@@ -12,6 +12,9 @@ tests check the loader against a second implementation of the layout.
       flags: g (good), b (bad), gb, or -
   bootstate.py raw <vars.fd> <out.fd> <var 1|2> <hex bytes>
       stores arbitrary bytes (a torn or forged record)
+  bootstate.py srk <vars.fd> <out.fd> <hex SRK name>
+      stores a fresh state (version 1, slot A, 3 tries each) in variable 1
+      that records this SRK name, as a system with a set-up TPM has
 """
 import struct
 import sys
@@ -41,13 +44,16 @@ def flags(s):
     return (1 if "g" in s else 0) | (2 if "b" in s else 0)
 
 
-def encode(version, active, ta, tb, fa, fb):
+def encode(version, active, ta, tb, fa, fb, srk=b""):
     b = bytearray(LEN)
     b[0:8] = b"OPTBST01"
     b[8:16] = struct.pack("<Q", version)
     b[16] = {"A": 0, "B": 1}[active]
     b[17], b[18], b[19], b[20] = ta, tb, flags(fa), flags(fb)
     b[21] = 3  # loader tries
+    assert len(srk) <= 66
+    b[23] = len(srk)
+    b[40:40 + len(srk)] = srk
     b[252:256] = struct.pack("<I", crc32c(bytes(b[:252])))
     return bytes(b)
 
@@ -89,6 +95,9 @@ def main():
     elif cmd == "raw":
         src, dst, which, hexdata = sys.argv[2:]
         store_var(src, dst, which, bytes.fromhex(hexdata))
+    elif cmd == "srk":
+        src, dst, name = sys.argv[2:]
+        store_var(src, dst, "1", encode(1, "A", 3, 3, "-", "-", bytes.fromhex(name)))
     else:
         sys.exit(__doc__)
 
