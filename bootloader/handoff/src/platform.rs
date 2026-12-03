@@ -307,10 +307,8 @@ pub fn tsc_frequency(p: &Platform) -> Option<u64> {
             return best;
         }
     }
-    if crate::console::boot_services_active() {
-        let bs = crate::console::boot_services();
-        let t0 = hw::rdtsc();
-        (bs.stall)(50_000);
+    let t0 = hw::rdtsc();
+    if crate::sys::stall_us(50_000) {
         let t1 = hw::rdtsc();
         return Some((t1 - t0) * 20);
     }
