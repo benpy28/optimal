@@ -713,8 +713,17 @@ the file system track is done.
    starts, ends and runs inside a 16-block window across the word
    boundary, runs of up to 4 and any quarantine set in the window (all
    128 blocks ran the solver out of 15 GiB). The seeded allocator tests
-   cover full-size bitmaps. Open: the B+tree node invariants, and the two
-   storage.md proof targets built on these. `RangeSet` is left
+   cover full-size bitmaps. K3: the B+tree's per-node steps are pure
+   functions (`tree/node_ops.rs`); Kani proves insert (with its split),
+   remove and merge (with its split) keep keys strictly increasing, each
+   child inside its separator window and every node within capacity,
+   with the key set changed only by the operation; routing picks the
+   child that holds the key; the leaf split fits for any number of items
+   and the internal split for every reachable size. Each harness takes
+   one child's window (a whole parent of 3 symbolic children ran out of
+   15 GiB): leaves of 1 to 3 items, merges up to 2 + 2, `u8` keys (the
+   code only compares keys). Open: the two storage.md proof targets
+   built on these. `RangeSet` is left
    to the seeded tests: Kani did not finish two operations on its
    `BTreeMap` in 40 minutes.
 4. Inline data for small files and an AES-GCM-style suite.
