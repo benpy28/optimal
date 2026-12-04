@@ -565,10 +565,13 @@ ktest!(periodic_never_runs_fast, {
 });
 
 /// Spin (interrupts off) until the LAPIC timer's vector is pending in the
-/// IRR, for at most about 10 ms of TSC. True if it is.
+/// IRR, for at most about 1 s of TSC. True if it is. A 1-count one-shot
+/// runs out at once in hardware, but QEMU's TCG raises it from its own
+/// timer thread, which a loaded host can hold off for well over 10 ms
+/// (the earlier limit; loaded-host-tcg-smp8, CI run 47105733274).
 fn latched(l: crate::arch::apic::Lapic) -> bool {
     let f = time::get().unwrap().tsc_estimate().unwrap().freq;
-    let ticks = f.ns_to_ticks_ceil(10_000_000);
+    let ticks = f.ns_to_ticks_ceil(1_000_000_000);
     let t0 = cpu::rdtsc();
     while !optimal_apic::is_set(&l.read_array(regs::IRR), optimal_apic::vectors::LAPIC_TIMER) {
         if cpu::rdtsc().wrapping_sub(t0) > ticks {
@@ -684,7 +687,7 @@ ktest!(a_stale_timer_interrupt_never_reaches_the_new_mode, {
             cpu::interrupts_enable();
             cpu::interrupts_disable();
         }
-        assert!(latched(l), "no periodic tick in 10 ms");
+        assert!(latched(l), "no periodic tick in 1 s");
         super::stop_periodic();
     });
     // start_periodic takes an interrupt pending from the arming it stops
