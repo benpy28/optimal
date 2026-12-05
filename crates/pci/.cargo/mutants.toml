@@ -1,0 +1,14 @@
+# cargo-mutants settings for optimal-pci.
+#
+# Excluded on purpose, with the reason:
+# - `replace | with ^` in Bdf::routing_id, ecam_offset and legacy_address:
+#   each ORs fields that own disjoint bits (bus 15:8, device 7:3, function
+#   2:0; bus above bit 20, device 19:15, function 14:12, a register below
+#   1000h; enable bit 31, bus 23:16, device 15:11, function 10:8, a register
+#   below 100h), checked before they are combined, and on disjoint bits OR
+#   and XOR give the same value, so these mutants are equivalent. The
+#   layouts are pinned by hand-worked values and by decoding every field
+#   back out in src/suite/addr.rs.
+exclude_re = [
+    "replace \\| with \\^ in (Bdf::routing_id|ecam_offset|legacy_address)",
+]
