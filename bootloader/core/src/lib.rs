@@ -12,6 +12,7 @@ pub mod disk;
 pub mod e820;
 pub mod elf;
 pub mod fat;
+pub mod floorvar;
 #[cfg(test)]
 pub mod fuzzkit;
 pub mod kaslr;

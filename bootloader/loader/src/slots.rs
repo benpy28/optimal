@@ -133,6 +133,23 @@ pub fn choose(vol: &Volume) -> Chosen {
     }
 }
 
+const VAR_FLOOR: [u16; 17] = ucs2::<17>("OptimalBootFloor");
+
+/// The B2 floor variable (`core/src/floorvar.rs`), read whole with its
+/// attributes; the rules for what counts are `floorvar::authority`.
+pub fn read_floor_var(buf: &mut [u8; 64]) -> (u32, efi::Status, usize) {
+    let mut size = buf.len();
+    let mut attrs = 0u32;
+    let s = (runtime_services().get_variable)(
+        VAR_FLOOR.as_ptr(),
+        &VENDOR_GUID,
+        &mut attrs,
+        &mut size,
+        buf.as_mut_ptr() as *mut _,
+    );
+    (attrs, s, size)
+}
+
 /// The SRK name the loader state records (empty if none, or if neither
 /// variable is valid). Read on every boot, single-config volumes included;
 /// it only decides warnings, never the floor.

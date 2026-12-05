@@ -352,7 +352,7 @@ each must fail before its code lands.
   boot of a correctly signed config whose image has a flipped block is
   refused by the kernel (Phase 4 test).
 
-### 2. Security version number and anti-rollback (parts 1 and 2 done)
+### 2. Security version number and anti-rollback (parts 1 to 3 done)
 
 **Done** (`core/src/svn.rs`, `svn.txt`, `scripts/svn-case.sh`):
 
@@ -467,10 +467,44 @@ each must fail before its code lands.
   attributes ignored, a counter below its base trusted, the record able to
   lower the floor, the record ignored) must each be caught by a case.
 
+**Done, part 3: the B2 floor variable** (`core/src/floorvar.rs`,
+`scripts/bootstate.py floor`):
+
+- **Where.** `OptimalBootFloor` under Optimal Boot's vendor GUID
+  (`3cca6d73-d5eb-4d0b-bcf8-d3a3ab403d90`, the loader state's), with the
+  attributes non-volatile and boot-services access, exactly. Read only
+  when there is no TPM; on a machine with one the TPM rules above decide,
+  whatever the variable says.
+- **Format.** 20 bytes: the magic `OPTFLR01`, the floor as a little-endian
+  u64, and the CRC-32C of those 16 bytes. The CRC catches a damaged store,
+  not an attacker.
+- **Not a UEFI authenticated variable (settled 3 Dec).** The loader is what
+  writes it, at the second stage of a raise (A/B part 2), so a signing key would have to
+  sit on the machine, readable by the same pre-`ExitBootServices` code
+  that can already write a boot-services variable. The protection is the
+  missing `RUNTIME_ACCESS`: the OS cannot read, write or delete the
+  variable, and any variable the OS creates under that name must carry
+  `RUNTIME_ACCESS`, so the loader refuses every other attribute set
+  (runtime, authenticated-write, append, volatile). This is boot.md's
+  stated B2 limit: it holds against the OS, and against physical attackers
+  only with owner keys.
+- **Outcomes:** well formed with the right attributes: floor =
+  max(minimum, variable). Missing: "not set up yet" (or "cleared" if the
+  loader state records an SRK name, so the TPM was removed or disabled).
+  Damaged, wrong attributes or unreadable: the newest-config rule and a
+  `Floor: WARNING` line.
+- **Tests:** host tests work the 20 bytes by hand (floor 7, CRC checked
+  against `bootstate.py`'s separate CRC-32C), flip every bit, try every
+  attribute set, and fuzz the round trip and single-byte damage.
+  `scripts/svn-case.sh` adds six OVMF boots with the variable written by
+  `bootstate.py`, floor 7: config 7 boots, 6 is refused, 9 boots with the
+  floor still 7, the variable with `RUNTIME_ACCESS` and one with a flipped
+  CRC bit are ignored with the warning, and with a TPM present a variable
+  of 9 is ignored. Four mutants (variable not read, attributes ignored,
+  CRC ignored, variable read with a TPM) must each be caught.
+
 **Not done yet:**
 
-- Part 3, the B2 floor variable `OptimalBootFloor` (authenticated,
-  boot-services-only). Missing or corrupt gives the highest-present rule.
 - With A/B slots (item 3), "the bootable configs on the ESP" becomes every
   slot's config whose kernel and modules are present and match their
   hashes. With one config today, it is that config.

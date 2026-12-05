@@ -17,7 +17,7 @@ use optimal_boot_core::acpi::PhysRead;
 use optimal_boot_core::memmap::{self, EfiRegion, Override};
 use optimal_boot_core::protocol as lp;
 use optimal_boot_core::rng::Drbg;
-use optimal_boot_core::{config, sig, svn, tpmnv};
+use optimal_boot_core::{config, floorvar, sig, svn, tpmnv};
 use optimal_boot_handoff::display::Display;
 use optimal_boot_handoff::finish::{
     File, Firmware, Input, MapBounds, Media, Module, Tables, finish,
@@ -518,13 +518,27 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
             let base = t.nv_index(tpmnv::BASE_HANDLE);
             tpmnv::authority(true, counter, base, !srk_rec.is_empty())
         }
-        None => tpmnv::authority(
-            false,
-            tpmnv::Index::Missing,
-            tpmnv::Index::Missing,
-            !srk_rec.is_empty(),
-        ),
+        // No TPM (B2): the floor variable, non-volatile and
+        // boot-services-only, so the OS cannot write it.
+        None => {
+            let mut buf = [0u8; 64];
+            let (attrs, s, size) = slots::read_floor_var(&mut buf);
+            let read = match s {
+                efi::NOT_FOUND => floorvar::Read::Missing,
+                efi::SUCCESS if size <= buf.len() => floorvar::Read::Present {
+                    attrs,
+                    data: &buf[..size],
+                },
+                _ => floorvar::Read::Failed,
+            };
+            floorvar::authority(read, !srk_rec.is_empty())
+        }
     };
+    if authority == svn::Authority::None(svn::NoAuthority::VariableBad) {
+        println!(
+            "Floor: WARNING: the floor variable OptimalBootFloor is damaged or was not written by Optimal Boot"
+        );
+    }
     let mut srk_read = [0u8; 66];
     let srk_read = tpm
         .as_ref()

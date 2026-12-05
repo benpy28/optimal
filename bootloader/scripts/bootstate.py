@@ -15,6 +15,11 @@ tests check the loader against a second implementation of the layout.
   bootstate.py srk <vars.fd> <out.fd> <hex SRK name>
       stores a fresh state (version 1, slot A, 3 tries each) in variable 1
       that records this SRK name, as a system with a set-up TPM has
+  bootstate.py floor <vars.fd> <out.fd> <floor> [<attrs hex> [damaged]]
+      stores the B2 floor variable OptimalBootFloor (core/src/floorvar.rs):
+      "OPTFLR01", the floor as a little-endian u64, CRC-32C of those 16
+      bytes. Attributes default to 0x3 (non-volatile, boot services only);
+      "damaged" flips a bit of the CRC
 """
 import struct
 import sys
@@ -68,12 +73,17 @@ def decode(b):
         struct.unpack("<Q", b[8:16])[0], "AB"[b[16]], b[17], b[18], f(b[19]), f(b[20]))
 
 
-def store_var(src, dst, which, data):
+def store_var(src, dst, which, data, name=None, attr=ATTRS):
     store = autodetect.open_varstore(src)
     vl = store.get_varlist()
-    name = NAMES[which]
-    vl[name] = efivar.EfiVar(ucs16.from_string(name), guid=guids.parse_str(GUID), attr=ATTRS, data=data)
+    name = name or NAMES[which]
+    vl[name] = efivar.EfiVar(ucs16.from_string(name), guid=guids.parse_str(GUID), attr=attr, data=data)
     store.write_varstore(dst, vl)
+
+
+def encode_floor(floor):
+    b = b"OPTFLR01" + struct.pack("<Q", floor)
+    return b + struct.pack("<I", crc32c(b))
 
 
 def main():
@@ -98,6 +108,13 @@ def main():
     elif cmd == "srk":
         src, dst, name = sys.argv[2:]
         store_var(src, dst, "1", encode(1, "A", 3, 3, "-", "-", bytes.fromhex(name)))
+    elif cmd == "floor":
+        src, dst, floor = sys.argv[2:5]
+        attr = int(sys.argv[5], 16) if len(sys.argv) > 5 else 0x3
+        data = bytearray(encode_floor(int(floor)))
+        if len(sys.argv) > 6 and sys.argv[6] == "damaged":
+            data[19] ^= 1
+        store_var(src, dst, None, bytes(data), name="OptimalBootFloor", attr=attr)
     else:
         sys.exit(__doc__)
 
