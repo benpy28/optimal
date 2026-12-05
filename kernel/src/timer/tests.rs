@@ -485,10 +485,11 @@ fn cancel_and_past(what: &str) {
         cpu::interrupts_enable();
     }
     assert!(!wait_for_hook(30_000_000), "{what}: a cancelled timer ran");
-    // A deadline already past runs at once (well within 100 ms).
+    // A deadline already past runs at once (QEMU may take up to LATCH_NS
+    // to raise it).
     arm_at(0);
     assert!(
-        wait_for_hook(100_000_000),
+        wait_for_hook(LATCH_NS),
         "{what}: a past deadline did not run"
     );
     // A new deadline replaces the old one: only the second runs.
@@ -497,7 +498,7 @@ fn cancel_and_past(what: &str) {
     arm_at(now + 200_000_000);
     arm_at(now + 2_000_000);
     assert!(
-        wait_for_hook(100_000_000),
+        wait_for_hook(2_000_000 + LATCH_NS),
         "{what}: the replacing deadline did not run"
     );
     assert!(!wait_for_hook(0) || HITS.load(Ordering::SeqCst) == 2);
@@ -547,6 +548,18 @@ ktest!(periodic_never_runs_fast, {
     }
     let c = r.raw().unwrap();
     let n1 = super::periodic_ticks();
+    // The low side only needs a tick at all: wait for the first one up to
+    // LATCH_NS (QEMU raises them from its timer thread, which a loaded
+    // host can hold off past the span). The high side above stays on the
+    // ticks seen between the two reference reads.
+    let ticked = n1 > n0 || {
+        let lim = f.ns_to_ticks_ceil(LATCH_NS);
+        let t1 = cpu::rdtsc();
+        while super::periodic_ticks() == n0 && cpu::rdtsc().wrapping_sub(t1) <= lim {
+            core::hint::spin_loop();
+        }
+        super::periodic_ticks() > n0
+    };
     super::stop_periodic();
     if let Some(b) = pit_b {
         pit_stop(b);
@@ -560,7 +573,7 @@ ktest!(periodic_never_runs_fast, {
         ticks <= hi_ns / period + 1,
         "{ticks} ticks of at least {period} ns in at most {hi_ns} ns ({arm:?}, {e:?})"
     );
-    assert!(ticks >= 1, "no periodic ticks");
+    assert!(ticked, "no periodic tick in {span} ns and 1 s more");
     crate::println!("ktest: {ticks} periodic ticks in about {hi_ns} ns");
 });
 
@@ -570,16 +583,58 @@ ktest!(periodic_never_runs_fast, {
 /// timer thread, which a loaded host can hold off for well over 10 ms
 /// (the earlier limit; loaded-host-tcg-smp8, CI run 47105733274).
 fn latched(l: crate::arch::apic::Lapic) -> bool {
+    pending_within(l, optimal_apic::vectors::LAPIC_TIMER, LATCH_NS)
+}
+
+/// How long a test waits for QEMU to raise a timer interrupt that is
+/// already due. Real timers raise it at once; QEMU's TCG raises the LAPIC
+/// timer, the HPET and the PIT from its own timer thread, which a loaded
+/// host can hold off for well over 10 ms (loaded-host-tcg-smp8, CI runs
+/// 47105733274 and 47262028457). Every wait in these tests for a timer
+/// interrupt that is due is at least this long, and returns as soon as it
+/// arrives; only waits that check nothing came may be shorter.
+const LATCH_NS: u64 = 1_000_000_000;
+
+/// Spin (interrupts off) until `vector` is pending in the local APIC's
+/// IRR, for at most about `limit_ns` of TSC. True if it is. With HPET
+/// events, read the HPET's counter as it waits (see [`wait_for_hook`]).
+fn pending_within(l: crate::arch::apic::Lapic, vector: u8, limit_ns: u64) -> bool {
     let f = time::get().unwrap().tsc_estimate().unwrap().freq;
-    let ticks = f.ns_to_ticks_ceil(1_000_000_000);
+    let ticks = f.ns_to_ticks_ceil(limit_ns);
+    let hpet = (events_now() == Some(Events::HpetOneShot))
+        .then(|| time::get().unwrap().hpet.as_ref())
+        .flatten();
     let t0 = cpu::rdtsc();
-    while !optimal_apic::is_set(&l.read_array(regs::IRR), optimal_apic::vectors::LAPIC_TIMER) {
+    while !optimal_apic::is_set(&l.read_array(regs::IRR), vector) {
         if cpu::rdtsc().wrapping_sub(t0) > ticks {
             return false;
+        }
+        if let Some(h) = hpet {
+            h.counter();
         }
         core::hint::spin_loop();
     }
     true
+}
+
+/// The vector the current HPET or PIT events arrive on: the HPET's own by
+/// FSB or an I/O APIC input, ISA IRQ 0's by legacy replacement or the PIT.
+fn source_vector(e: Events) -> u8 {
+    let isa0 = || {
+        crate::irq::controllers()
+            .and_then(|c| c.plan.isa_route(0))
+            .expect("ISA IRQ 0 routed")
+            .entry
+            .vector
+    };
+    match e {
+        Events::PitOneShot => isa0(),
+        Events::HpetOneShot => match hpet_route().expect("HPET events hold a comparator") {
+            Route::Legacy => isa0(),
+            Route::Fsb | Route::IoApic(_) => optimal_apic::vectors::HPET_TIMER,
+        },
+        _ => optimal_apic::vectors::LAPIC_TIMER,
+    }
 }
 
 /// After a switch that found the old arming's interrupt pending, arm a
@@ -732,6 +787,7 @@ ktest!(a_replaced_arming_that_ran_out_is_a_stray, {
     if no_lapic() {
         return;
     }
+    let l = get().unwrap().lapic_regs.unwrap();
     let n = each_source(|what, e| {
         if matches!(e, Events::TscDeadline | Events::LapicOneShot) {
             return;
@@ -745,6 +801,13 @@ ktest!(a_replaced_arming_that_ran_out_is_a_stray, {
         assert!(on, "{what}: interrupts were off");
         // Arm 1 ms out and wait (interrupts off) until the clock is 5 ms
         // past it, so the arming has run out by any source's rate bound.
+        //
+        // Then wait until its interrupt is pending before replacing it.
+        // By the clock the arming has run out, but QEMU raises it from its
+        // timer thread (see LATCH_NS), and reprogramming QEMU's PIT before
+        // that thread got to it drops the old count's interrupt: there is
+        // then no replaced arming's interrupt to see (loaded-host-tcg-smp8,
+        // CI run 47262028457, "2 interrupts", both the new deadline's).
         let start = clock::now_ns();
         super::arm_at(start + 1_000_000);
         while clock::now_ns() < start + 6_000_000 {
@@ -753,6 +816,10 @@ ktest!(a_replaced_arming_that_ran_out_is_a_stray, {
             }
             core::hint::spin_loop();
         }
+        assert!(
+            pending_within(l, source_vector(e), LATCH_NS),
+            "{what}: the arming 1 ms out was not pending 1 s later"
+        );
         let start = clock::now_ns();
         super::arm_at(start + 100_000_000);
         cpu::interrupts_enable();
