@@ -41,6 +41,12 @@ pub struct Report {
     /// repair from the good copy is already queued (`repairs_pending`).
     pub bad_copies: u64,
     pub repairs_pending: u64,
+    /// Every physical block holding something this commit references:
+    /// data blocks, both copies of every metadata block and of every
+    /// chunk-table block. Free slots of metadata chunks, the intent-log
+    /// ring and the superblock slots are not in it. The copy-on-write
+    /// guard test checks that no write lands on these.
+    pub live_blocks: BTreeSet<u64>,
     /// Every metadata block: (kind, pointer, copy 0, copy 1).
     metas: Vec<(BlockKind, BlockPtr, u64, u64, CopyOwner)>,
 }
@@ -345,6 +351,13 @@ pub fn check<D: BlockDevice>(fs: &mut Filesystem<D>, verify_data: bool) -> Resul
             }
         }
     }
+    cx.rep.live_blocks = cx
+        .owners
+        .range(..LOGICAL)
+        .filter(|(_, (role, _, _))| !matches!(role, Role::ChunkCopy | Role::IntentLog))
+        .map(|(&b, _)| b)
+        .chain(cx.metas_out.iter().flat_map(|m| [m.2, m.3]))
+        .collect();
     cx.rep.metas = core::mem::take(&mut cx.metas_out);
     Ok(cx.rep)
 }
