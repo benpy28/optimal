@@ -1356,9 +1356,14 @@ impl<D: BlockDevice> Filesystem<D> {
             slots = slots + new * cb - l;
             let generation = first + j;
             while let Some(h) = s.held.get(released) {
-                let old_enough = generation.saturating_sub(h.generation) >= k;
-                let long_enough = now.saturating_sub(h.time_ns) >= s.quarantine_min_ns;
-                if !(old_enough && long_enough) {
+                let rel = crate::space::releases(
+                    generation,
+                    h.generation,
+                    now,
+                    h.time_ns,
+                    s.quarantine_min_ns,
+                );
+                if !rel {
                     break;
                 }
                 avail += h.set.len();

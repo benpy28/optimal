@@ -45,6 +45,22 @@ const WORDS: usize = BLOCK_SIZE / 8;
 /// Commits a freed block stays quarantined for (K in the storage design).
 pub const QUARANTINE_COMMITS: u64 = 8;
 
+/// Whether a quarantine batch, freed by commit `batch_gen` at `batch_ns`,
+/// leaves the quarantine once commit `generation` is durable at `now_ns`:
+/// only when it is at least [`QUARANTINE_COMMITS`] commits and `min_ns`
+/// old. The one rule for both [`Space::committed`] and the space planner,
+/// and the rule the copy-on-write proofs (`cow_model.rs`) check.
+pub(crate) fn releases(
+    generation: u64,
+    batch_gen: u64,
+    now_ns: i64,
+    batch_ns: i64,
+    min_ns: i64,
+) -> bool {
+    generation.saturating_sub(batch_gen) >= QUARANTINE_COMMITS
+        && now_ns.saturating_sub(batch_ns) >= min_ns
+}
+
 const LOG_MAGIC: u32 = 0x474f_4c46; // "FLOG"
 const LOG_HEADER: usize = 8 + PTR_LEN;
 const LOG_ENTRY: usize = 32;
@@ -1426,9 +1442,13 @@ impl Space {
             }
         }
         while let Some(h) = self.held.front() {
-            let old_enough = generation.saturating_sub(h.generation) >= QUARANTINE_COMMITS;
-            let long_enough = now_ns - h.time_ns >= self.quarantine_min_ns;
-            if old_enough && long_enough {
+            if releases(
+                generation,
+                h.generation,
+                now_ns,
+                h.time_ns,
+                self.quarantine_min_ns,
+            ) {
                 self.held_blocks -= h.set.len();
                 // Chunks whose last slots leave quarantine may now be released.
                 for (l, n) in h.lset.ranges() {

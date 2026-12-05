@@ -15,6 +15,8 @@ extern crate alloc;
 
 pub mod chunk;
 mod codec;
+#[cfg(any(test, kani))]
+mod cow_model;
 pub mod crypto;
 pub mod device;
 #[cfg(test)]

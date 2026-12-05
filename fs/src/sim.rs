@@ -14,7 +14,7 @@
 //! every single write point of a workload.
 
 use crate::device::{BLOCK_SIZE, BlockDevice, IoError, check_range};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -124,6 +124,17 @@ pub struct CrashDevice {
     pub lying_flush: bool,
     /// When set, every write request's (first block, blocks) is appended.
     pub trace: Option<Vec<(u64, u64)>>,
+    /// Blocks no write may touch (the copy-on-write guard test fills it
+    /// with every block a protected commit references).
+    pub guard: BTreeSet<u64>,
+    /// Blocks of `guard` that writes were issued to, in order, each with
+    /// the `sb_writes` count when it was issued.
+    pub guard_hits: Vec<(u64, u64)>,
+    /// Superblock write groups so far: runs of consecutive writes to the
+    /// superblock slots (each commit makes one), so a test can tell which
+    /// commit's transaction a write belonged to.
+    pub sb_writes: u64,
+    last_write_sb: bool,
     rng: Rng,
 }
 
@@ -142,6 +153,10 @@ impl CrashDevice {
             faults: Faults::default(),
             lying_flush: false,
             trace: None,
+            guard: BTreeSet::new(),
+            guard_hits: Vec::new(),
+            sb_writes: 0,
+            last_write_sb: false,
             rng: Rng::new(seed),
         }
     }
@@ -316,6 +331,14 @@ impl BlockDevice for CrashDevice {
         if let Some(t) = &mut self.trace {
             t.push((block, n));
         }
+        let sb = block < 2 || block + n > self.blocks - 2;
+        if sb && !self.last_write_sb {
+            self.sb_writes += 1;
+        }
+        self.last_write_sb = sb;
+        let at = self.sb_writes;
+        self.guard_hits
+            .extend(self.guard.range(block..block + n).map(|&b| (b, at)));
         if self.faults.fail_write_at == Some(index) {
             if self.faults.fail_write_persists {
                 self.faults.bad_blocks.extend(block..block + n);

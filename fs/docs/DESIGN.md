@@ -722,8 +722,34 @@ the file system track is done.
    and the internal split for every reachable size. Each harness takes
    one child's window (a whole parent of 3 symbolic children ran out of
    15 GiB): leaves of 1 to 3 items, merges up to 2 + 2, `u8` keys (the
-   code only compares keys). Open: the two storage.md proof targets
-   built on these. `RangeSet` is left
+   code only compares keys). K4, the first storage.md target, copy-on-write
+   never overwrites a live block: a write only goes to a block the
+   allocator just handed out, so it is enough that the allocator never
+   hands out a block of a *protected* commit (the newest and the ones
+   before it, back to the later of the last mounted commit and the one K
+   back: exactly the commits the lying-drive promise lets mount land on).
+   `cow_model.rs` models the protocol (allocate, free, commit, power cut
+   and mount on any protected commit) with the real release rule
+   (`space::releases`, now shared by `Space::committed` and the space
+   planner) and K2's allocator contract, and Kani proves an invariant of
+   it inductive: it holds on a fresh volume, and from any state meeting it
+   (any generation numbers, clock readings, minimum quarantine time and
+   number of protected commits) allocating, freeing, recording a commit,
+   releasing a batch and mounting each keep it, and no allocation takes a
+   protected block. So it holds for runs of any length. The model's sets
+   are masks over 4 blocks (every rule acts on each block on its own; the
+   count only bounds how many batches are held). Six harnesses, about 3
+   minutes. Releasing a batch one commit early, an allocator that ignores
+   the quarantine and numbering a commit after a fallback below the lost
+   ones each made a proof fail, and so did protecting K + 2 commits
+   instead of K + 1 (the window is exact). The glue to the device is
+   checked on the real code by `tests/cow_guard.rs`: after every commit
+   fsck lists every physical block it references, and the simulated device
+   flags any write to a block of a protected commit, through random
+   operations, remounts and lying-drive power cuts that make mount fall
+   back. Releasing one commit early, a quarantine check that skips a batch
+   (data or metadata) and freeing a committed block at once each made the
+   guard or fsck fail. Open: the second target, atomic commits. `RangeSet` is left
    to the seeded tests: Kani did not finish two operations on its
    `BTreeMap` in 40 minutes.
 4. Inline data for small files and an AES-GCM-style suite.
