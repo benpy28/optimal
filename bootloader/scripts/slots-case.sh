@@ -19,6 +19,12 @@
 #   torn-second    variable 1 valid, variable 2 garbage: uses 1, writes 2
 #   newer-second   variable 2 has the newer version: it wins, the write
 #                  goes to variable 1
+#   write-fails    slot B on trial, A good, and every state write refused
+#                  (the firmware-quirk injector's setvar-fail, as on a full
+#                  variable store): boots A, the last good slot, never B,
+#                  and the state is left as it was
+#   write-fails-new no state and every write refused: no slot was ever
+#                  marked good, so the newer recovery copy
 #
 # Then the mutants: one-line breaks the cases must catch.
 set -uo pipefail
@@ -26,7 +32,7 @@ cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
 CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 VARS_TEMPLATE=${OVMF_VARS_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.fd}
-ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second"
+ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new"
 cases="${*:-$ALL mutants}"
 SIGN=target/release/optimal-boot-sign
 ST="python3 -I scripts/bootstate.py"
@@ -35,6 +41,8 @@ mkdir -p "$D"
 
 export OB_REVISION=5 OB_EXPECT_CMDLINE="conformance case=slots" OB_EXPECT_MODULES=0
 scripts/build-conformance.sh "$OUT/conformance-slots" || exit 1
+cargo build -q --release -p optimal-boot-quirk --target x86_64-unknown-uefi || exit 1
+QUIRK_EFI=$PWD/target/x86_64-unknown-uefi/release/optimal-boot-quirk.efi
 
 # The image: build-images.sh makes the loader, keys and a /boot config; the
 # slot directories are added here.
@@ -84,6 +92,21 @@ state_is() {
 
 fresh() { cp "$D/base.img" "$D/case.img"; cp "$VARS_TEMPLATE" "$D/vars.fd"; }
 set_state() { $ST set "$D/vars.fd" "$D/vars.fd" "$@"; }
+# refuse_writes: boot this case through the quirk injector with setvar-fail.
+refuse_writes() {
+    local esp="$D/case.img@@1M"
+    printf 'setvar-fail\n' > "$D/QUIRKS.TXT"
+    mmove -i "$esp" ::EFI/BOOT/BOOTX64.EFI ::EFI/BOOT/NEXT.EFI \
+        && mcopy -i "$esp" "$QUIRK_EFI" ::EFI/BOOT/BOOTX64.EFI \
+        && mcopy -i "$esp" "$D/QUIRKS.TXT" ::EFI/BOOT/QUIRKS.TXT
+}
+# refused <log name>: the injector refused at least one write, so the case
+# really ran with a failing SetVariable.
+refused() {
+    grep -aq "^OPTIMAL-QUIRK: applied: setvar-fail" "$D/$1.log" \
+        && grep -aq "^OPTIMAL-QUIRK: detail: [1-9][0-9]* SetVariable calls refused" "$D/$1.log" \
+        && grep -aqF "Slot: WARNING: the loader state could not be written" "$D/$1.log"
+}
 
 one() {
     fresh
@@ -123,6 +146,14 @@ one() {
             set_state 1 6 A 3 3 g - && set_state 2 7 B 3 1 g - \
                 && boot newer-second && expect newer-second "B (on trial; tries left A 3 B 0; state version 8)" slot-b \
                 && state_is "OptimalBootState1 8 B 3 0 g -|OptimalBootState2 7 B 3 1 g -" ;;
+        write-fails)
+            set_state 1 4 B 2 3 g - && refuse_writes && boot write-fails && refused write-fails \
+                && expect write-fails "A (the state write failed; tries left A 2 B 3; state version 4)" slot-a \
+                && state_is "OptimalBootState1 4 B 2 3 g -|OptimalBootState2 missing" ;;
+        write-fails-new)
+            refuse_writes && boot write-fails-new && refused write-fails-new \
+                && expect write-fails-new "recovery (the state write failed)" recovery-2 \
+                && state_is "OptimalBootState1 missing|OptimalBootState2 missing" ;;
         *) echo "unknown case $1"; return 2 ;;
     esac
 }
@@ -144,6 +175,7 @@ if [[ " $cases " == *" mutants "* ]]; then
       "write-same-var#$L#s/if !write_var\(next, /if !write_var(next.other(), /#torn-second"
       "bad-ignored#$C#s/!self\.bad\[i\] && //#bad-flag"
       "no-recovery-pick#loader/src/boot.rs#s/if best\.is_none_or\(\|b\| c\.svn > b\.3\)/if best.is_none()/#both-failed"
+      "write-fail-ignored#$L#s/let t = bootstate::on_write_failed\(&state\);/let t = d.target;/#write-fails"
       "first-wins#$C#s/\(Some\(a\), Some\(b\)\) if b\.version > a\.version => \(b, Var::First\),//#newer-second"
     )
     backup=$(mktemp -d)
