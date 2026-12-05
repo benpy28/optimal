@@ -16,8 +16,8 @@ use optimal_time::select::{self, Clock, Events, Sources};
 use optimal_time::hpet::Route;
 
 use super::{
-    ARMED, CHUNK_CAP, arm_at, cancel, events_now, fires, force_events, get, hpet, hpet_route,
-    release_unused, set_hook,
+    ARMED, CHUNK_CAP, STALE, arm_at, cancel, events_now, fires, force_events, get, hpet,
+    hpet_retries, hpet_route, release_unused, set_hook, stale_dropped,
 };
 use crate::arch::cpu;
 use crate::clock;
@@ -485,10 +485,11 @@ fn cancel_and_past(what: &str) {
         cpu::interrupts_enable();
     }
     assert!(!wait_for_hook(30_000_000), "{what}: a cancelled timer ran");
-    // A deadline already past runs at once (well within 100 ms).
+    // A deadline already past runs at once (QEMU may take up to LATCH_NS
+    // to raise it).
     arm_at(0);
     assert!(
-        wait_for_hook(100_000_000),
+        wait_for_hook(LATCH_NS),
         "{what}: a past deadline did not run"
     );
     // A new deadline replaces the old one: only the second runs.
@@ -497,7 +498,7 @@ fn cancel_and_past(what: &str) {
     arm_at(now + 200_000_000);
     arm_at(now + 2_000_000);
     assert!(
-        wait_for_hook(100_000_000),
+        wait_for_hook(2_000_000 + LATCH_NS),
         "{what}: the replacing deadline did not run"
     );
     assert!(!wait_for_hook(0) || HITS.load(Ordering::SeqCst) == 2);
@@ -547,6 +548,18 @@ ktest!(periodic_never_runs_fast, {
     }
     let c = r.raw().unwrap();
     let n1 = super::periodic_ticks();
+    // The low side only needs a tick at all: wait for the first one up to
+    // LATCH_NS (QEMU raises them from its timer thread, which a loaded
+    // host can hold off past the span). The high side above stays on the
+    // ticks seen between the two reference reads.
+    let ticked = n1 > n0 || {
+        let lim = f.ns_to_ticks_ceil(LATCH_NS);
+        let t1 = cpu::rdtsc();
+        while super::periodic_ticks() == n0 && cpu::rdtsc().wrapping_sub(t1) <= lim {
+            core::hint::spin_loop();
+        }
+        super::periodic_ticks() > n0
+    };
     super::stop_periodic();
     if let Some(b) = pit_b {
         pit_stop(b);
@@ -560,6 +573,280 @@ ktest!(periodic_never_runs_fast, {
         ticks <= hi_ns / period + 1,
         "{ticks} ticks of at least {period} ns in at most {hi_ns} ns ({arm:?}, {e:?})"
     );
-    assert!(ticks >= 1, "no periodic ticks");
+    assert!(ticked, "no periodic tick in {span} ns and 1 s more");
     crate::println!("ktest: {ticks} periodic ticks in about {hi_ns} ns");
+});
+
+/// Spin (interrupts off) until the LAPIC timer's vector is pending in the
+/// IRR, for at most about 1 s of TSC. True if it is. A 1-count one-shot
+/// runs out at once in hardware, but QEMU's TCG raises it from its own
+/// timer thread, which a loaded host can hold off for well over 10 ms
+/// (the earlier limit; loaded-host-tcg-smp8, CI run 47105733274).
+fn latched(l: crate::arch::apic::Lapic) -> bool {
+    pending_within(l, optimal_apic::vectors::LAPIC_TIMER, LATCH_NS)
+}
+
+/// How long a test waits for QEMU to raise a timer interrupt that is
+/// already due. Real timers raise it at once; QEMU's TCG raises the LAPIC
+/// timer, the HPET and the PIT from its own timer thread, which a loaded
+/// host can hold off for well over 10 ms (loaded-host-tcg-smp8, CI runs
+/// 47105733274 and 47262028457). Every wait in these tests for a timer
+/// interrupt that is due is at least this long, and returns as soon as it
+/// arrives; only waits that check nothing came may be shorter.
+const LATCH_NS: u64 = 1_000_000_000;
+
+/// Spin (interrupts off) until `vector` is pending in the local APIC's
+/// IRR, for at most about `limit_ns` of TSC. True if it is. With HPET
+/// events, read the HPET's counter as it waits (see [`wait_for_hook`]).
+fn pending_within(l: crate::arch::apic::Lapic, vector: u8, limit_ns: u64) -> bool {
+    let f = time::get().unwrap().tsc_estimate().unwrap().freq;
+    let ticks = f.ns_to_ticks_ceil(limit_ns);
+    let hpet = (events_now() == Some(Events::HpetOneShot))
+        .then(|| time::get().unwrap().hpet.as_ref())
+        .flatten();
+    let t0 = cpu::rdtsc();
+    while !optimal_apic::is_set(&l.read_array(regs::IRR), vector) {
+        if cpu::rdtsc().wrapping_sub(t0) > ticks {
+            return false;
+        }
+        if let Some(h) = hpet {
+            h.counter();
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// The vector the current HPET or PIT events arrive on: the HPET's own by
+/// FSB or an I/O APIC input, ISA IRQ 0's by legacy replacement or the PIT.
+fn source_vector(e: Events) -> u8 {
+    let isa0 = || {
+        crate::irq::controllers()
+            .and_then(|c| c.plan.isa_route(0))
+            .expect("ISA IRQ 0 routed")
+            .entry
+            .vector
+    };
+    match e {
+        Events::PitOneShot => isa0(),
+        Events::HpetOneShot => match hpet_route().expect("HPET events hold a comparator") {
+            Route::Legacy => isa0(),
+            Route::Fsb | Route::IoApic(_) => optimal_apic::vectors::HPET_TIMER,
+        },
+        _ => optimal_apic::vectors::LAPIC_TIMER,
+    }
+}
+
+/// After a switch that found the old arming's interrupt pending, arm a
+/// deadline 100 ms out with interrupts on, and check the stale interrupt
+/// was dropped: not early, not stray, the hook only at its deadline.
+/// (Only a vCPU held off for the whole 100 ms could see the stale
+/// interrupt and the deadline's arrive as one, which is then the new
+/// mode's own: allowed, and said.)
+fn stale_is_dropped(what: &str, switch: impl FnOnce()) {
+    let (f0, e0) = fires();
+    let (_, _, s0, _) = hpet_retries();
+    let ls0 = super::lapic_strays();
+    let d0 = stale_dropped();
+    HIT_NS.store(0, Ordering::SeqCst);
+    set_hook(Some(hook));
+    let start = clock::now_ns();
+    let on = cpu::interrupts_disable();
+    assert!(on, "{what}: interrupts were off");
+    switch();
+    assert!(
+        STALE.load(Ordering::SeqCst),
+        "{what}: the switch missed the pending interrupt"
+    );
+    arm_at(start + 100_000_000);
+    cpu::interrupts_enable();
+    assert!(
+        wait_for_hook(5_000_000_000),
+        "{what}: the deadline never fired"
+    );
+    set_hook(None);
+    let at = HIT_NS.load(Ordering::SeqCst) - 1;
+    let (f1, e1) = fires();
+    let (_, _, s1, _) = hpet_retries();
+    let d1 = stale_dropped();
+    assert!(
+        at >= start + 100_000_000,
+        "{what}: hook at +{} ns",
+        at - start
+    );
+    assert_eq!(e1, e0, "{what}: an early interrupt");
+    // The stale interrupt is on the LAPIC vector. With HPET or PIT
+    // events, an arming of theirs (the clock's housekeeping, the watchdog)
+    // can also run out while the switch holds interrupts off, and its
+    // interrupt, taken after the re-arm, is a stray on their input as
+    // designed (see a_replaced_arming_that_ran_out_is_a_stray): not this.
+    assert_eq!(
+        super::lapic_strays(),
+        ls0,
+        "{what}: the stale interrupt was taken as a stray"
+    );
+    if s1 != s0 {
+        crate::println!(
+            "ktest: {what}: {} stray(s) on the event source's own input during the switch",
+            s1 - s0
+        );
+    }
+    assert!(!STALE.load(Ordering::SeqCst));
+    if d1 == d0 {
+        assert_eq!(
+            f1 - f0,
+            1,
+            "{what}: not dropped, yet not one with the deadline's"
+        );
+        crate::println!("ktest: {what}: the stale interrupt arrived with the deadline's");
+    } else {
+        assert_eq!(d1, d0 + 1, "{what}");
+        crate::println!("ktest: {what}: stale interrupt dropped");
+    }
+}
+
+/// Interrupts off: leave an interrupt pending from a one-shot of 1 count
+/// (divide by 1), as an arming that ran out just before a switch does.
+pub(super) fn latch(l: crate::arch::apic::Lapic) {
+    super::set_mode(l, Some(Events::LapicOneShot));
+    l.write(regs::TIMER_DIVIDE, lt::dcr(0));
+    l.write(regs::TIMER_INITIAL, 1);
+    assert!(latched(l), "a 1-count one-shot never ran out");
+}
+
+ktest!(a_stale_timer_interrupt_never_reaches_the_new_mode, {
+    if no_lapic() {
+        return;
+    }
+    if super::rates().lapic.is_none() {
+        crate::println!("ktest: the LAPIC timer's rate is unknown; nothing to latch");
+        return;
+    }
+    let l = get().unwrap().lapic_regs.unwrap();
+    // Then a switch to each way of arming (what force_events does:
+    // set_mode, then program).
+    let n = each_source(|what, e| {
+        stale_is_dropped(what, || {
+            let mut a = ARMED.lock();
+            latch(l);
+            super::set_mode(l, Some(e));
+            super::program(&mut a);
+        });
+    });
+    assert!(n >= 1);
+    // A periodic tick latched as periodic mode stops (stop_periodic).
+    stale_is_dropped("periodic to the boot choice", || {
+        // An interrupt pending from before makes it refuse with
+        // interrupts off: let it in and try again.
+        while super::start_periodic(1_000_000).is_err() {
+            cpu::interrupts_enable();
+            cpu::interrupts_disable();
+        }
+        assert!(latched(l), "no periodic tick in 1 s");
+        super::stop_periodic();
+    });
+    // start_periodic takes an interrupt pending from the arming it stops
+    // before it arms (interrupts on), and refuses when it cannot
+    // (interrupts off).
+    let d0 = stale_dropped();
+    let t0 = super::periodic_ticks();
+    super::LATCH_AT_PERIODIC.store(true, Ordering::SeqCst);
+    super::start_periodic(1_000_000).expect("periodic after taking the stale interrupt");
+    assert_eq!(stale_dropped(), d0 + 1);
+    super::stop_periodic();
+    // At most one tick from a 1 ms period stopped at once (a loaded host
+    // can hold the vCPU that long).
+    assert!(super::periodic_ticks() - t0 <= 1);
+    let on = cpu::interrupts_disable();
+    assert!(on);
+    super::LATCH_AT_PERIODIC.store(true, Ordering::SeqCst);
+    assert!(super::start_periodic(1_000_000).is_err());
+    assert!(STALE.load(Ordering::SeqCst));
+    cpu::interrupts_enable();
+    // Taken within a few instructions of sti (QEMU's TCG checks for
+    // interrupts between translated blocks, not after each instruction).
+    let mut spins = 0;
+    while STALE.load(Ordering::SeqCst) && spins < 100_000 {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    assert!(!STALE.load(Ordering::SeqCst));
+    assert_eq!(stale_dropped(), d0 + 2);
+    crate::println!("ktest: start_periodic took the stale interrupt first");
+});
+
+// An arming that runs out while interrupts are off and is replaced before
+// its interrupt is taken: the interrupt then comes before the new arming,
+// with the source showing it is not the new one's match. It is counted as
+// a stray (on the source's own input), never as early, and the hook still
+// runs only at its deadline. This is what a loaded host made happen
+// during a_stale_timer_interrupt_never_reaches_the_new_mode in PIT mode
+// (CI run 47086830210); here it is made to happen on purpose, by every
+// way of arming that is not the LAPIC timer's.
+ktest!(a_replaced_arming_that_ran_out_is_a_stray, {
+    if no_lapic() {
+        return;
+    }
+    let l = get().unwrap().lapic_regs.unwrap();
+    let n = each_source(|what, e| {
+        if matches!(e, Events::TscDeadline | Events::LapicOneShot) {
+            return;
+        }
+        let (f0, e0) = fires();
+        let (_, _, s0, _) = hpet_retries();
+        let ls0 = super::lapic_strays();
+        HIT_NS.store(0, Ordering::SeqCst);
+        set_hook(Some(hook));
+        let on = cpu::interrupts_disable();
+        assert!(on, "{what}: interrupts were off");
+        // Arm 1 ms out and wait (interrupts off) until the clock is 5 ms
+        // past it, so the arming has run out by any source's rate bound.
+        //
+        // Then wait until its interrupt is pending before replacing it.
+        // By the clock the arming has run out, but QEMU raises it from its
+        // timer thread (see LATCH_NS), and reprogramming QEMU's PIT before
+        // that thread got to it drops the old count's interrupt: there is
+        // then no replaced arming's interrupt to see (loaded-host-tcg-smp8,
+        // CI run 47262028457, "2 interrupts", both the new deadline's).
+        let start = clock::now_ns();
+        super::arm_at(start + 1_000_000);
+        while clock::now_ns() < start + 6_000_000 {
+            if events_now() == Some(Events::HpetOneShot) {
+                time::get().unwrap().hpet.as_ref().unwrap().counter();
+            }
+            core::hint::spin_loop();
+        }
+        assert!(
+            pending_within(l, source_vector(e), LATCH_NS),
+            "{what}: the arming 1 ms out was not pending 1 s later"
+        );
+        let start = clock::now_ns();
+        super::arm_at(start + 100_000_000);
+        cpu::interrupts_enable();
+        assert!(
+            wait_for_hook(5_000_000_000),
+            "{what}: the deadline never fired"
+        );
+        set_hook(None);
+        let at = HIT_NS.load(Ordering::SeqCst) - 1;
+        assert!(
+            at >= start + 100_000_000,
+            "{what}: hook at +{} ns",
+            at - start
+        );
+        let (f1, e1) = fires();
+        let (_, _, s1, _) = hpet_retries();
+        assert_eq!(e1, e0, "{what}: an early interrupt");
+        assert_eq!(super::lapic_strays(), ls0, "{what}");
+        assert!(
+            s1 > s0,
+            "{what}: the replaced arming's interrupt was not seen as a stray ({} interrupts)",
+            f1 - f0
+        );
+        crate::println!(
+            "ktest: {what}: {} stray(s) from the replaced arming, none early",
+            s1 - s0
+        );
+    });
+    assert!(n >= 1);
 });

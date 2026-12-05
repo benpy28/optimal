@@ -61,7 +61,7 @@ jobs:
           echo "Base seed $OFS_SEED (replay a failure with OFS_SEED=<seed printed in the failure>)"
           cargo test --tests -- --test-threads 4
 
-  # Kani proofs (#[cfg(kani)] modules in space.rs, chunk.rs, rangeset.rs):
+  # Kani proofs (#[cfg(kani)] modules in space.rs, chunk.rs, rangeset.rs, tree/node_ops.rs):
   # each property is checked for every input in its stated domain, not just
   # sampled. Kani brings its own pinned nightly; the crate itself still
   # builds on the toolchain in rust-toolchain.toml.
