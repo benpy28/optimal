@@ -41,7 +41,9 @@ pub enum NoAuthority {
     TpmCleared,
     /// The TPM did not answer the reads (or is in failure mode).
     TpmUnreadable,
-    /// The B2 floor variable is missing or malformed.
+    /// The B2 floor variable (read only without a TPM) is malformed, has
+    /// attributes other than non-volatile and boot-services-only, or could
+    /// not be read. A missing one is `NotSetUp`.
     VariableBad,
 }
 
@@ -71,7 +73,7 @@ impl Rule {
             Rule::Counter => "the TPM anti-rollback counter",
             Rule::Variable => "the floor variable",
             Rule::HighestPresent(NoAuthority::NotSetUp) => {
-                "the newest config present (no anti-rollback counter set up yet)"
+                "the newest config present (no anti-rollback counter or floor variable set up yet)"
             }
             Rule::HighestPresent(NoAuthority::TpmCleared) => {
                 "the newest config present (WARNING: the TPM was cleared or tampered with)"
@@ -80,7 +82,7 @@ impl Rule {
                 "the newest config present (WARNING: the TPM anti-rollback counter could not be read)"
             }
             Rule::HighestPresent(NoAuthority::VariableBad) => {
-                "the newest config present (the floor variable is missing or damaged)"
+                "the newest config present (WARNING: the floor variable is damaged or was not written by Optimal Boot)"
             }
         }
     }

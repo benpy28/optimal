@@ -28,13 +28,26 @@
 #   tpm-root-srk    counter fine, root wrote a wrong SRK name into the
 #                   loader state: a warning, and config 6 is still refused
 #
+# The B2 cases (part 3) boot without a TPM, with the floor variable
+# OptimalBootFloor written into the OVMF variable store by
+# scripts/bootstate.py (a second encoder of core/src/floorvar.rs), floor 7:
+#
+#   var-at        config 7: boots, floor 7 from the variable
+#   var-below     config 6: refused
+#   var-esp       config 9: boots, floor still 7
+#   var-runtime   the variable has RUNTIME_ACCESS, as anything the OS
+#                 creates must: ignored with a warning, newest config rule
+#   var-damaged   one bit of its CRC flipped: the same
+#   var-with-tpm  a TPM is present (with no counter): the variable is
+#                 ignored, floor from the newest config, no warning
+#
 # Then the mutants: one-line breaks of the floor code that a case must
 # catch. The files are restored whatever happens.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
 FW=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
-ALL="at-min below-min raised-at raised-below raised-max measured tpm-at tpm-below tpm-esp tpm-under-base tpm-unlocked tpm-cleared tpm-root-srk"
+ALL="at-min below-min raised-at raised-below raised-max measured tpm-at tpm-below tpm-esp tpm-under-base tpm-unlocked tpm-cleared tpm-root-srk var-at var-below var-esp var-runtime var-damaged var-with-tpm"
 cases="${*:-$ALL mutants}"
 SIGN=target/release/optimal-boot-sign
 min=$(awk '$1 == "min-config" {print $2}' svn.txt)
@@ -187,6 +200,57 @@ run_tpm() {
     fi
 }
 
+# run_var <name> <config svn> <boot|refuse> <floor> <rule text> <warning
+#         that must appear, or ""> <tpm|notpm> <bootstate.py floor args...>
+run_var() {
+    local name="$1" csvn="$2" expect="$3" floor="$4" rule="$5" warn="$6" tpm="$7"
+    shift 7
+    local log="$OUT/svn-$name.log" tpm_args=() pid=""
+    if ! KERNEL="$OUT/conformance-svn" CMDLINE="$OB_EXPECT_CMDLINE" CONFIG_SVN="$csvn" \
+        scripts/build-images.sh >"$OUT/svn-$name.build" 2>&1; then
+        echo "svn $name: WRONG (image build failed)"; tail -5 "$OUT/svn-$name.build"; return 1
+    fi
+    local d; d=$(mktemp -d)
+    python3 -I scripts/bootstate.py floor "$VARS_TEMPLATE" "$d/vars.fd" "$@" || { rm -rf "$d"; return 1; }
+    if [ "$tpm" = tpm ]; then
+        swtpm socket --tpmstate dir="$d" --ctrl type=unixio,path="$d/sock" --tpm2 &
+        pid=$!
+        sleep 0.5
+        tpm_args=(-chardev socket,id=chrtpm,path="$d/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0)
+    fi
+    scripts/run-qemu.sh "$log" 180 -machine q35 -m 512M \
+        -drive if=pflash,format=raw,unit=0,readonly=on,file="$FW" \
+        -drive if=pflash,format=raw,unit=1,file="$d/vars.fd" \
+        -drive format=raw,file="$OUT/disk.img" "${tpm_args[@]}"
+    [ -n "$pid" ] && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }
+    rm -rf "$d"
+    local ok=0
+    case "$expect" in
+        boot)
+            grep -aqF "SVN: loader $loader_svn, config $csvn, floor $floor ($rule)" "$log" \
+                && grep -aq "OPTIMAL-CONFORMANCE: PASS" "$log" && ok=1 ;;
+        refuse)
+            grep -aqF "OPTIMAL-BOOT: FATAL: /boot/optimal-boot.conf: config SVN $csvn is below the floor $floor ($rule)" "$log" \
+                && ! grep -aq "OPTIMAL-CONFORMANCE" "$log" && ok=1 ;;
+    esac
+    if [ -n "$warn" ]; then
+        grep -aqF "$warn" "$log" || ok=0
+    elif grep -aq "WARNING" "$log"; then
+        ok=0
+    fi
+    if [ $ok = 1 ]; then
+        echo "svn $name: ok ($expect, floor $floor)"
+    else
+        echo "svn $name: WRONG (expected: $expect, floor $floor ($rule))"
+        grep -a "^SVN\|FATAL\|^FAIL\|WARNING" "$log" | head -5; tail -5 "$log"
+        return 1
+    fi
+}
+
+VAR="the floor variable"
+VBAD="the newest config present (WARNING: the floor variable is damaged or was not written by Optimal Boot)"
+W_VAR="Floor: WARNING: the floor variable OptimalBootFloor is damaged"
+NEW="the newest config present (no anti-rollback counter or floor variable set up yet)"
 CTR="the TPM anti-rollback counter"
 CLR="the newest config present (WARNING: the TPM was cleared or tampered with)"
 W_CLR="TPM: WARNING: the anti-rollback counter is missing"
@@ -207,6 +271,12 @@ one() {
         tpm-unlocked) run_tpm tpm-unlocked 5 boot 5 "$CLR" none "$W_CLR" counter base 7 nolock ;;
         tpm-cleared) run_tpm tpm-cleared 5 boot 5 "$CLR" good "$W_CLR" ;;
         tpm-root-srk) run_tpm tpm-root-srk 6 refuse 7 "$CTR" wrong "$W_SRK" counter base 7 srk ;;
+        var-at) run_var var-at 7 boot 7 "$VAR" "" notpm 7 ;;
+        var-below) run_var var-below 6 refuse 7 "$VAR" "" notpm 7 ;;
+        var-esp) run_var var-esp 9 boot 7 "$VAR" "" notpm 7 ;;
+        var-runtime) run_var var-runtime 5 boot 5 "$VBAD" "$W_VAR" notpm 7 7 ;;
+        var-damaged) run_var var-damaged 5 boot 5 "$VBAD" "$W_VAR" notpm 7 3 damaged ;;
+        var-with-tpm) run_var var-with-tpm 5 boot 5 "$NEW" "" tpm 9 ;;
         *) echo "unknown case $1"; return 2 ;;
     esac
 }
@@ -221,6 +291,7 @@ if [[ " $cases " == *" mutants "* ]]; then
     B=loader/src/boot.rs
     S=core/src/svn.rs
     T=core/src/tpmnv.rs
+    V=core/src/floorvar.rs
     # name # file # perl substitution # case that must fail
     MUTANTS=(
       "no-floor-check#$B#s/if !svn::admits\(floor, cfg\.svn\)/if false/#below-min"
@@ -232,10 +303,14 @@ if [[ " $cases " == *" mutants "* ]]; then
       "under-base-trusted#$S#s/if counter >= base =>/if true =>/#tpm-under-base"
       "record-lowers-floor#$B#s/tpmnv::authority\(true, counter, base, !srk_rec\.is_empty\(\)\)/if srk_rec.is_empty() { tpmnv::authority(true, counter, base, false) } else { svn::Authority::None(svn::NoAuthority::TpmCleared) }/#tpm-root-srk"
       "record-ignored#$T#s/let gone = if recorded \{/let gone = if false {/#tpm-cleared"
+      "variable-not-read#$B#s/floorvar::authority\(read, !srk_rec\.is_empty\(\)\)/svn::Authority::None(svn::NoAuthority::NotSetUp)/#var-below"
+      "variable-attributes-ignored#$V#s/if attrs == ATTRS =>/if true =>/#var-runtime"
+      "variable-crc-ignored#$V#s/if crc32c\(&b\[\.\.16\]\) != /if false \&\& crc32c(\&b[..16]) != /#var-damaged"
+      "variable-read-with-tpm#$B#s/let authority = match &tpm \{/let authority = match \&None::<Tpm> {/#var-with-tpm"
     )
     backup=$(mktemp -d)
-    cp "$B" "$S" "$T" "$backup/"
-    restore() { cp "$backup/boot.rs" "$B"; cp "$backup/svn.rs" "$S"; cp "$backup/tpmnv.rs" "$T"; }
+    cp "$B" "$S" "$T" "$V" "$backup/"
+    restore() { cp "$backup/boot.rs" "$B"; cp "$backup/svn.rs" "$S"; cp "$backup/tpmnv.rs" "$T"; cp "$backup/floorvar.rs" "$V"; }
     trap 'restore; rm -rf "$backup"' EXIT
     for m in "${MUTANTS[@]}"; do
         IFS='#' read -r name file sub case_name <<<"$m"

@@ -25,6 +25,12 @@ use crate::space::Space;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use node_ops::{
+    add_split_child, child_index, kids_split_at, leaf_item, leaf_put, leaf_split_at, leaf_take,
+    merge_pair, route_insert,
+};
+
+mod node_ops;
 
 pub const NODE_HEADER: usize = 16;
 pub const KEY_LEN: usize = 17;
@@ -99,10 +105,7 @@ pub struct Node {
 impl Node {
     fn size(&self) -> usize {
         if self.level == 0 {
-            self.items
-                .iter()
-                .map(|(_, v)| LEAF_OVERHEAD + v.len())
-                .sum()
+            self.items.iter().map(|(_, v)| leaf_item(v.len())).sum()
         } else {
             self.kids.len() * INTERNAL_ENTRY
         }
@@ -123,40 +126,22 @@ impl Node {
     }
     /// Index of the child whose range holds `key`.
     fn child_index(&self, key: &Key) -> usize {
-        match self.kids.binary_search_by(|(k, _)| k.cmp(key)) {
-            Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
-        }
+        child_index(&self.kids, key)
     }
 
     /// Splits off the upper part into a new node. Leaves split by bytes so
     /// both halves fit; internal nodes split by count.
     fn split(&mut self) -> Node {
         if self.level == 0 {
-            let total = self.size();
-            let mut acc = 0;
-            let mut k = 0;
-            for (i, (_, v)) in self.items.iter().enumerate() {
-                let s = LEAF_OVERHEAD + v.len();
-                if i > 0
-                    && acc + s > total / 2
-                    && (acc + s > NODE_CAP || acc * 2 >= total.saturating_sub(s))
-                {
-                    k = i;
-                    break;
-                }
-                acc += s;
-                k = i + 1;
-            }
-            let k = k.clamp(1, self.items.len() - 1);
+            let items = &self.items;
+            let k = leaf_split_at(items.len(), |i| leaf_item(items[i].1.len()));
             Node {
                 level: 0,
                 items: self.items.split_off(k),
                 kids: Vec::new(),
             }
         } else {
-            let k = self.kids.len() / 2;
+            let k = kids_split_at(self.kids.len());
             Node {
                 level: self.level,
                 items: Vec::new(),
@@ -534,6 +519,8 @@ impl Tree {
                     }
                     let right = r.split();
                     let level = r.level + 1;
+                    // `right` becomes child 1 of a new root, the same step
+                    // as `add_split_child` one level up.
                     let left = core::mem::replace(root, Child::Clean(BlockPtr::NULL));
                     let lk = match &left {
                         Child::Dirty(n) => n.min_key(),
@@ -707,26 +694,21 @@ fn insert_rec<D: BlockDevice>(
 ) -> Result<()> {
     let node = make_dirty(c, s, tree)?;
     if node.level == 0 {
-        let old = match node.items.binary_search_by(|(k, _)| k.cmp(&key)) {
-            Ok(i) => Some(core::mem::replace(&mut node.items[i].1, val)),
-            Err(i) => {
-                node.items.insert(i, (key, val));
-                None
-            }
-        };
+        let old = leaf_put(&mut node.items, key, val);
         s.record(Undo::Item(tree, key, old));
         return Ok(());
     }
-    let i = node.child_index(&key);
-    if key < node.kids[i].0 {
-        node.kids[i].0 = key;
-    }
+    let i = route_insert(&mut node.kids, &key);
     insert_rec(&mut node.kids[i].1, s, tree, key, val)?;
     let child = dirty_mut(&mut node.kids[i].1);
     if child.size() > NODE_CAP {
         let right = child.split();
-        node.kids
-            .insert(i + 1, (right.min_key(), Child::Dirty(Arc::new(right))));
+        add_split_child(
+            &mut node.kids,
+            i,
+            right.min_key(),
+            Child::Dirty(Arc::new(right)),
+        );
     }
     Ok(())
 }
@@ -739,8 +721,7 @@ fn remove_rec<D: BlockDevice>(
 ) -> Result<()> {
     let node = make_dirty(c, s, tree)?;
     if node.level == 0 {
-        if let Ok(i) = node.items.binary_search_by(|(k, _)| k.cmp(key)) {
-            let (k, v) = node.items.remove(i);
+        if let Some((k, v)) = leaf_take(&mut node.items, key) {
             s.record(Undo::Item(tree, k, Some(v)));
         }
         return Ok(());
@@ -763,11 +744,7 @@ fn rebalance<D: BlockDevice>(
     s: &mut Store<D>,
     tree: TreeId,
 ) -> Result<()> {
-    let (l, r) = if i + 1 < node.kids.len() {
-        (i, i + 1)
-    } else {
-        (i - 1, i)
-    };
+    let (l, r) = merge_pair(node.kids.len(), i);
     // Both reads first: a failure leaves the tree whole (only underfull).
     make_dirty(&mut node.kids[r].1, s, tree)?;
     make_dirty(&mut node.kids[l].1, s, tree)?;
@@ -781,8 +758,7 @@ fn rebalance<D: BlockDevice>(
     left.kids.extend(right.kids);
     if left.size() > NODE_CAP {
         let nr = left.split();
-        node.kids
-            .insert(l + 1, (nr.min_key(), Child::Dirty(Arc::new(nr))));
+        add_split_child(&mut node.kids, l, nr.min_key(), Child::Dirty(Arc::new(nr)));
     }
     Ok(())
 }

@@ -319,6 +319,12 @@ static EARLY: AtomicU64 = AtomicU64::new(0);
 /// Interrupts before what the hardware was armed for that its own state
 /// shows are not the armed match (see [`interrupt`]).
 static STRAYS: AtomicU64 = AtomicU64::new(0);
+/// The strays that came on the LAPIC timer's vector. A stray on another
+/// source's input (an HPET or PIT arming that ran out while interrupts
+/// were off and was replaced before its interrupt was taken) is expected;
+/// one on the LAPIC vector after a mode switch would be a stale interrupt
+/// [`set_mode`] should have caught.
+static LAPIC_STRAYS: AtomicU64 = AtomicU64::new(0);
 /// The LAPIC timer's vector was pending in the IRR at the last mode
 /// switch ([`set_mode`]): the next LAPIC timer interrupt was raised by the
 /// arming that switch stopped. The IRR holds one interrupt per vector, so
@@ -851,6 +857,9 @@ pub fn interrupt(lapic: bool) {
         LAST_EARLY.store(a.hw.unwrap_or(0).saturating_sub(now), Ordering::Relaxed);
     } else if before {
         STRAYS.fetch_add(1, Ordering::Relaxed);
+        if lapic {
+            LAPIC_STRAYS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     a.hw = None;
     if a.housekeeping.is_some_and(|h| h <= now) {
@@ -1234,6 +1243,12 @@ pub fn hpet_retries() -> (u64, u64, u64, u64) {
         STRAYS.load(Ordering::SeqCst),
         hpet::PROBE_FAILURES.load(Ordering::SeqCst),
     )
+}
+
+/// Of the strays in [`hpet_retries`], those on the LAPIC timer's vector.
+#[cfg(feature = "ktest")]
+pub fn lapic_strays() -> u64 {
+    LAPIC_STRAYS.load(Ordering::SeqCst)
 }
 
 /// Is the HPET's legacy replacement on? While it is, ISA IRQ 0 and IRQ 8
