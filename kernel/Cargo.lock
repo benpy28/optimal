@@ -36,12 +36,20 @@ dependencies = [
  "optimal-acpi",
  "optimal-apic",
  "optimal-mm",
+ "optimal-pci",
  "optimal-time",
 ]
 
 [[package]]
 name = "optimal-mm"
 version = "0.0.1"
+
+[[package]]
+name = "optimal-pci"
+version = "0.0.1"
+dependencies = [
+ "optimal-acpi",
+]
 
 [[package]]
 name = "optimal-time"
