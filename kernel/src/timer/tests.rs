@@ -792,61 +792,86 @@ ktest!(a_replaced_arming_that_ran_out_is_a_stray, {
         if matches!(e, Events::TscDeadline | Events::LapicOneShot) {
             return;
         }
-        let (f0, e0) = fires();
-        let (_, _, s0, _) = hpet_retries();
-        let ls0 = super::lapic_strays();
-        HIT_NS.store(0, Ordering::SeqCst);
-        set_hook(Some(hook));
-        let on = cpu::interrupts_disable();
-        assert!(on, "{what}: interrupts were off");
-        // Arm 1 ms out and wait (interrupts off) until the clock is 5 ms
-        // past it, so the arming has run out by any source's rate bound.
-        //
-        // Then wait until its interrupt is pending before replacing it.
-        // By the clock the arming has run out, but QEMU raises it from its
-        // timer thread (see LATCH_NS), and reprogramming QEMU's PIT before
-        // that thread got to it drops the old count's interrupt: there is
-        // then no replaced arming's interrupt to see (loaded-host-tcg-smp8,
-        // CI run 47262028457, "2 interrupts", both the new deadline's).
-        let start = clock::now_ns();
-        super::arm_at(start + 1_000_000);
-        while clock::now_ns() < start + 6_000_000 {
-            if events_now() == Some(Events::HpetOneShot) {
-                time::get().unwrap().hpet.as_ref().unwrap().counter();
+        // Another timer event (the watchdog's check, a refinement poll,
+        // housekeeping) that falls due while interrupts are off, or just
+        // after, makes the replacing arming one for a time already past:
+        // the replaced arming's interrupt is then rightly taken as that
+        // event's, not as a stray, and a PIT reprogrammed in that handler
+        // drops the new arming's own interrupt (CI runs 48434932157 and
+        // 48440002767, "3 interrupts"). Such an attempt checks everything
+        // but the stray count, and is made again; the stray must be seen
+        // in one of a few attempts (the watchdog checks once a second).
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let (f0, e0) = fires();
+            let (_, _, s0, _) = hpet_retries();
+            let ls0 = super::lapic_strays();
+            HIT_NS.store(0, Ordering::SeqCst);
+            set_hook(Some(hook));
+            let on = cpu::interrupts_disable();
+            assert!(on, "{what}: interrupts were off");
+            // Arm 1 ms out and wait (interrupts off) until the clock is 5 ms
+            // past it, so the arming has run out by any source's rate bound.
+            //
+            // Then wait until its interrupt is pending before replacing it.
+            // By the clock the arming has run out, but QEMU raises it from its
+            // timer thread (see LATCH_NS), and reprogramming QEMU's PIT before
+            // that thread got to it drops the old count's interrupt: there is
+            // then no replaced arming's interrupt to see (loaded-host-tcg-smp8,
+            // CI run 47262028457, "2 interrupts", both the new deadline's).
+            let start = clock::now_ns();
+            super::arm_at(start + 1_000_000);
+            while clock::now_ns() < start + 6_000_000 {
+                if events_now() == Some(Events::HpetOneShot) {
+                    time::get().unwrap().hpet.as_ref().unwrap().counter();
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
+            assert!(
+                pending_within(l, source_vector(e), LATCH_NS),
+                "{what}: the arming 1 ms out was not pending 1 s later"
+            );
+            let start = clock::now_ns();
+            // 50 ms leaves the stray's handler (taken just after sti, later
+            // on a loaded host) well clear of any other event.
+            let clear = super::other_due().is_none_or(|d| d > start + 50_000_000);
+            super::arm_at(start + 100_000_000);
+            cpu::interrupts_enable();
+            assert!(
+                wait_for_hook(5_000_000_000),
+                "{what}: the deadline never fired"
+            );
+            set_hook(None);
+            let at = HIT_NS.load(Ordering::SeqCst) - 1;
+            assert!(
+                at >= start + 100_000_000,
+                "{what}: hook at +{} ns",
+                at - start
+            );
+            let (f1, e1) = fires();
+            let (_, _, s1, _) = hpet_retries();
+            assert_eq!(e1, e0, "{what}: an early interrupt");
+            assert_eq!(super::lapic_strays(), ls0, "{what}");
+            if !clear {
+                assert!(
+                    attempts < 5,
+                    "{what}: another timer event fell due in the window in {attempts} attempts"
+                );
+                crate::println!("ktest: {what}: another timer event fell due in the window; again");
+                continue;
+            }
+            assert!(
+                s1 > s0,
+                "{what}: the replaced arming's interrupt was not seen as a stray ({} interrupts)",
+                f1 - f0
+            );
+            crate::println!(
+                "ktest: {what}: {} stray(s) from the replaced arming, none early",
+                s1 - s0
+            );
+            break;
         }
-        assert!(
-            pending_within(l, source_vector(e), LATCH_NS),
-            "{what}: the arming 1 ms out was not pending 1 s later"
-        );
-        let start = clock::now_ns();
-        super::arm_at(start + 100_000_000);
-        cpu::interrupts_enable();
-        assert!(
-            wait_for_hook(5_000_000_000),
-            "{what}: the deadline never fired"
-        );
-        set_hook(None);
-        let at = HIT_NS.load(Ordering::SeqCst) - 1;
-        assert!(
-            at >= start + 100_000_000,
-            "{what}: hook at +{} ns",
-            at - start
-        );
-        let (f1, e1) = fires();
-        let (_, _, s1, _) = hpet_retries();
-        assert_eq!(e1, e0, "{what}: an early interrupt");
-        assert_eq!(super::lapic_strays(), ls0, "{what}");
-        assert!(
-            s1 > s0,
-            "{what}: the replaced arming's interrupt was not seen as a stray ({} interrupts)",
-            f1 - f0
-        );
-        crate::println!(
-            "ktest: {what}: {} stray(s) from the replaced arming, none early",
-            s1 - s0
-        );
     });
     assert!(n >= 1);
 });

@@ -1048,6 +1048,17 @@ pub fn periodic_ticks() -> u64 {
     PERIODIC_TICKS.load(Ordering::SeqCst)
 }
 
+/// Tests: the earliest timer event due other than the expiry hook's
+/// deadline (housekeeping, refinement or watchdog), if any.
+#[cfg(feature = "ktest")]
+pub fn other_due() -> Option<u64> {
+    let a = ARMED.lock();
+    [a.housekeeping, a.refine, a.watchdog]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
 /// Tests: run `f` with the timer's lock held (interrupts off), so no
 /// timer event, refinement poll or arming happens meanwhile.
 #[cfg(feature = "ktest")]
