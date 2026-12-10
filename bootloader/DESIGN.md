@@ -127,6 +127,7 @@ these requests:
 - Framebuffer, modules, RSDP, SMBIOS, EFI system table, EFI memory map, TPM
   event log, date at boot, bootloader performance, TSC frequency, entropy,
   keep IOMMU, and MP (see "Multiprocessor start" below).
+- Optimal Boot's own boot slot request (not in the Limine spec; item 3).
 
 **Memory protection beyond the spec:**
 
@@ -554,6 +555,15 @@ requirements; this is how the loader meets them.
      handled the same way. The loader never loops.
 - **Recovery** boots the newest of the two copies whose config is valid and
   at or above the floor.
+- **Handed to the kernel** through Optimal Boot's own request (ID words
+  `0xd4c356a6a6a69520 0x1c01867cea2b2121` after the common magic,
+  layout `protocol::BootSlot`): the booted slot (none, A, B, recovery-1
+  or recovery-2), the reason (good, trial, fallback, resume, both failed,
+  version exhausted, write failed), the version of the state now in the
+  variables (so user space writes the next one) and the slot's tries
+  left. The boot disk's GPT GUID is not repeated: the executable file
+  response already carries it, and the slots share the kernel's ESP. The
+  BIOS stage and single-config volumes answer "none".
 - **Not trusted for security:** a forged state can only pick between
   signed, above-floor slots and the recovery image.
 - **Tests:** host tests work the record layout and every decision by hand,
@@ -571,16 +581,15 @@ requirements; this is how the loader meets them.
   variable store) until ExitBootServices and counts the refusals: slot B
   on trial with A good boots A and leaves the state as it was, and with no
   state at all (no slot ever good) the newer recovery copy boots. A case
-  only counts if the injector reports at least one refused write. Seven
+  only counts if the injector reports at least one refused write. Every
+  case also checks what the conformance kernel was handed (slot, reason,
+  state version, tries left) against values worked out by hand. Nine
   mutants must each be caught by a case.
 
 **Not done yet:**
 
 - A power cut during the state write on a real boot (the torn-write
   property is tested on the host; the failing write is tested on a boot).
-- Handing the booted slot, the reason and the boot disk's GPT GUID to the
-  kernel (a new Optimal-specific request), so user space can mark the slot
-  good or bad.
 - The safe-mode entry, whose boots leave tries, flags and the floor alone.
 - Counting every slot's and recovery copy's config for the SVN floor's
   "highest present" rule (today: this boot's candidates).

@@ -512,6 +512,7 @@ pub fn run() {
     firmware_tables(&mut t, &c);
     efi_memmap(&mut t, &c);
     entropy(&mut t, &c);
+    boot_slot(&mut t, &c);
     timing(&mut t, &c);
     tpm_log(&mut t, &c);
     strict_state(&mut t, &c, es, &tables);
@@ -1709,6 +1710,70 @@ fn entropy(t: &mut T, c: &Ctx) {
         "entropy",
         distinct && (400..=624).contains(&ones),
         "values not distinct ({distinct}) or biased ({ones} ones of 1024)"
+    );
+}
+
+/// Optimal Boot's own boot slot request (DESIGN.md item 3): required from
+/// Optimal Boot, a skip from any other loader. Values must be in range and
+/// agree with each other; the line it prints is what slots-case.sh
+/// compares with the loader's own Slot line on each boot.
+fn boot_slot(t: &mut T, c: &Ctx) {
+    let r = if c.ours {
+        c.need(t, "boot-slot", &req::BOOT_SLOT, 5)
+    } else {
+        c.want(
+            t,
+            "boot-slot",
+            &req::BOOT_SLOT,
+            5,
+            "an Optimal Boot request",
+        )
+    };
+    let Some(r) = r else {
+        return;
+    };
+    let (rev, slot, reason, version, tries) = (
+        rd64(r),
+        rd64(r + 8),
+        rd64(r + 16),
+        rd64(r + 24),
+        rd64(r + 32),
+    );
+    let slot_name = match slot {
+        lp::BOOT_SLOT_NONE => "none",
+        lp::BOOT_SLOT_A => "A",
+        lp::BOOT_SLOT_B => "B",
+        lp::BOOT_SLOT_RECOVERY_1 => "recovery-1",
+        lp::BOOT_SLOT_RECOVERY_2 => "recovery-2",
+        _ => "?",
+    };
+    let reason_name = match reason {
+        lp::BOOT_REASON_NONE => "none",
+        lp::BOOT_REASON_GOOD => "good",
+        lp::BOOT_REASON_TRIAL => "trial",
+        lp::BOOT_REASON_FALLBACK => "fallback",
+        lp::BOOT_REASON_RESUME => "resume",
+        lp::BOOT_REASON_BOTH_FAILED => "both-failed",
+        lp::BOOT_REASON_VERSION_EXHAUSTED => "version-exhausted",
+        lp::BOOT_REASON_WRITE_FAILED => "write-failed",
+        _ => "?",
+    };
+    println!(
+        "OPTIMAL-CONFORMANCE: boot slot {slot_name} reason {reason_name} state version {version} tries left {tries}"
+    );
+    let none = slot == lp::BOOT_SLOT_NONE;
+    let counted = slot == lp::BOOT_SLOT_A || slot == lp::BOOT_SLOT_B;
+    check!(
+        t,
+        "boot-slot",
+        rev == 0
+            && slot_name != "?"
+            && reason_name != "?"
+            && none == (reason == lp::BOOT_REASON_NONE)
+            && (!none || version == 0)
+            && (counted || tries == 0)
+            && tries <= 3,
+        "revision {rev}, slot {slot}, reason {reason}, state version {version}, tries left {tries}: out of range or inconsistent"
     );
 }
 

@@ -53,6 +53,9 @@ pub enum Feature {
     TscFrequency,
     FlantermFbInitParams,
     Entropy,
+    /// Optimal Boot's own request, not part of the Limine spec: which A/B
+    /// slot booted and why (`BootSlot`).
+    OptimalBootSlot,
 }
 
 pub const FEATURES: &[(Feature, [u64; 2])] = &[
@@ -130,6 +133,12 @@ pub const FEATURES: &[(Feature, [u64; 2])] = &[
         [0x3259399fe7c5f126, 0xe01c1c8c5db9d1a9],
     ),
     (Feature::Entropy, [0x65ea80255d5682c5, 0x9117240723f493eb]),
+    // Random words picked for Optimal Boot (DESIGN.md item 3); other
+    // loaders leave the request unanswered.
+    (
+        Feature::OptimalBootSlot,
+        [0xd4c356a6a6a69520, 0x1c01867cea2b2121],
+    ),
 ];
 
 pub fn feature_for_id(id: [u64; 2]) -> Option<Feature> {
@@ -177,6 +186,63 @@ pub const MAX_ENTROPY_VALUES: u64 = 4096;
 
 /// Where the executable must live: the top 2 GiB of the address space.
 pub const KERNEL_BASE_MIN: u64 = 0xffff_ffff_8000_0000;
+
+// ---- Optimal Boot's boot slot response (DESIGN.md item 3) ----
+//
+// Response revision 0, five u64 words: revision, slot, reason, state
+// version, tries left. The boot disk's GPT GUID is not repeated here: the
+// executable file response carries it (`File::gpt_disk_uuid`), and the
+// slots live on the same ESP as the kernel.
+
+/// No boot counting: a single-config volume, or the BIOS stage.
+pub const BOOT_SLOT_NONE: u64 = 0;
+pub const BOOT_SLOT_A: u64 = 1;
+pub const BOOT_SLOT_B: u64 = 2;
+/// The recovery image, from `/EFI/optimal/recovery-1`.
+pub const BOOT_SLOT_RECOVERY_1: u64 = 3;
+/// The recovery image, from `/EFI/optimal/recovery-2`.
+pub const BOOT_SLOT_RECOVERY_2: u64 = 4;
+
+/// Goes with BOOT_SLOT_NONE and nothing else.
+pub const BOOT_REASON_NONE: u64 = 0;
+/// The slot is marked good.
+pub const BOOT_REASON_GOOD: u64 = 1;
+/// The slot is on trial; this boot used one try.
+pub const BOOT_REASON_TRIAL: u64 = 2;
+/// The active slot was bad or out of tries, so the other one booted.
+pub const BOOT_REASON_FALLBACK: u64 = 3;
+/// Resuming the hibernation image that slot made.
+pub const BOOT_REASON_RESUME: u64 = 4;
+/// Both slots bad or out of tries: recovery.
+pub const BOOT_REASON_BOTH_FAILED: u64 = 5;
+/// The state version is at its maximum, handled as a failed write.
+pub const BOOT_REASON_VERSION_EXHAUSTED: u64 = 6;
+/// The state could not be written: the last good slot, or recovery.
+pub const BOOT_REASON_WRITE_FAILED: u64 = 7;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootSlot {
+    pub revision: u64,
+    pub slot: u64,
+    pub reason: u64,
+    /// Version of the loader state now in the variables (the one this boot
+    /// wrote, or the one it read when it wrote nothing); 0 with none.
+    pub state_version: u64,
+    /// The booted slot's tries left after this boot; 0 for recovery and
+    /// with no boot counting.
+    pub tries_left: u64,
+}
+
+impl BootSlot {
+    pub const NONE: BootSlot = BootSlot {
+        revision: 0,
+        slot: BOOT_SLOT_NONE,
+        reason: BOOT_REASON_NONE,
+        state_version: 0,
+        tries_left: 0,
+    };
+}
 
 // ---- Response layouts (all `repr(C)`, exactly as in the spec) ----
 
@@ -325,6 +391,8 @@ mod tests {
         assert_eq!(offset_of!(VideoMode, bpp), 24);
         assert_eq!(size_of::<VideoMode>(), 40);
         assert_eq!(size_of::<RequestHeader>(), 48);
+        assert_eq!(offset_of!(BootSlot, tries_left), 32);
+        assert_eq!(size_of::<BootSlot>(), 40);
     }
 
     #[test]

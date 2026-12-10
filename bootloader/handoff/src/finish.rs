@@ -62,6 +62,8 @@ pub struct Input<'a> {
     pub t_init: u64,
     pub kaslr: bool,
     pub resolution: Option<(u32, u32)>,
+    /// Optimal Boot's boot slot response (`lp::BootSlot`).
+    pub boot_slot: lp::BootSlot,
     pub cmdline: &'a str,
     pub kernel_path: &'a str,
     pub kernel: File,
@@ -138,6 +140,7 @@ pub fn finish<F: Firmware>(fw: &mut F, input: Input) -> Result<Infallible, Strin
         t_init,
         kaslr: cfg_kaslr,
         resolution,
+        boot_slot,
         cmdline: entry_cmdline,
         kernel_path,
         kernel: kfile,
@@ -861,6 +864,14 @@ pub fn finish<F: Firmware>(fw: &mut F, input: Input) -> Result<Infallible, Strin
         }
         let p = put_words(&mut arena, &[0, n, if n == 0 { 0 } else { hh(a) }]);
         respond(Feature::Entropy, p);
+    }
+    if wants(Feature::OptimalBootSlot) {
+        let b = boot_slot;
+        let p = put_words(
+            &mut arena,
+            &[b.revision, b.slot, b.reason, b.state_version, b.tries_left],
+        );
+        respond(Feature::OptimalBootSlot, p);
     }
     if let (true, Some(hz)) = (wants(Feature::BootloaderPerformance), tsc_hz) {
         let us = |t: u64| (t as u128 * 1_000_000 / hz as u128) as u64;
