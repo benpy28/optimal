@@ -12,6 +12,7 @@ use optimal_boot_core::crc32::Crc32;
 use optimal_boot_core::disk::{BlockDevice, Window};
 use optimal_boot_core::fat::{Fat, FatError, FileRef};
 use optimal_boot_core::part::{self, Mbr};
+use optimal_boot_core::protocol as lp;
 use optimal_boot_core::rng::Drbg;
 use optimal_boot_core::{config, sig, svn};
 use optimal_boot_handoff::finish::{File, Input, Media, Module, finish};
@@ -332,6 +333,8 @@ pub fn run(drive: u8, self_check: Result<(), &'static str>, t_init: u64) -> ! {
         t_init,
         kaslr: cfg.kaslr,
         resolution: cfg.resolution,
+        // The BIOS stage has no A/B slots (no variable store to count in).
+        boot_slot: lp::BootSlot::NONE,
         cmdline: entry.cmdline,
         kernel_path: kref.path,
         kernel: File {

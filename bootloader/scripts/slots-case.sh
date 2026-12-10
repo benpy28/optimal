@@ -78,9 +78,13 @@ boot() {
     grep -a "^Slot:\|^Config:" "$log" | sed 's/^/  /'
 }
 
-# expect <log name> <Slot line prefix> <config dir>
+# expect <log name> <Slot line prefix> <config dir> <boot slot response>
+# The last is what the kernel was handed (Optimal Boot's boot slot request,
+# as the conformance kernel prints it): slot, reason, state version, tries.
 expect() {
-    grep -aqF "Slot: $2" "$D/$1.log" && grep -aqF "Config: /EFI/optimal/$3/optimal-boot.conf" "$D/$1.log"
+    grep -aqF "Slot: $2" "$D/$1.log" && grep -aqF "Config: /EFI/optimal/$3/optimal-boot.conf" "$D/$1.log" \
+        && { grep -aqxF "OPTIMAL-CONFORMANCE: boot slot $4" <(tr -d '\r' < "$D/$1.log") \
+             || { echo "  kernel was told: $(grep -a 'boot slot' "$D/$1.log" | tr -d '\r')"; echo "  wanted: boot slot $4"; return 1; }; }
 }
 
 # state_is <wanted `get` output, two lines joined with |>
@@ -113,23 +117,29 @@ one() {
     case "$1" in
         no-state)
             boot no-state && expect no-state "A (on trial; tries left A 2 B 3; state version 1)" slot-a \
+                "A reason trial state version 1 tries left 2" \
                 && state_is "OptimalBootState1 1 A 2 3 - -|OptimalBootState2 missing" ;;
         good)
             set_state 1 9 A 3 3 g - && boot good && expect good "A (marked good;" slot-a \
+                "A reason good state version 9 tries left 3" \
                 && state_is "OptimalBootState1 9 A 3 3 g -|OptimalBootState2 missing" ;;
         trial-fallback)
             set_state 1 4 B 3 3 g - || return 1
             for i in 1 2 3; do
-                boot "trial-$i" && expect "trial-$i" "B (on trial; tries left A 3 B $((3 - i));" slot-b || return 1
+                boot "trial-$i" && expect "trial-$i" "B (on trial; tries left A 3 B $((3 - i));" slot-b \
+                "B reason trial state version $((4 + i)) tries left $((3 - i))" || return 1
             done
             boot trial-4 && expect trial-4 "A (the active slot was bad or out of tries;" slot-a \
+                "A reason fallback state version 8 tries left 3" \
                 && state_is "OptimalBootState1 8 A 3 0 g -|OptimalBootState2 7 B 3 0 g -" ;;
         bad-flag)
             set_state 1 4 B 3 3 g gb && boot bad-flag && expect bad-flag "A (the active slot was bad or out of tries;" slot-a \
+                "A reason fallback state version 5 tries left 3" \
                 && state_is "OptimalBootState1 4 B 3 3 g gb|OptimalBootState2 5 A 3 3 g gb" ;;
         both-failed)
             set_state 1 4 A 3 3 gb gb && boot both-failed \
                 && expect both-failed "recovery (both slots are bad or out of tries)" recovery-2 \
+                "recovery-2 reason both-failed state version 4 tries left 0" \
                 && grep -aq "^SVN: loader [0-9]*, config 3, floor 3 " "$D/both-failed.log" \
                 && state_is "OptimalBootState1 4 A 3 3 gb gb|OptimalBootState2 missing" ;;
         recovery-torn)
@@ -137,22 +147,27 @@ one() {
             mcopy -o -i "$D/case.img@@1M" "$D/torn.conf" ::EFI/optimal/recovery-2/optimal-boot.conf
             set_state 1 4 A 0 0 - - && boot recovery-torn \
                 && expect recovery-torn "recovery (both slots are bad or out of tries)" recovery-1 \
+                "recovery-1 reason both-failed state version 4 tries left 0" \
                 && grep -aq "^SVN: loader [0-9]*, config 2, floor 2 " "$D/recovery-torn.log" ;;
         torn-second)
             set_state 1 6 A 3 3 - - && $ST raw "$D/vars.fd" "$D/vars.fd" 2 "4f505442535430310700" \
                 && boot torn-second && expect torn-second "A (on trial; tries left A 2 B 3; state version 7)" slot-a \
+                "A reason trial state version 7 tries left 2" \
                 && state_is "OptimalBootState1 6 A 3 3 - -|OptimalBootState2 7 A 2 3 - -" ;;
         newer-second)
             set_state 1 6 A 3 3 g - && set_state 2 7 B 3 1 g - \
                 && boot newer-second && expect newer-second "B (on trial; tries left A 3 B 0; state version 8)" slot-b \
+                "B reason trial state version 8 tries left 0" \
                 && state_is "OptimalBootState1 8 B 3 0 g -|OptimalBootState2 7 B 3 1 g -" ;;
         write-fails)
             set_state 1 4 B 2 3 g - && refuse_writes && boot write-fails && refused write-fails \
                 && expect write-fails "A (the state write failed; tries left A 2 B 3; state version 4)" slot-a \
+                "A reason write-failed state version 4 tries left 2" \
                 && state_is "OptimalBootState1 4 B 2 3 g -|OptimalBootState2 missing" ;;
         write-fails-new)
             refuse_writes && boot write-fails-new && refused write-fails-new \
                 && expect write-fails-new "recovery (the state write failed)" recovery-2 \
+                "recovery-2 reason write-failed state version 0 tries left 0" \
                 && state_is "OptimalBootState1 missing|OptimalBootState2 missing" ;;
         *) echo "unknown case $1"; return 2 ;;
     esac
@@ -176,6 +191,8 @@ if [[ " $cases " == *" mutants "* ]]; then
       "bad-ignored#$C#s/!self\.bad\[i\] && //#bad-flag"
       "no-recovery-pick#loader/src/boot.rs#s/if best\.is_none_or\(\|b\| c\.svn > b\.3\)/if best.is_none()/#both-failed"
       "write-fail-ignored#$L#s/let t = bootstate::on_write_failed\(&state\);/let t = d.target;/#write-fails"
+      "slot-copy-ignored#loader/src/boot.rs#s/\(chosen\.booted\)\(&chosen, dir_index\)/(chosen.booted)(&chosen, 0)/#both-failed"
+      "slot-written-ignored#$C#s/let now = written\.unwrap_or\(\*old\);/let now = *old;/#no-state"
       "first-wins#$C#s/\(Some\(a\), Some\(b\)\) if b\.version > a\.version => \(b, Var::First\),//#newer-second"
     )
     backup=$(mktemp -d)

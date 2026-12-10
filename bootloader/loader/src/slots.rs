@@ -12,6 +12,7 @@ use crate::efi::{self, Guid, ucs2};
 use crate::fs::Volume;
 use crate::println;
 use optimal_boot_core::bootstate::{self, Decision, Slot, State, Target, Var, Why};
+use optimal_boot_core::protocol as lp;
 
 /// Optimal Boot's vendor GUID for its own variables.
 pub const VENDOR_GUID: Guid = Guid(
@@ -43,6 +44,17 @@ pub struct Chosen {
     pub dirs: &'static [&'static str],
     /// For the console and the PCR 8 entry description.
     pub label: &'static str,
+    /// What the kernel is told, given the index in `dirs` of the config
+    /// that booted (only the recovery copies have more than one).
+    pub booted: fn(&Chosen, usize) -> lp::BootSlot,
+    decided: Option<(State, Target, Option<Why>, Option<State>)>,
+}
+
+fn booted(c: &Chosen, dir_index: usize) -> lp::BootSlot {
+    match c.decided {
+        None => lp::BootSlot::NONE,
+        Some((old, t, why, written)) => bootstate::booted(&old, t, why, written, dir_index),
+    }
 }
 
 fn var_name(v: Var) -> &'static [u16; 18] {
@@ -95,6 +107,8 @@ pub fn choose(vol: &Volume) -> Chosen {
         return Chosen {
             dirs: &LEGACY,
             label: "single config, no boot counting",
+            booted,
+            decided: None,
         };
     }
     let mut first = [0u8; bootstate::LEN];
@@ -103,33 +117,30 @@ pub fn choose(vol: &Volume) -> Chosen {
     let s = read_var(Var::Second, &mut second);
     let (state, next) = bootstate::current(f.then_some(&first[..]), s.then_some(&second[..]));
     let d = bootstate::decide(&state);
-    let target = match d {
+    let decided = match d {
         Decision { write: Some(w), .. } if !write_var(next, &w.encode()) => {
             let t = bootstate::on_write_failed(&state);
             println!(
                 "Slot: WARNING: the loader state could not be written; booting the last good slot, never one on trial"
             );
             report(&state, t, None);
-            t
+            (state, t, None, None)
         }
         _ => {
             report(&state, d.target, Some((d.why, d.write)));
-            d.target
+            (state, d.target, Some(d.why), d.write)
         }
     };
-    match target {
-        Target::Slot(Slot::A) => Chosen {
-            dirs: &SLOT_A,
-            label: "slot A",
-        },
-        Target::Slot(Slot::B) => Chosen {
-            dirs: &SLOT_B,
-            label: "slot B",
-        },
-        Target::Recovery => Chosen {
-            dirs: &RECOVERY_DIRS,
-            label: "recovery",
-        },
+    let (dirs, label): (&'static [&'static str], _) = match decided.1 {
+        Target::Slot(Slot::A) => (&SLOT_A, "slot A"),
+        Target::Slot(Slot::B) => (&SLOT_B, "slot B"),
+        Target::Recovery => (&RECOVERY_DIRS, "recovery"),
+    };
+    Chosen {
+        dirs,
+        label,
+        booted,
+        decided: Some(decided),
     }
 }
 

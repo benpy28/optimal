@@ -455,14 +455,14 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
     // before any config is read.
     let chosen = slots::choose(&vol);
     // One directory, or the two recovery copies: the newest valid config.
-    let mut best: Option<(&'static str, &'static [u8], usize, u64)> = None;
+    let mut best: Option<(&'static str, &'static [u8], usize, u64, usize)> = None;
     let mut first_err: Option<String> = None;
-    for &dir in chosen.dirs {
+    for (dir_index, &dir) in chosen.dirs.iter().enumerate() {
         match read_signed_config(&vol, dir) {
             Ok((bytes, key)) => match config::parse(bytes) {
                 Ok(c) => {
                     if best.is_none_or(|b| c.svn > b.3) {
-                        best = Some((dir, bytes, key, c.svn));
+                        best = Some((dir, bytes, key, c.svn, dir_index));
                     }
                 }
                 Err(e) => {
@@ -478,9 +478,10 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
             }
         }
     }
-    let Some((cfg_dir, cfg_bytes, key_index, _)) = best else {
+    let Some((cfg_dir, cfg_bytes, key_index, _, dir_index)) = best else {
         fail!("{}", first_err.unwrap_or_default());
     };
+    let boot_slot = (chosen.booted)(&chosen, dir_index);
     let cfg_path = format!("{cfg_dir}/optimal-boot.conf");
     let key_id = sig::key_id(&TRUSTED_KEYS[key_index]);
     println!(
@@ -650,6 +651,7 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
         t_init,
         kaslr: cfg.kaslr,
         resolution: cfg.resolution,
+        boot_slot,
         cmdline: entry.cmdline,
         kernel_path: kref.path,
         kernel: File {

@@ -35,6 +35,8 @@
 //! Every reserved byte must be zero and every field in range, or the record
 //! is invalid: a later format gets a new magic.
 
+use crate::protocol as lp;
+
 pub const LEN: usize = 256;
 pub const MAGIC: &[u8; 8] = b"OPTBST01";
 /// Boot attempts a slot gets before the loader gives up on it.
@@ -323,6 +325,47 @@ pub fn on_write_failed(s: &State) -> Target {
         }
     }
     Target::Recovery
+}
+
+/// What the kernel is told about this boot (`protocol::BootSlot`): the
+/// target, why (None: the state write failed), the state now in the
+/// variables (`written`, or `old` when nothing was written) and, for
+/// recovery, which copy booted (0 = recovery-1, 1 = recovery-2).
+pub fn booted(
+    old: &State,
+    target: Target,
+    why: Option<Why>,
+    written: Option<State>,
+    recovery_copy: usize,
+) -> lp::BootSlot {
+    let now = written.unwrap_or(*old);
+    let reason = match why {
+        None => lp::BOOT_REASON_WRITE_FAILED,
+        Some(Why::Good) => lp::BOOT_REASON_GOOD,
+        Some(Why::Trial) => lp::BOOT_REASON_TRIAL,
+        Some(Why::Fallback) => lp::BOOT_REASON_FALLBACK,
+        Some(Why::Resume) => lp::BOOT_REASON_RESUME,
+        Some(Why::BothFailed) => lp::BOOT_REASON_BOTH_FAILED,
+        Some(Why::VersionExhausted) => lp::BOOT_REASON_VERSION_EXHAUSTED,
+    };
+    let (slot, tries_left) = match target {
+        Target::Slot(s) => (
+            match s {
+                Slot::A => lp::BOOT_SLOT_A,
+                Slot::B => lp::BOOT_SLOT_B,
+            },
+            now.tries[s.index()] as u64,
+        ),
+        Target::Recovery if recovery_copy == 0 => (lp::BOOT_SLOT_RECOVERY_1, 0),
+        Target::Recovery => (lp::BOOT_SLOT_RECOVERY_2, 0),
+    };
+    lp::BootSlot {
+        revision: 0,
+        slot,
+        reason,
+        state_version: now.version,
+        tries_left,
+    }
 }
 
 /// CRC-32C (Castagnoli, reflected polynomial 0x82F63B78), bitwise.
@@ -720,6 +763,86 @@ mod tests {
             };
             let (got, _) = current(Some(&old.encode()), second);
             assert!(got == old || got == new, "{got:?}");
+        });
+    }
+
+    /// What the kernel is told, worked by hand from the Slot line each
+    /// boot prints (slots-case.sh checks the same pairs on real boots).
+    #[test]
+    fn booted_hand_worked() {
+        let bs = |slot, reason, state_version, tries_left| lp::BootSlot {
+            revision: 0,
+            slot,
+            reason,
+            state_version,
+            tries_left,
+        };
+        // B on trial, A good, version 4: one try used, version 5 written.
+        let old = st(Slot::B, [3, 3], [true, false], [false, false]);
+        let d = decide(&State { version: 4, ..old });
+        assert_eq!(d.why, Why::Trial);
+        let b = booted(
+            &State { version: 4, ..old },
+            d.target,
+            Some(d.why),
+            d.write,
+            0,
+        );
+        assert_eq!(b, bs(lp::BOOT_SLOT_B, lp::BOOT_REASON_TRIAL, 5, 2));
+        // The same with the write refused: A, the old version and A's tries.
+        let t = on_write_failed(&State { version: 4, ..old });
+        let b = booted(&State { version: 4, ..old }, t, None, None, 0);
+        assert_eq!(b, bs(lp::BOOT_SLOT_A, lp::BOOT_REASON_WRITE_FAILED, 4, 3));
+        // A good: nothing written, version 7 stays.
+        let good = st(Slot::A, [3, 3], [true, false], [false, false]);
+        let d = decide(&good);
+        let b = booted(&good, d.target, Some(d.why), d.write, 0);
+        assert_eq!(b, bs(lp::BOOT_SLOT_A, lp::BOOT_REASON_GOOD, 7, 3));
+        // Both bad: recovery, the copy picked by the loader, no tries.
+        let both = st(Slot::A, [3, 3], [true, true], [true, true]);
+        let d = decide(&both);
+        assert_eq!(d.target, Target::Recovery);
+        let r1 = booted(&both, d.target, Some(d.why), d.write, 0);
+        let r2 = booted(&both, d.target, Some(d.why), d.write, 1);
+        assert_eq!(
+            r1,
+            bs(lp::BOOT_SLOT_RECOVERY_1, lp::BOOT_REASON_BOTH_FAILED, 7, 0)
+        );
+        assert_eq!(
+            r2,
+            bs(lp::BOOT_SLOT_RECOVERY_2, lp::BOOT_REASON_BOTH_FAILED, 7, 0)
+        );
+        // B out of tries, A good: back on A, version 8, A's tries.
+        let out = st(Slot::B, [3, 0], [true, false], [false, false]);
+        let d = decide(&out);
+        assert_eq!(d.why, Why::Fallback);
+        let b = booted(&out, d.target, Some(d.why), d.write, 0);
+        assert_eq!(b, bs(lp::BOOT_SLOT_A, lp::BOOT_REASON_FALLBACK, 8, 3));
+    }
+
+    /// Every decision gives a response the conformance kernel accepts:
+    /// slot and reason in range, NONE never used, recovery with 0 tries.
+    #[test]
+    fn booted_always_in_range() {
+        fuzzkit::run("bootstate-booted", 0xb007, |r| {
+            let s = random_state(r);
+            let d = decide(&s);
+            let copy = r.below(2) as usize;
+            for b in [
+                booted(&s, d.target, Some(d.why), d.write, copy),
+                booted(&s, on_write_failed(&s), None, None, copy),
+            ] {
+                assert!(
+                    (lp::BOOT_SLOT_A..=lp::BOOT_SLOT_RECOVERY_2).contains(&b.slot),
+                    "{b:?}"
+                );
+                assert!(
+                    (lp::BOOT_REASON_GOOD..=lp::BOOT_REASON_WRITE_FAILED).contains(&b.reason),
+                    "{b:?}"
+                );
+                assert!(b.slot <= lp::BOOT_SLOT_B || b.tries_left == 0, "{b:?}");
+                assert!(b.tries_left <= 3 && b.state_version >= s.version, "{b:?}");
+            }
         });
     }
 }
