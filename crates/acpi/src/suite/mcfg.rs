@@ -128,7 +128,10 @@ fn bad_entries_refuse_all_256_buses_of_their_base() {
     ]))
     .unwrap();
     assert_eq!(
-        m.entries.iter().map(|e| (e.base, e.segment)).collect::<Vec<_>>(),
+        m.entries
+            .iter()
+            .map(|e| (e.base, e.segment))
+            .collect::<Vec<_>>(),
         vec![(0x8000_0000, 0), (0x8100_0000, 1), (0x7ff0_0000, 2)]
     );
     assert_eq!(
@@ -203,7 +206,10 @@ fn model_refuses(entries: &[(u64, u16, u8, u8)], addr: u64) -> bool {
             && end <= u64::MAX as u128
             && !usable.iter().any(|&(os, ob, a, b)| {
                 // Same buses in one segment, or any shared byte.
-                let (lo, hi) = (ob as u128 + a as u128 * BUS_BYTES as u128, ob as u128 + (b as u128 + 1) * BUS_BYTES as u128);
+                let (lo, hi) = (
+                    ob as u128 + a as u128 * BUS_BYTES as u128,
+                    ob as u128 + (b as u128 + 1) * BUS_BYTES as u128,
+                );
                 let mine = base as u128 + s as u128 * BUS_BYTES as u128;
                 (os == seg && a <= e && s <= b) || (lo < end && mine < hi)
             });
