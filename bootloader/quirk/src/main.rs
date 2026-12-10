@@ -26,6 +26,15 @@
 //! `acpi_edit`), for testing what an OS makes of them; they are applied in
 //! the same hook and reported in the same lines.
 //!
+//! `setvar-fail` is a firmware fault rather than sloppiness: from the
+//! moment the next loader starts, every SetVariable call on Optimal Boot's
+//! vendor GUID returns EFI_OUT_OF_RESOURCES, as on a machine whose variable
+//! store is full. Other GUIDs pass through, so the firmware's own variables
+//! still work. The hook counts the refusals; the quirk counts as applied
+//! only if at least one write was refused before ExitBootServices, where
+//! the real SetVariable is put back (the OS may call it at runtime, after
+//! our image's memory is gone).
+//!
 //! Never shipped: it exists only to test loaders and the kernel.
 
 #![no_std]
@@ -99,9 +108,12 @@ enum Quirk {
     /// and adds a segment 1 entry aliasing segment 0's ECAM. Needs an MCFG
     /// with exactly one entry, segment 0 buses 0-255 (QEMU q35).
     AcpiMcfgSplit,
+    /// SetVariable on Optimal Boot's vendor GUID fails with
+    /// EFI_OUT_OF_RESOURCES until ExitBootServices.
+    SetvarFail,
 }
 
-const ALL: [(Quirk, &str); 17] = [
+const ALL: [(Quirk, &str); 18] = [
     (Quirk::Pic, "pic"),
     (Quirk::Ioapic, "ioapic"),
     (Quirk::Lapic, "lapic"),
@@ -119,7 +131,19 @@ const ALL: [(Quirk, &str); 17] = [
     (Quirk::AcpiRsdpChecksum, "acpi-rsdp-checksum"),
     (Quirk::AcpiMcfgMissing, "acpi-mcfg-missing"),
     (Quirk::AcpiMcfgSplit, "acpi-mcfg-split"),
+    (Quirk::SetvarFail, "setvar-fail"),
 ];
+
+/// Optimal Boot's vendor GUID (`loader/src/slots.rs`).
+const OPTIMAL_GUID: efi::Guid = efi::Guid(
+    0x3cca6d73,
+    0xd5eb,
+    0x4d0b,
+    [0xbc, 0xf8, 0xd3, 0xa3, 0xab, 0x40, 0x3d, 0x90],
+);
+
+type SetVariable =
+    extern "efiapi" fn(*const u16, *const efi::Guid, u32, usize, *const c_void) -> Status;
 
 fn bit(q: Quirk) -> u32 {
     1 << q as u8
@@ -357,6 +381,13 @@ struct State {
     acpi_want: acpi_edit::Want,
     acpi_plan: acpi_edit::Plan,
     applied: bool,
+    /// The runtime services table, the firmware's SetVariable and the
+    /// table's CRC before we changed it (set only with `setvar-fail`).
+    rt: *mut efi::RuntimeServices,
+    real_setvar: Option<SetVariable>,
+    real_rt_crc: u32,
+    /// SetVariable calls refused so far.
+    setvar_refused: u32,
 }
 
 type Status = efi::Status;
@@ -406,6 +437,10 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
         mcfg_base: 0,
     },
     applied: false,
+    rt: ptr::null_mut(),
+    real_setvar: None,
+    real_rt_crc: 0,
+    setvar_refused: 0,
 }));
 
 fn state() -> &'static mut State {
@@ -420,11 +455,48 @@ extern "efiapi" fn hooked_exit_boot_services(image: efi::Handle, key: usize) -> 
         return efi::LOAD_ERROR;
     };
     let s = real(image, key);
+    if s == efi::SUCCESS {
+        unhook_setvar(st);
+    }
     if s == efi::SUCCESS && !st.applied {
         st.applied = true;
         apply(st);
     }
     s
+}
+
+extern "efiapi" fn hooked_set_variable(
+    name: *const u16,
+    guid: *const efi::Guid,
+    attrs: u32,
+    size: usize,
+    data: *const c_void,
+) -> Status {
+    let st = state();
+    let Some(real) = st.real_setvar else {
+        return efi::DEVICE_ERROR;
+    };
+    // SAFETY: a caller passing a null GUID gets the firmware's own answer;
+    // otherwise the GUID is readable for the call, as the spec requires.
+    if !guid.is_null() && unsafe { *guid } == OPTIMAL_GUID {
+        st.setvar_refused += 1;
+        return efi::OUT_OF_RESOURCES;
+    }
+    real(name, guid, attrs, size, data)
+}
+
+/// Puts the firmware's SetVariable and the table's CRC back. The old CRC is
+/// right again because every other field is as it was. No boot service is
+/// needed, so this works after ExitBootServices.
+fn unhook_setvar(st: &mut State) {
+    if let Some(real) = st.real_setvar.take() {
+        // SAFETY: `rt` is the firmware's runtime services table, in runtime
+        // memory that stays mapped and writable through the handoff.
+        unsafe {
+            (*st.rt).set_variable = real;
+            (*st.rt).hdr.crc32 = st.real_rt_crc;
+        }
+    }
 }
 
 /// Dirties the hardware. Runs after the real ExitBootServices, with
@@ -563,6 +635,7 @@ fn apply(st: &State) {
     ] {
         ok[q as usize] = has(q) && done;
     }
+    ok[Quirk::SetvarFail as usize] = has(Quirk::SetvarFail) && st.setvar_refused > 0;
 
     let _ = write!(out, "\r\nOPTIMAL-QUIRK: applied:");
     for (q, n) in ALL {
@@ -576,8 +649,17 @@ fn apply(st: &State) {
             let _ = write!(out, " {n}");
         }
     }
-    let hardware = ALL.iter().any(|(q, n)| has(*q) && !n.starts_with("acpi-"));
+    let hardware = ALL
+        .iter()
+        .any(|(q, n)| has(*q) && !n.starts_with("acpi-") && *q != Quirk::SetvarFail);
     let _ = write!(out, "\r\n");
+    if has(Quirk::SetvarFail) {
+        let _ = write!(
+            out,
+            "OPTIMAL-QUIRK: detail: {} SetVariable calls refused\r\n",
+            st.setvar_refused
+        );
+    }
     if hardware {
         let _ = write!(
             out,
@@ -887,6 +969,23 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> St
     );
     bs.hdr.crc32 = crc;
 
+    if has(Quirk::SetvarFail) {
+        // SAFETY: the firmware's runtime services table, which outlives us.
+        let rt = unsafe { &mut *st.runtime_services };
+        s.rt = rt;
+        s.real_rt_crc = rt.hdr.crc32;
+        s.real_setvar = Some(rt.set_variable);
+        rt.set_variable = hooked_set_variable;
+        rt.hdr.crc32 = 0;
+        let mut crc = 0u32;
+        (bs.calculate_crc32)(
+            rt as *const efi::RuntimeServices as *const c_void,
+            rt.hdr.header_size as usize,
+            &mut crc,
+        );
+        rt.hdr.crc32 = crc;
+    }
+
     let _ = write!(con, "OPTIMAL-QUIRK: will apply:");
     for (q, n) in ALL {
         if has(q) {
@@ -907,6 +1006,7 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> St
         &mut crc,
     );
     bs.hdr.crc32 = crc;
+    unhook_setvar(s);
     let _ = writeln!(con, "OPTIMAL-QUIRK: the next loader returned {s_start:#x}");
     s_start
 }
