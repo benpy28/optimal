@@ -100,10 +100,6 @@ pub struct Acpi {
     pub hpet: Option<Hpet>,
     pub fadt: Option<Fadt>,
     /// The first MCFG (PCI Express configuration space).
-    #[cfg_attr(
-        not(feature = "ktest"),
-        expect(dead_code, reason = "first user outside tests is PCI")
-    )]
     pub mcfg: Option<Mcfg>,
     /// Physical ranges that may be PCI configuration space, from every MCFG
     /// listed: refused for every read after the MCFG was read.
