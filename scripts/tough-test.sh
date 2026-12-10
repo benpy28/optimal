@@ -534,7 +534,7 @@ ACPI_CASES=(
     "acpi-madt-junk|4|${X}.*; 2 CPUs \(0 off, 0 hot-add, 0 x2APIC\), 1 I/O APIC, 5 overrides, 0 LAPIC NMI, .*; 2 warnings\$ && ${W}MADT: 2 entries skipped \(short, duplicate or invalid\)\$ && ${W}MADT entry list truncated\$"
     "acpi-hpet-misaligned|2|${X}.*, HPET none, .*; 1 warnings\$ && ${W}HPET table unusable: BadField\$"
     "acpi-dsdt-clash|2|${X}.* DSDT\]; .*; 1 warnings\$ && ${W}FADT DSDT and X_DSDT disagree; using X_DSDT\$"
-    "acpi-dsdt-in-ecam|2|${X}[0-9]+ tables \[FACP APIC HPET MCFG WAET( BGRT)?\]; .*; 1 warnings\$ && ${W}DSDT at 0x[0-9a-f]+ is in PCI configuration space \(MCFG\); refused\$"
+    "acpi-dsdt-in-ecam|2|${X}[0-9]+ tables \[FACP APIC HPET MCFG WAET( BGRT)? DSDT\]; .*; 1 warnings\$ && ${W}DSDT at 0x[0-9a-f]+ is in PCI configuration space \(MCFG\); refused\$"
 )
 # Everything at once, two ways (the RSDT fallback and the DSDT edit each
 # have two words that would hide each other).
@@ -706,6 +706,20 @@ scenario "pci-topology" "$PCI_TOPO_EXPECT" "$ISO" bios q35 512M 2 30 kvm -- "${P
 has_uefi && scenario "pci-topology-uefi" "$PCI_TOPO_EXPECT" "$ISO" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
 # No MCFG (the pc machine): the legacy ports, with its 6 default functions.
 scenario "pci-pc-legacy-ports" "boot:^acpi: .*; 0 warnings\$ && ^pci: legacy ports \(no usable MCFG\), segment 0 buses 0-255; 6 functions, 0 bridges; 0 warnings\$" "$ISO" bios pc 512M 2 30 kvm
+# MCFG quirks from the firmware-quirk injector (step 1c4a2), on the same
+# topology. With the MCFG taken out of both root tables, q35 must fall back
+# to the legacy ports and still find all 18 functions (the scan reads only
+# the first 256 bytes). With segment 0's range split in two out of order
+# (buses 128-255, then 0-127) plus a segment 1 entry aliasing segment 0's
+# ECAM, the split must be used as one range and the alias refused, or
+# every function would be found twice; bus 129 is reached through the
+# second entry. The ktests check that segment 1 reads as nothing.
+if has_uefi && [ -f "$QUIRK_EFI" ]; then
+    quirk_img pci-mcfg-missing acpi-mcfg-missing
+    scenario "pci-mcfg-missing" "boot:$(quirk_lines acpi-mcfg-missing) && ^acpi: XSDT rev 2, [0-9]+ tables \[FACP APIC HPET WAET( BGRT)? DSDT\]; .*; 0 warnings\$ && ^pci: legacy ports \(no usable MCFG\), segment 0 buses 0-255; 18 functions, 7 bridges; 0 warnings\$ && ^pci 0000:81:00.0 1af4:1041 " "$QDIR/pci-mcfg-missing.img" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
+    quirk_img pci-mcfg-split acpi-mcfg-split
+    scenario "pci-mcfg-split" "boot:$(quirk_lines acpi-mcfg-split) && ^OPTIMAL-QUIRK: detail: MCFG at 0x[0-9a-f]+ replaced by 0x[0-9a-f]+: segment 0 buses 128-255 and 0-127, segment 1 buses 0-255, all at 0x[0-9a-f]+\$ && ^acpi: XSDT rev 2, [0-9]+ tables \[FACP APIC HPET MCFG WAET( BGRT)? DSDT\]; .*; 1 warnings\$ && ^acpi: warning: MCFG: 1 entries unusable \(zero or misaligned base, bad bus range, or overlapping\)\$ && ^pci: ecam, segment 0 buses 128-255 at 0x[0-9a-f]+ \+ 0-127 at 0x[0-9a-f]+; 18 functions, 7 bridges; 0 warnings\$ && ^pci 0000:81:00.0 1af4:1041 " "$QDIR/pci-mcfg-split.img" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
+fi
 
 # ---------------------------------------------------------------------------
 # Every vCPU of a 16-core VM squeezed onto one host core: vCPUs get preempted

@@ -44,6 +44,9 @@ use core::ptr;
 use optimal_boot_core::acpi::{self, Madt, PhysRead};
 use optimal_boot_core::devpath;
 
+/// EfiACPIReclaimMemory (UEFI 2.10, Table 7.10).
+const ACPI_RECLAIM_MEMORY: u32 = 9;
+
 /// One kind of firmware sloppiness. The words are what QUIRKS.TXT holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -87,9 +90,18 @@ enum Quirk {
     /// RSDP extended checksum wrong by one (the first 20 bytes stay
     /// right), so the XSDT address can't be trusted: RSDT fallback.
     AcpiRsdpChecksum,
+    /// The MCFG taken out of the RSDT and XSDT, as on firmware that never
+    /// publishes one: an OS must reach PCI configuration space some other
+    /// way (the legacy ports, on a PC).
+    AcpiMcfgMissing,
+    /// The MCFG replaced by a new one (in ACPI reclaimable memory) that
+    /// splits segment 0's one ECAM range into buses 128-255 then 0-127,
+    /// and adds a segment 1 entry aliasing segment 0's ECAM. Needs an MCFG
+    /// with exactly one entry, segment 0 buses 0-255 (QEMU q35).
+    AcpiMcfgSplit,
 }
 
-const ALL: [(Quirk, &str); 15] = [
+const ALL: [(Quirk, &str); 17] = [
     (Quirk::Pic, "pic"),
     (Quirk::Ioapic, "ioapic"),
     (Quirk::Lapic, "lapic"),
@@ -105,6 +117,8 @@ const ALL: [(Quirk, &str); 15] = [
     (Quirk::AcpiFadtChecksum, "acpi-fadt-checksum"),
     (Quirk::AcpiXsdtSignature, "acpi-xsdt-signature"),
     (Quirk::AcpiRsdpChecksum, "acpi-rsdp-checksum"),
+    (Quirk::AcpiMcfgMissing, "acpi-mcfg-missing"),
+    (Quirk::AcpiMcfgSplit, "acpi-mcfg-split"),
 ];
 
 fn bit(q: Quirk) -> u32 {
@@ -139,6 +153,15 @@ fn parse(text: &[u8]) -> Result<u32, &[u8]> {
     }
     if set & bit(Quirk::AcpiXsdtSignature) != 0 && set & bit(Quirk::AcpiRsdpChecksum) != 0 {
         return Err(b"acpi-xsdt-signature together with acpi-rsdp-checksum");
+    }
+    // Both rewrite the same root table entry. And with no MCFG, nothing
+    // tells an OS that a DSDT pointer into ECAM is in ECAM: that word
+    // tests the MCFG check.
+    if set & bit(Quirk::AcpiMcfgMissing) != 0 && set & bit(Quirk::AcpiMcfgSplit) != 0 {
+        return Err(b"acpi-mcfg-missing together with acpi-mcfg-split");
+    }
+    if set & bit(Quirk::AcpiMcfgMissing) != 0 && set & bit(Quirk::AcpiDsdtInEcam) != 0 {
+        return Err(b"acpi-mcfg-missing together with acpi-dsdt-in-ecam");
     }
     if set == 0 {
         return Err(b"(no quirks listed)");
@@ -362,6 +385,8 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
         fadt_checksum: false,
         xsdt_signature: false,
         rsdp_ext_checksum: false,
+        mcfg_missing: false,
+        mcfg_split: false,
     },
     acpi_plan: acpi_edit::Plan {
         rsdp: 0,
@@ -375,6 +400,10 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
         madt_last: 0,
         dsdt: 0,
         ecam: 0,
+        mcfg: (0, 0),
+        rsdt: 0,
+        mcfg_new: 0,
+        mcfg_base: 0,
     },
     applied: false,
 }));
@@ -529,6 +558,8 @@ fn apply(st: &State) {
         (Quirk::AcpiFadtChecksum, acpi.fadt_checksum),
         (Quirk::AcpiXsdtSignature, acpi.xsdt_signature),
         (Quirk::AcpiRsdpChecksum, acpi.rsdp_ext_checksum),
+        (Quirk::AcpiMcfgMissing, acpi.mcfg_missing),
+        (Quirk::AcpiMcfgSplit, acpi.mcfg_split),
     ] {
         ok[q as usize] = has(q) && done;
     }
@@ -566,6 +597,13 @@ fn apply(st: &State) {
             out,
             "OPTIMAL-QUIRK: detail: MADT at {:#x}: APIC IDs {} and {} of CPU entries 2 and 3 now copy entry 1 and 0xff; last entry (type {}) now length 0\r\n",
             p.madt.0, acpi.apic_ids.0, acpi.apic_ids.1, acpi.last_kind
+        );
+    }
+    if has(Quirk::AcpiMcfgSplit) {
+        let _ = write!(
+            out,
+            "OPTIMAL-QUIRK: detail: MCFG at {:#x} replaced by {:#x}: segment 0 buses 128-255 and 0-127, segment 1 buses 0-255, all at {:#x}\r\n",
+            p.mcfg.0, p.mcfg_new, p.mcfg_base
         );
     }
     if has(Quirk::AcpiDsdtInEcam) {
@@ -743,9 +781,26 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> St
         fadt_checksum: has(Quirk::AcpiFadtChecksum),
         xsdt_signature: has(Quirk::AcpiXsdtSignature),
         rsdp_ext_checksum: has(Quirk::AcpiRsdpChecksum),
+        mcfg_missing: has(Quirk::AcpiMcfgMissing),
+        mcfg_split: has(Quirk::AcpiMcfgSplit),
     };
+    // The new MCFG's page: ACPI reclaimable memory (an OS reads tables
+    // there), below 4 GiB so the RSDT can point at it too.
+    let mut scratch = 0u64;
+    if want.mcfg_split {
+        scratch = 0xffff_f000;
+        if (bs.allocate_pages)(
+            efi::ALLOCATE_MAX_ADDRESS,
+            ACPI_RECLAIM_MEMORY,
+            1,
+            &mut scratch,
+        ) != efi::SUCCESS
+        {
+            fatal!(con, "cannot allocate a page for the new MCFG");
+        }
+    }
     if ALL.iter().any(|(q, n)| has(*q) && n.starts_with("acpi-")) {
-        match acpi_edit::plan(rsdp, want) {
+        match acpi_edit::plan(rsdp, want, scratch) {
             Ok(p) => s.acpi_plan = p,
             Err(why) => fatal!(con, "ACPI quirks asked for, but {why}"),
         }

@@ -47,6 +47,22 @@ impl Ecam {
             .checked_add((u64::from(self.end_bus) + 1) * BUS_BYTES)?;
         Some(Span { start, end })
     }
+
+    /// Can't both be used: the same buses of one segment group, or any
+    /// shared byte of configuration space. An ECAM address decodes exactly
+    /// one function, so two segment groups never share one (an entry
+    /// copied with only its segment changed would make every function
+    /// appear twice). Both entries must have a span.
+    fn clashes(&self, other: &Ecam) -> bool {
+        let same_buses = self.segment == other.segment
+            && self.start_bus <= other.end_bus
+            && other.start_bus <= self.end_bus;
+        let shared = match (self.span(), other.span()) {
+            (Some(a), Some(b)) => a.start < b.end && b.start < a.end,
+            _ => false,
+        };
+        same_buses || shared
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +70,8 @@ pub struct Mcfg {
     pub checksum_ok: bool,
     /// Entries that are usable for PCI: a non-zero, 1 MiB aligned base, a
     /// bus range that isn't reversed and fits the address space, and no
-    /// overlap with an earlier usable entry of the same segment group.
+    /// clash with an earlier usable entry (the same buses of the same
+    /// segment group, or any shared configuration space).
     pub entries: Vec<Ecam>,
     /// Entries that failed one of those checks. Their ranges are still
     /// refused (see [`Mcfg::refused`]) unless the base is zero.
@@ -85,11 +102,7 @@ impl Mcfg {
                 && ecam.base.is_multiple_of(BUS_BYTES)
                 && ecam.start_bus <= ecam.end_bus
                 && ecam.span().is_some()
-                && !m.entries.iter().any(|o| {
-                    o.segment == ecam.segment
-                        && o.start_bus <= ecam.end_bus
-                        && ecam.start_bus <= o.end_bus
-                });
+                && !m.entries.iter().any(|o| o.clashes(&ecam));
             if usable {
                 m.entries.push(ecam);
             } else {
