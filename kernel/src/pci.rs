@@ -241,6 +241,41 @@ fn bdf_name(segment: u16, b: Bdf) -> String {
     alloc::format!("{segment:04x}:{:02x}:{:02x}.{}", b.bus(), b.dev(), b.func())
 }
 
+/// The boot log line for a scan warning on `segment`.
+pub fn warning_line(segment: u16, w: &Warning) -> String {
+    let what = match *w {
+        Warning::BusNumbers { bdf, numbers: n } => alloc::format!(
+            "bridge {} has bus numbers {}/{}/{} (primary/secondary/subordinate) that do not fit where it is; not followed",
+            bdf_name(segment, bdf),
+            n.primary,
+            n.secondary,
+            n.subordinate
+        ),
+        Warning::Unconfigured { bdf } => {
+            alloc::format!(
+                "bridge {} left unconfigured by firmware",
+                bdf_name(segment, bdf)
+            )
+        }
+        Warning::SharedSecondary { first, second, bus } => alloc::format!(
+            "bridges {} and {} both claim bus {bus}; the first keeps it",
+            bdf_name(segment, first),
+            bdf_name(segment, second)
+        ),
+        Warning::Caps { bdf, error } => alloc::format!(
+            "{} capability list cut short: {}",
+            bdf_name(segment, bdf),
+            match error {
+                WalkError::Loop { from, to } => alloc::format!("{from:#x} loops back to {to:#x}"),
+                WalkError::IntoHeader { from, to } =>
+                    alloc::format!("{from:#x} points into the header at {to:#x}"),
+                WalkError::AllOnes { at } => alloc::format!("all ones at {at:#x}"),
+            }
+        ),
+    };
+    alloc::format!("pci: warning: {what}")
+}
+
 pub fn report(p: &Pci) {
     for (e, err) in &p.unmapped {
         crate::println!(
@@ -253,38 +288,7 @@ pub fn report(p: &Pci) {
     }
     for s in &p.segments {
         for w in &s.scan.warnings {
-            let what = match *w {
-                Warning::BusNumbers { bdf, numbers: n } => alloc::format!(
-                    "bridge {} has bus numbers {}/{}/{} (primary/secondary/subordinate) that do not fit where it is; not followed",
-                    bdf_name(s.number, bdf),
-                    n.primary,
-                    n.secondary,
-                    n.subordinate
-                ),
-                Warning::Unconfigured { bdf } => {
-                    alloc::format!(
-                        "bridge {} left unconfigured by firmware",
-                        bdf_name(s.number, bdf)
-                    )
-                }
-                Warning::SharedSecondary { first, second, bus } => alloc::format!(
-                    "bridges {} and {} both claim bus {bus}; the first keeps it",
-                    bdf_name(s.number, first),
-                    bdf_name(s.number, second)
-                ),
-                Warning::Caps { bdf, error } => alloc::format!(
-                    "{} capability list cut short: {}",
-                    bdf_name(s.number, bdf),
-                    match error {
-                        WalkError::Loop { from, to } =>
-                            alloc::format!("{from:#x} loops back to {to:#x}"),
-                        WalkError::IntoHeader { from, to } =>
-                            alloc::format!("{from:#x} points into the header at {to:#x}"),
-                        WalkError::AllOnes { at } => alloc::format!("all ones at {at:#x}"),
-                    }
-                ),
-            };
-            crate::println!("pci: warning: {what}");
+            crate::println!("{}", warning_line(s.number, w));
         }
     }
     for (seg, f) in p.functions() {

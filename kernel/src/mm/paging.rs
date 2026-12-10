@@ -492,7 +492,11 @@ static MMIO_NEXT: IrqSpinLock<u64> = IrqSpinLock::new(0);
 /// Map `pages` pages of device registers starting at page-aligned `phys`,
 /// uncached, read-write, no-execute and global, and return their virtual
 /// address. Mappings are never removed: device registers stay mapped for
-/// the kernel's lifetime.
+/// the kernel's lifetime. Each mapping is followed by at least one
+/// unmapped guard page, so a read or write running off the end of one
+/// device's registers faults instead of reaching the next device's (two
+/// MCFG entries for one ECAM, mapped one after the other, would otherwise
+/// read as one range).
 ///
 /// A range holding at least one whole 2 MiB-aligned 2 MiB block gets a
 /// virtual address with the same offset inside 2 MiB as `phys`, and each
@@ -531,8 +535,8 @@ pub fn map_mmio(info: &BootInfo, phys: u64, pages: u64) -> Result<u64, MmioError
         return Err(MmioError::Exhausted);
     }
     // Taken even if a page below fails to map, so a half-mapped range is
-    // never handed out again.
-    *next = virt + len;
+    // never handed out again. The page after it stays unmapped (the guard).
+    *next = virt + len + PAGE_SIZE;
     drop(next);
     let flags = Flags {
         cache: Cache::Uncached,

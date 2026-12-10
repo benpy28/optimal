@@ -113,6 +113,39 @@ fn bad_entries_refuse_all_256_buses_of_their_base() {
     ]))
     .unwrap();
     assert_eq!((m.entries.len(), m.bad.len()), (3, 0));
+    // Two segments can never share configuration space: an address decodes
+    // one function. Segment 1 aliasing segment 0's ECAM (firmware that
+    // copied an entry and changed only the segment) is bad, and so is a
+    // segment 1 range that starts inside segment 0's last bus (bus 16 of a
+    // base 15 MiB on). One that starts right after it, and one that ends
+    // right where it starts, are usable.
+    let m = Mcfg::parse(&mcfg(&[
+        entry(0x8000_0000, 0, 0, 15),
+        entry(0x8000_0000, 1, 0, 15),
+        entry(0x80f0_0000, 1, 0, 0),
+        entry(0x8100_0000, 1, 0, 0),
+        entry(0x7ff0_0000, 2, 0, 0),
+    ]))
+    .unwrap();
+    assert_eq!(
+        m.entries
+            .iter()
+            .map(|e| (e.base, e.segment))
+            .collect::<Vec<_>>(),
+        vec![(0x8000_0000, 0), (0x8100_0000, 1), (0x7ff0_0000, 2)]
+    );
+    assert_eq!(
+        m.bad.iter().map(|e| e.base).collect::<Vec<_>>(),
+        vec![0x8000_0000, 0x80f0_0000]
+    );
+    // The same base in the same segment with buses that do not overlap is
+    // one ECAM split into two entries: both usable (q35 split at bus 128).
+    let m = Mcfg::parse(&mcfg(&[
+        entry(0xb000_0000, 0, 128, 255),
+        entry(0xb000_0000, 0, 0, 127),
+    ]))
+    .unwrap();
+    assert_eq!((m.entries.len(), m.bad.len()), (2, 0));
     // Running past the top of the address space: the end of bus 255 of a
     // base 255 MiB below the top is 1 MiB past it. Bad, and the refusal
     // is cut at the top.
@@ -164,18 +197,24 @@ fn lengths() {
 /// Reference model: is `addr` refused, worked out entry by entry from the
 /// rules in the module documentation, without spans.
 fn model_refuses(entries: &[(u64, u16, u8, u8)], addr: u64) -> bool {
-    let mut usable: Vec<(u16, u8, u8)> = Vec::new();
+    let mut usable: Vec<(u16, u64, u8, u8)> = Vec::new();
     for &(base, seg, s, e) in entries {
         let end = base as u128 + (e as u128 + 1) * BUS_BYTES as u128;
         let ok = base != 0
             && base % BUS_BYTES == 0
             && s <= e
             && end <= u64::MAX as u128
-            && !usable
-                .iter()
-                .any(|&(os, a, b)| os == seg && a <= e && s <= b);
+            && !usable.iter().any(|&(os, ob, a, b)| {
+                // Same buses in one segment, or any shared byte.
+                let (lo, hi) = (
+                    ob as u128 + a as u128 * BUS_BYTES as u128,
+                    ob as u128 + (b as u128 + 1) * BUS_BYTES as u128,
+                );
+                let mine = base as u128 + s as u128 * BUS_BYTES as u128;
+                (os == seg && a <= e && s <= b) || (lo < end && mine < hi)
+            });
         let hit = if ok {
-            usable.push((seg, s, e));
+            usable.push((seg, base, s, e));
             let lo = base as u128 + s as u128 * BUS_BYTES as u128;
             (lo..end).contains(&(addr as u128))
         } else {
@@ -230,10 +269,13 @@ proptest! {
         all.sort_unstable();
         want.sort_unstable();
         prop_assert_eq!(all, want);
-        // Usable entries never overlap within a segment.
+        // Usable entries never overlap within a segment, and never share
+        // a byte of configuration space whatever their segments.
         for (i, a) in m.entries.iter().enumerate() {
             for b in &m.entries[..i] {
                 prop_assert!(a.segment != b.segment || a.end_bus < b.start_bus || b.end_bus < a.start_bus);
+                let (x, y) = (a.span().unwrap(), b.span().unwrap());
+                prop_assert!(x.end <= y.start || y.end <= x.start);
             }
         }
     }
