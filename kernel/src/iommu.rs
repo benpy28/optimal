@@ -28,7 +28,7 @@ mod tests;
 /// Which vendor's units this machine has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// No DMAR and no IVRS, or neither usable.
+    /// No DMAR and no IVRS, or neither usable, or no unit listed.
     None,
     Vtd,
     AmdVi,
@@ -163,6 +163,12 @@ pub fn init(info: &BootInfo) -> &'static Iommus {
                 Err(e) => w.push(format!("IVRS unusable: {e:?}")),
             }
         }
+    }
+    if i.units.is_empty() {
+        // A table with flags only (a DMAR can exist just to opt out of
+        // x2APIC) leaves the machine without an IOMMU all the same.
+        i.kind = Kind::None;
+        i.cover = Cover::default();
     }
     count(
         w,
@@ -322,7 +328,7 @@ pub fn report(i: &Iommus) {
     let kind = match i.kind {
         Kind::None => {
             crate::println!(
-                "iommu: none (no usable DMAR or IVRS), so nothing can stop devices' DMA; {} warnings",
+                "iommu: none (no unit listed in a DMAR or IVRS), so nothing can stop devices' DMA; {} warnings",
                 i.warnings.len()
             );
             return;

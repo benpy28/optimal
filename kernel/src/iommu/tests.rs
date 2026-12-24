@@ -1,6 +1,8 @@
 //! Kernel tests for finding the IOMMUs (1c4b1), on QEMU's intel-iommu and
 //! amd-iommu, and on machines with neither.
 
+use optimal_acpi::dmar::Units;
+use optimal_acpi::ivrs::Ivrs;
 use optimal_iommu::cover::By;
 use optimal_iommu::vtd;
 
@@ -9,19 +11,24 @@ use crate::ktest;
 
 ktest!(iommu_matches_the_tables, {
     let i = get();
-    let table = |sig| {
-        crate::acpi::get()
-            .as_ref()
-            .is_ok_and(|a| a.table(sig).is_some())
-    };
-    let want = match (table(b"DMAR"), table(b"IVRS")) {
-        (true, _) => Kind::Vtd,
-        (_, true) => Kind::AmdVi,
-        _ => Kind::None,
-    };
+    let mut want = Kind::None;
+    let mut listed = 0;
+    if let Ok(a) = crate::acpi::get() {
+        // A table that lists no unit is no IOMMU.
+        if let Some(t) = a.table(b"DMAR") {
+            listed = Units::parse(&t.bytes).unwrap().drhds.len();
+            want = Kind::Vtd;
+        } else if let Some(t) = a.table(b"IVRS") {
+            listed = Ivrs::parse(&t.bytes).unwrap().units.len();
+            want = Kind::AmdVi;
+        }
+    }
+    if listed == 0 {
+        want = Kind::None;
+    }
     assert_eq!(i.kind, want);
     assert_eq!(i.warnings.len(), 0);
-    assert_eq!(i.units.is_empty(), want == Kind::None);
+    assert_eq!(i.units.len(), listed);
     for u in &i.units {
         let (_, state) = u.state.as_ref().expect("unit unusable");
         assert_eq!(matches!(state, State::Vtd { .. }), want == Kind::Vtd);
