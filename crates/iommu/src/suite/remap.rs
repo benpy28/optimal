@@ -165,7 +165,7 @@ fn amd_hand_worked() {
 /// blocked, and a later NMI permission is kept.
 #[test]
 fn amd_device_table() {
-    let mut mem = Pages::new(3);
+    let mut mem = Pages::new(4);
     let mut t = Tables::new(&mut mem, true).unwrap();
     let base = t.base_register().unwrap() & !0xFFF;
     let table = t.remap(&mut mem, 0xA0, false).unwrap();
@@ -175,7 +175,7 @@ fn amd_device_table() {
     assert_eq!(t.remap(&mut mem, 0xA0, false), Some(table));
     assert_eq!(half(&mem, 0xA0), 0x2400_0000_0000_0011 | table);
     assert_eq!((half(&mem, 0x9F), half(&mem, 0xA1)), (1, 1));
-    assert_eq!(mem.read(base + 0xA0 * 32), 3);
+    assert_eq!(mem.read(base + 0xA0 * 32), t.blocked()[0]);
     // Another one gets its own; then memory is out, and the third stays
     // blocked.
     let other = t.remap(&mut mem, 0xA8, false).unwrap();
@@ -183,10 +183,10 @@ fn amd_device_table() {
     assert_eq!(t.remap(&mut mem, 0xB0, false), None);
     assert_eq!(half(&mem, 0xB0), 1);
     // Without remapping, interrupts pass (IV clear).
-    let mut mem = Pages::new(1);
+    let mut mem = Pages::new(2);
     let t = Tables::new(&mut mem, false).unwrap();
     let base = t.base_register().unwrap() & !0xFFF;
-    assert_eq!((mem.read(base), mem.read(base + 16)), (3, 0));
+    assert_eq!((mem.read(base), mem.read(base + 16)), (t.blocked()[0], 0));
 }
 
 /// What an AMD unit makes of a fixed interrupt with this data from

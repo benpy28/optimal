@@ -262,20 +262,16 @@ impl Live {
     /// with something to let through go first, to be without it for as short
     /// as possible.
     fn rewrite(&mut self, old: &Mapped, new: &Mapped) -> Result<usize, String> {
-        let blocked = if self.interrupts {
-            table::BLOCKED
-        } else {
-            table::DMA_BLOCKED
-        };
-        let [a, b, c, d] = blocked;
+        let dma = self.tables.blocked();
+        let interrupts = Tables::other_half(self.interrupts);
         let (given, beyond): (Vec<u64>, Vec<u64>) = (0..table::ENTRIES)
-            .filter(|id| (new.half(*id, 0), new.half(*id, 1)) != ([a, b], [c, d]))
+            .filter(|id| (new.half(*id, 0), new.half(*id, 1)) != (dma, interrupts))
             .partition(|id| *id < old.entries);
         let rest: Vec<u64> = (0..old.entries).filter(|id| !given.contains(id)).collect();
         for ids in [&given, &rest] {
             for id in ids {
-                old.put(*id, 0, [a, b]);
-                old.put(*id, 1, [c, d]);
+                old.put(*id, 0, dma);
+                old.put(*id, 1, interrupts);
             }
             self.forget_entries(ids)?;
             for half in [1, 0] {
@@ -449,7 +445,8 @@ impl Live {
     /// Block a source for good, and log no more of its faults.
     pub fn silence(&mut self, source: u16) -> Result<(), String> {
         self.silent.insert(source);
-        self.set_dma(source, table::DMA_SILENT)?;
+        let [low, high] = self.tables.blocked();
+        self.set_dma(source, [low, high | table::DMA_SILENT])?;
         let row = u64::from(source);
         let [low, high] = self.table.half(row, 1);
         let quiet = [low | table::INTERRUPTS_SILENT, high];
@@ -522,8 +519,7 @@ impl Live {
         if self.silent.contains(&source) {
             return Ok(());
         }
-        let [low, high, ..] = table::DMA_BLOCKED;
-        self.set_dma(source, [low, high])
+        self.set_dma(source, self.tables.blocked())
     }
 
     /// Forget a domain's translations, and wait for the requests using them.

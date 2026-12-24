@@ -159,7 +159,8 @@ fn new(mem: &mut Pages, caps: &Caps) -> Option<Tables> {
 }
 
 /// The same for an AMD unit, from its device table base register. An entry
-/// with V or TV clear would let the request through, so that panics.
+/// with V or TV clear would let the request through, so that panics. So
+/// does one that only IR and IW make refuse it: not every unit heeds them.
 pub fn amd_request(
     mem: &Pages,
     base: u64,
@@ -180,9 +181,7 @@ pub fn amd_request(
     // The upper half blocks interrupts: IV alone.
     assert_eq!((mem.get(entry + 16), mem.get(entry + 24)), (1, 0));
     let allowed = |e: u64| bits(e, if write { 62 } else { 61 }, if write { 62 } else { 61 }) == 1;
-    if !allowed(e) {
-        return None;
-    }
+    let refused = !allowed(e);
     let mut level = bits(e, 11, 9);
     assert!((1..=6).contains(&level));
     let mut table = e & ADDRESS;
@@ -201,6 +200,7 @@ pub fn amd_request(
         table = e & ADDRESS;
         level -= 1;
     }
+    assert!(!refused, "only IR and IW keep {source:#x} out");
     Some((table | (address % 4096), mem.get(entry + 8) as u16))
 }
 
@@ -365,12 +365,13 @@ fn amdvi_hand_worked() {
     // The table is at 7_0000_0000h, the pages from 2 MiB after it.
     let base = 0x7_0000_0000;
     assert_eq!(t.base_register(), Some(base | 0x1FF));
+    // The first is empty, and where every blocked source leads.
     for blocked in [0, 0x9F, 0xA1, 0xFFFF] {
-        assert_eq!(mem.get(base + blocked * 32), 3);
+        assert_eq!(mem.get(base + blocked * 32), 0x7_0020_0803);
         assert_eq!(mem.get(base + blocked * 32 + 8), 0);
     }
     // IR and IW are 6 in the top digit; mode 4 in bits 11:9 is 800h.
-    let top = base + 0x20_0000;
+    let top = base + 0x20_1000;
     assert_eq!(mem.get(base + 0xA0 * 32), 0x6000_0000_0000_0803 | top);
     assert_eq!(mem.get(base + 0xA0 * 32 + 8), 1);
     // 8A000000h: entry 0 (512 GiB each), 2, 50h, 0. Next levels 3, 2, 1
@@ -398,16 +399,16 @@ fn amdvi_refusals() {
         allow!(t, mem, 1, &[rw((1 << 48) - 1, (1 << 48) - 1)]),
         Ok(())
     );
-    assert!(amdvi::build::Tables::new(&mut Pages::new(0), true).is_none());
+    assert!(amdvi::build::Tables::new(&mut Pages::new(1), true).is_none());
     // Out of memory at any point: the source stays blocked.
-    for left in 1..8 {
+    for left in 2..9 {
         let mut mem = Pages::new(left);
         let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
         let got = allow!(t, mem, 7, &[rw(0x5000, 0x5FFF)]);
         let reach = amd_request(&mem, t.base_register().unwrap(), 7, 0x5000, true);
         assert_eq!(
             got,
-            if left < 5 {
+            if left < 6 {
                 Err(Refused::Memory)
             } else {
                 Ok(())

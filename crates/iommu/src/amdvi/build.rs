@@ -21,6 +21,8 @@ const WRITE: u64 = 1 << 62;
 #[derive(Clone, Copy, Debug)]
 pub struct Tables {
     base: u64,
+    /// What a blocked source's DMA half holds.
+    blocked: [u64; 2],
     next_domain: u32,
 }
 
@@ -29,19 +31,32 @@ impl Tables {
     /// their interrupts too. `None` without memory.
     pub fn new(mem: &mut impl Memory, interrupts: bool) -> Option<Tables> {
         let base = mem.large_page()?;
-        let blocked = if interrupts {
-            table::BLOCKED
-        } else {
-            table::DMA_BLOCKED
-        };
+        let blocked = table::blocked(mem.page()?)?;
+        let interrupts = Tables::other_half(interrupts);
         for id in 0..ENTRIES {
             mem.write(base + id * ENTRY_BYTES, blocked[0]);
-            mem.write(base + id * ENTRY_BYTES + 16, blocked[2]);
+            mem.write(base + id * ENTRY_BYTES + 16, interrupts[0]);
         }
         Some(Tables {
             base,
+            blocked,
             next_domain: 1,
         })
+    }
+
+    /// The DMA half of a source that may do nothing.
+    pub fn blocked(&self) -> [u64; 2] {
+        self.blocked
+    }
+
+    /// The interrupt half of one that has no interrupts: with `blocked`
+    /// clear those pass.
+    pub fn other_half(blocked: bool) -> [u64; 2] {
+        if blocked {
+            table::INTERRUPTS_BLOCKED
+        } else {
+            table::INTERRUPTS_PASS
+        }
     }
 
     /// For the device table base register.
@@ -106,6 +121,6 @@ impl Tables {
 /// and the domain ID.
 pub fn dma_half(domain: &Domain) -> [u64; 2] {
     let mode = u64::from(domain.levels()) << 9;
-    let low = table::DMA_BLOCKED[0] | mode | domain.top() | READ | WRITE;
+    let low = 0b11 | mode | domain.top() | READ | WRITE;
     [low, u64::from(domain.id)]
 }
