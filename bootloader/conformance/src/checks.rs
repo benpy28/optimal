@@ -13,6 +13,7 @@ use optimal_boot_core::acpi::PhysRead as _;
 use optimal_boot_core::memmap::in_hhdm;
 use optimal_boot_core::paging::{self, FrameSource, PAGE, Translation};
 use optimal_boot_core::protocol::{self as lp, MemmapEntry};
+use optimal_boot_core::tsccal::{Bounds, Window};
 use optimal_boot_core::{acpi, sig, tcg};
 
 // ---------------------------------------------------------------- reporting
@@ -1777,30 +1778,53 @@ fn boot_slot(t: &mut T, c: &Ctx) {
     );
 }
 
-/// TSC ticks per second measured against PIT channel 2 over ~50 ms.
-/// The TSC frequency against PIT channel 2: the lowest of five 50 ms
-/// windows. A vCPU descheduled between the PIT's output going high and the
-/// TSC read makes one window read high (2849 MHz against a true 2700 on a
-/// loaded CI host), never low, so the lowest window is the best estimate.
-fn pit_tsc_hz() -> u64 {
-    (0..5).map(|_| pit_tsc_hz_once()).min().unwrap()
+/// PIT channel 2 ticks in one window, about 50 ms.
+const PIT_COUNT: u64 = 59_659;
+const PIT_HZ: u64 = 1_193_182;
+
+/// The TSC against windows of PIT channel 2, taken until the bounds are
+/// within 0.2% of each other, at most 100 of them. Returns the bounds and
+/// how many it took. A virtual CPU on a busy host is often stopped just as
+/// a window closes, so a single read there runs high (seen on CI: five
+/// windows in a row, 3.6% high); `tsccal` has why the bounds do not.
+fn pit_windows() -> (Bounds, u32) {
+    let mut b = Bounds::UNKNOWN;
+    for n in 1..=100 {
+        let Some(w) = pit_window() else {
+            return (b, n);
+        };
+        b = b.with(w);
+        if b.close() {
+            return (b, n);
+        }
+    }
+    (b, 100)
 }
 
-fn pit_tsc_hz_once() -> u64 {
+/// One window. None if the PIT never got to its end.
+fn pit_window() -> Option<Window> {
     let g = inb(0x61);
     outb(0x61, (g & !0x02) | 0x01);
     outb(0x43, 0b1011_0000); // channel 2, lo/hi, mode 0, binary
-    let count: u64 = 59_659;
-    outb(0x42, count as u8);
-    let t0 = rdtsc();
-    outb(0x42, (count >> 8) as u8);
-    let mut guard = 0u64;
-    while inb(0x61) & 0x20 == 0 && guard < 100_000_000 {
-        guard += 1;
+    outb(0x42, PIT_COUNT as u8);
+    let before = rdtsc();
+    outb(0x42, (PIT_COUNT >> 8) as u8);
+    let open = (before, rdtsc());
+    let mut last_open = open.1;
+    let mut w = None;
+    for _ in 0..100_000_000u64 {
+        let start = rdtsc();
+        if inb(0x61) & 0x20 != 0 {
+            w = Some(Window {
+                open,
+                close: (last_open, rdtsc()),
+            });
+            break;
+        }
+        last_open = start;
     }
-    let t1 = rdtsc();
     outb(0x61, g);
-    (t1 - t0) * 1_193_182 / count
+    w
 }
 
 fn timing(t: &mut T, c: &Ctx) {
@@ -1808,8 +1832,16 @@ fn timing(t: &mut T, c: &Ctx) {
         .want(t, "tsc-frequency", &req::TSC, 2, "not given")
         .map(|r| rd64(r + 8));
     if let Some(hz) = tsc {
-        let pit = pit_tsc_hz();
+        let (b, windows) = pit_windows();
+        let pit = b.hz(PIT_COUNT, PIT_HZ);
         let diff = hz.abs_diff(pit);
+        println!("info tsc: PIT measures {pit} Hz in {windows} windows");
+        check!(
+            t,
+            "tsc-pit",
+            b.close(),
+            "no usable measurement from the PIT in {windows} windows: {b:?}"
+        );
         check!(
             t,
             "tsc-frequency",
@@ -2767,7 +2799,7 @@ fn mp(t: &mut T, c: &Ctx, es: &crate::EntryState) {
     let (b_cr0, b_cr3, b_cr4) = (cr0(), cr3(), cr4());
     let (b_efer, b_pat) = (rdmsr(0xc000_0080), rdmsr(0x277));
     let b_mtrr = read_mtrrs();
-    let hz = pit_tsc_hz().max(1_000_000);
+    let hz = (pit_windows().0.hz(PIT_COUNT, PIT_HZ)).clamp(1_000_000, 20_000_000_000);
     let mut entry = Agg::new("mp-ap-entry");
     let mut stack = Agg::new("mp-ap-stack");
     let mut seg = Agg::new("mp-ap-segments");

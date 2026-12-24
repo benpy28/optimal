@@ -31,3 +31,4 @@ pub mod tcg;
 pub mod testrng;
 pub mod time;
 pub mod tpmnv;
+pub mod tsccal;
