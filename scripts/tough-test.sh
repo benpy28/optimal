@@ -771,6 +771,21 @@ scenario "dma-attack-amd-behind-bridge" "$(amd 10 "$EDU_ON")$EDU_PASS" "$ISO" bi
 scenario "dma-driver-root-port" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 40 kvm -- -device pcie-root-port,id=rp,chassis=9,slot=9 -device edu,dma_mask=0xffffffffffffffff,bus=rp
 BRIDGED=(-device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2 -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=3)
 scenario "dma-driver-intel-one-bridge" "$(intel 10 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off "${BRIDGED[@]}"
+# Devices that can reach each other without passing the unit share a domain
+# (optimal_pci::acs): below a switch whose root port has no ACS, and the
+# functions of one device. Devices below two root ports each have their own.
+# (QEMU's switch ports have no ACS; with it: the crate's tests.)
+SPLIT_SWITCH=(-device x3130-upstream,id=up,bus=rp
+    -device xio3130-downstream,id=dn1,bus=up,chassis=2,slot=1
+    -device xio3130-downstream,id=dn2,bus=up,chassis=3,slot=2
+    -device edu,dma_mask=0xffffffffffffffff,bus=dn1 -device edu,dma_mask=0xffffffffffffffff,bus=dn2)
+CHIPSET='0000:00:1f\.0 0000:00:1f\.2 0000:00:1f\.3'
+# acs <functions> <ports with ACS, of all> <groups> <the devices' group>
+acs() { echo "$(intel "$1" "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS && ^pci: not kept apart: $CHIPSET\$ && ^pci: access control on $2 root and switch ports; $3 groups not kept apart; 0 warnings\$${4:+ && ^pci: not kept apart: $4\$} && ^KTEST PASS .*pci_access_control_stays_on\$"; }
+scenario "acs-switch-off" "$(acs 12 '0 of 3' 2 '0000:00:03\.0 0000:01:00\.0 0000:02:00\.0 0000:02:01\.0 0000:03:00\.0 0000:04:00\.0')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9,disable-acs=on "${SPLIT_SWITCH[@]}"
+scenario "acs-switch" "$(acs 12 '1 of 3' 2 '0000:02:00\.0 0000:02:01\.0 0000:03:00\.0 0000:04:00\.0')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 "${SPLIT_SWITCH[@]}"
+scenario "acs-functions" "$(acs 9 '1 of 1' 2 '0000:01:00\.0 0000:01:00\.1')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device edu,dma_mask=0xffffffffffffffff,bus=rp,addr=0.0,multifunction=on -device edu,dma_mask=0xffffffffffffffff,bus=rp,addr=0.1
+scenario "acs-ports" "$(acs 10 '1 of 2' 1)" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-root-port,id=rq,chassis=8,slot=8,disable-acs=on -device edu,dma_mask=0xffffffffffffffff,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=rq
 # Units that firmware left on (iommudirt=, kernel/src/iommu/dirt.rs): the
 # device writes RAM through the firmware's tables, and after the kernel took
 # the unit over, which stays on throughout, it can't write the same page

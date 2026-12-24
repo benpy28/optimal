@@ -8,8 +8,9 @@
 //! first 256 bytes of each function. Every bus a segment's configuration
 //! space reaches is scanned (`optimal_pci::scan`).
 //!
-//! Enumeration only reads. The one register written here is the command
-//! register, by [`Pci::set_command`], for `crate::dma`.
+//! Enumeration only reads. Two registers are written here: the command
+//! register, by [`Pci::set_command`], for `crate::dma`, and the ACS control
+//! register, by [`acs::init`].
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -27,6 +28,7 @@ use crate::bootinfo::BootInfo;
 use crate::mm::paging::{self, MmioError};
 use crate::sync::{IrqSpinLock, Once};
 
+pub mod acs;
 #[cfg(feature = "ktest")]
 mod tests;
 

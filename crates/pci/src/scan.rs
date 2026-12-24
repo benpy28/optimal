@@ -15,6 +15,7 @@
 
 use alloc::vec::Vec;
 
+use crate::acs::Acs;
 use crate::addr::Bdf;
 use crate::caps::{self, Express, WalkError};
 use crate::header::{self, BusNumbers, Class, HeaderType, Id, Layout};
@@ -43,6 +44,9 @@ pub struct Function {
     pub bridge: Option<BusNumbers>,
     /// The PCI Express capability, if it has one.
     pub express: Option<Express>,
+    /// Its Access Control Services, if it has them. (Only PCI Express
+    /// functions do, and only ECAM reaches them.)
+    pub acs: Option<Acs>,
 }
 
 impl Function {
@@ -77,7 +81,8 @@ pub enum Warning {
     Unconfigured { bdf: Bdf },
     /// Two bridges claim the same secondary bus (the first keeps it).
     SharedSecondary { first: Bdf, second: Bdf, bus: u8 },
-    /// The classic capability list was cut short.
+    /// A capability list was cut short: the classic one, or the extended
+    /// one if the offsets are past FFh.
     Caps { bdf: Bdf, error: WalkError },
 }
 
@@ -179,7 +184,7 @@ fn probe<S: Space>(
     let header = HeaderType::decode(space.read(bdf, header::HEADER_TYPE));
     let bridge = matches!(header.layout, Layout::Bridge | Layout::CardBus)
         .then(|| BusNumbers::decode(space.read(bdf, header::BRIDGE_BUSES)));
-    let mut express = None;
+    let (mut express, mut acs) = (None, None);
     let status = space.read(bdf, header::COMMAND_STATUS);
     if let Some(at) = header::caps_pointer_at(header.layout, status) {
         let walk = caps::walk(|o| space.read(bdf, o), at);
@@ -188,6 +193,11 @@ fn probe<S: Space>(
         }
         if let Some(c) = walk.caps.iter().find(|c| c.id == caps::PCI_EXPRESS) {
             express = Some(Express::read(|o| space.read(bdf, o), c.offset));
+            let walk = caps::walk_extended(|o| space.read(bdf, o));
+            if let Some(error) = walk.error {
+                warnings.push(Warning::Caps { bdf, error });
+            }
+            acs = Acs::find(&walk.caps, |o| space.read(bdf, o));
         }
     }
     Some(Function {
@@ -197,5 +207,6 @@ fn probe<S: Space>(
         header,
         bridge,
         express,
+        acs,
     })
 }

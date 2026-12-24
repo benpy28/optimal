@@ -111,7 +111,9 @@ extern "C" fn kmain_on_own_tables() -> ! {
     let t = time::init(info);
     time::report(t);
     clock::init(t);
-    pci::report(pci::init(info));
+    let found = pci::init(info);
+    pci::report(found);
+    pci::acs::report(found, pci::acs::init(found));
     iommu::report(iommu::init(info));
     let quiet = dma::init(info);
     dma::report(quiet);

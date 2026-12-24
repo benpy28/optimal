@@ -428,8 +428,8 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   claimed device or a firmware-run one needs, and blocks the device's
   requester IDs. Devices firmware still runs can't be claimed. Functions
   that share a requester ID, directly or through others, are one group and
-  one domain; ports without ACS don't join groups yet, because the kernel
-  doesn't read ACS yet. A group's domain and its page tables are kept for
+  one domain, and so are functions that can reach each other without
+  passing the unit (next item). A group's domain and its page tables are kept for
   good, so a buffer a driver leaks stays mapped to memory no one reuses.
   Addresses given to devices are first-fit pages from 1 MiB to 4 GiB,
   only where the machine has RAM and outside the group's firmware
@@ -445,6 +445,40 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   Values are copied in and out of a buffer, never borrowed, because the
   device may change them at any time. Not built yet: `DescRing`, streaming
   maps, pools smaller than a page, and the claim rules for hotplug ports.
+- **ACS and groups, as built (1c).** Before the IOMMUs are set up, and also
+  with none, the kernel turns on the five ACS fields named below on every
+  function that has them, turns off Egress Control and Direct Translated
+  P2P, leaves newer fields as they were, and reads the register back: only
+  a field that stuck counts, and one that didn't is a warning. Then the
+  crate's `acs::joined` works out who can still reach whom:
+  - below a root or switch port without Source Validation and Upstream
+    Forwarding on, and below every bridge to conventional PCI: the bridge
+    and everything under it;
+  - beside a switch port without Source Validation, both redirects and
+    forwarding on: everything on the switch's inner bus and under it;
+  - functions of one device, unless each has ACS with every redirect it
+    supports on. A function with ACS and no redirect fields says it passes
+    nothing to its peers, because the ACS specification requires the fields
+    of those that do. Root ports that are functions of one device follow
+    the same rule and also need Source Validation. A bus below a port with
+    ARI forwarding on holds one device.
+
+  So the functions of a chipset device without ACS (QEMU's 1f.0, 1f.2 and
+  1f.3) are one group. The boot log lists each group of two or more
+  devices, and how many ports have ACS.
+  What this does not know: whether a root complex passes requests between
+  root ports without ACS that are different devices, or between a root port
+  and an integrated device. They count as apart, as the group rule below
+  says, but nothing read from the machine shows that they are. The ACS-quirk
+  table is not built, so ports that isolate only through vendor registers
+  count as not isolating, which makes groups larger, never smaller. Over
+  the legacy configuration ports ACS can't be reached, and counts as absent.
+  Tested on random trees against a second implementation that follows each
+  request up from its device, and on QEMU with two edu devices as functions
+  of one device, below a switch, and below two root ports: they share a
+  domain in the first two cases and not in the third. QEMU's switch ports
+  have no ACS and QEMU doesn't enforce it, so that ports with it on really
+  redirect is for the 4a FPGA test.
 - **Multi-word entries.** VT-d context entries are 128 bits (legacy) or 256
   bits (scalable), PASID entries 512 bits and AMD-Vi device table entries
   256 bits, and the IOMMU doesn't read

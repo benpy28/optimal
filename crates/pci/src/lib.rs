@@ -9,7 +9,7 @@
 //! space; section 3.2.2.3.2, configuration mechanism #1), PCI-to-PCI Bridge
 //! Architecture Specification 1.2 (chapter 3), PCI Express Base
 //! Specification 6.0 (sections 7.2.2, ECAM; 7.5.3, the PCI Express
-//! capability; 7.6, extended capabilities) and PCI Firmware Specification
+//! capability; 7.6, extended capabilities; 7.7.11, access control) and PCI Firmware Specification
 //! 3.3 (section 4.1.2, the MCFG).
 //!
 //! Policy, as in optimal-acpi: never guess. A capability list that loops,
@@ -22,6 +22,7 @@
 
 extern crate alloc;
 
+pub mod acs;
 pub mod addr;
 pub mod bars;
 pub mod caps;

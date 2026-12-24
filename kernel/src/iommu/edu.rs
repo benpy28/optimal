@@ -718,13 +718,11 @@ ktest!(dma_driver_reaches_nothing_it_gave_back, {
         pci.set_command(segment, f.bdf, off | command::BUS_MASTER);
         edu.write_ram(iova);
         // Unless a device that carries the same ID still needs it.
-        let group = super::domains::group(of(segment, f));
-        let shared = BLOCKING
-            .get()
-            .unwrap()
-            .allowed
-            .iter()
-            .any(|a| a.group == group);
+        let ids = super::requesters(of(segment, f));
+        let shared =
+            BLOCKING.get().unwrap().allowed.iter().any(|a| {
+                a.source.segment == segment && a.requesters.iter().any(|id| ids.contains(id))
+            });
         assert_eq!(word(phys + 20) != 0, shared);
         pci.set_command(segment, f.bdf, off);
     }
