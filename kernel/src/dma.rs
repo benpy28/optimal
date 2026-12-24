@@ -36,6 +36,11 @@ use crate::bootinfo::BootInfo;
 use crate::pci::{Pci, bdf_name};
 use crate::sync::Once;
 
+#[cfg_attr(
+    not(feature = "ktest"),
+    expect(dead_code, reason = "first used outside tests by drivers")
+)]
+pub mod buffer;
 #[cfg(feature = "ktest")]
 mod tests;
 
@@ -91,7 +96,6 @@ pub struct Dma {
 static DMA: Once<Dma> = Once::new();
 
 /// The result of [`init`]. Panics before it.
-#[cfg(feature = "ktest")]
 pub fn get() -> &'static Dma {
     DMA.get().expect("DMA state read before init")
 }

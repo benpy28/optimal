@@ -3,10 +3,12 @@
 
 mod build;
 mod cover;
+mod domain;
 mod formats;
 mod regs;
 mod remap;
 mod ring;
+mod space;
 
 use proptest::test_runner::Config;
 

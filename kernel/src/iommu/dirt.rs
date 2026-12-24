@@ -78,11 +78,11 @@ pub fn apply(info: &BootInfo, word: &str) {
             let t = acpi.table(b"IVRS").expect("iommudirt: no IVRS");
             let u = &Ivrs::parse(&t.bytes).unwrap().units[0];
             let unit: Unit = super::amdvi_unit(info, u.segment, u.base, u.flags, w);
+            let mut edu = [edu_everywhere(info)];
+            let tables = amd::tables(&mut edu, Some(&[])).unwrap();
             let table = match word {
                 "table" | "parts" => {
-                    let mut edu = [edu_everywhere(info)];
-                    let base = amd::tables(&mut edu, Some(&[])).unwrap();
-                    amdvi::table::read_base_register(base).0
+                    amdvi::table::read_base_register(tables.base_register().unwrap()).0
                 }
                 // All zeroes: V is clear in every entry.
                 _ => Pages.large_page().unwrap(),
@@ -95,7 +95,7 @@ pub fn apply(info: &BootInfo, word: &str) {
                 // 256 entries of 32 bytes are 2 pages, written as 1.
                 base = base & !0x1FF | 1;
             }
-            amd::turn_on(info, &unit, base, Some(&[]), w).unwrap();
+            amd::turn_on(info, &unit, base, tables, Some(&[]), w).unwrap();
             if word == "parts" {
                 let regs = unit.state.unwrap().0;
                 let on = regs.read64(amdvi::CONTROL) | 1 << 34;
@@ -110,6 +110,7 @@ pub fn apply(info: &BootInfo, word: &str) {
         _ => panic!("iommudirt: unknown word {word}"),
     }
     assert_eq!(warnings.len(), 0);
+    super::domains::forget();
     let page = edu::reach_through_firmware_tables();
     crate::println!(
         "iommudirt: applied: {word}; edu wrote {page:#x}, {} bytes",

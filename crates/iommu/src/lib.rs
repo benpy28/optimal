@@ -21,9 +21,11 @@ extern crate alloc;
 
 pub mod amdvi;
 pub mod cover;
+pub mod domain;
 pub mod interrupt;
 pub mod mem;
 pub mod ring;
+pub mod space;
 pub mod vtd;
 
 /// `phys` as the 4 KiB aligned address field (bits 51:12) every root

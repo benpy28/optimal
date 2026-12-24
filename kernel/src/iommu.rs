@@ -16,9 +16,10 @@ use core::fmt::Write;
 
 use optimal_acpi::dmar::{Dmar, Units};
 use optimal_acpi::ivrs::Ivrs;
+use optimal_iommu::amdvi::build::Tables;
 use optimal_iommu::amdvi::event;
 use optimal_iommu::cover::{self, By, Cover, Segment, Source};
-use optimal_iommu::mem::{self, Range, Refused};
+use optimal_iommu::mem::{Range, Refused};
 use optimal_iommu::vtd::fault;
 use optimal_iommu::{amdvi, vtd};
 use optimal_mm::PAGE_SIZE;
@@ -29,6 +30,7 @@ use crate::mm::paging;
 use crate::sync::{IrqSpinLock, Once};
 
 mod amd;
+pub mod domains;
 mod intel;
 mod memory;
 mod remap;
@@ -387,6 +389,8 @@ pub struct Allowed {
     pub source: Source,
     /// Every ID its requests may carry ([`cover::requesters`]).
     pub requesters: Vec<u16>,
+    /// Every ID in its group ([`domains::group`]).
+    pub group: Vec<u16>,
     pub unit: usize,
     pub ranges: Vec<Range>,
     /// Why it was blocked after all.
@@ -406,22 +410,6 @@ fn until(mut done: impl FnMut() -> bool) -> bool {
             return false;
         }
         core::hint::spin_loop();
-    }
-}
-
-/// Give each device its ranges with `allow`, under every ID it may use. If
-/// one is refused, the devices using it are marked so.
-fn allow_all(allowed: &mut [Allowed], mut allow: impl FnMut(u16, &[Range]) -> Result<(), Refused>) {
-    let wanted: Vec<_> = allowed
-        .iter()
-        .map(|a| (&a.requesters[..], &a.ranges[..]))
-        .collect();
-    for (id, ranges) in mem::by_requester(&wanted) {
-        if let Err(why) = allow(id, &ranges) {
-            for a in allowed.iter_mut().filter(|a| a.requesters.contains(&id)) {
-                a.refused = Some(why);
-            }
-        }
     }
 }
 
@@ -594,6 +582,7 @@ fn allowed(i: &Iommus, info: &BootInfo, dma: &Dma, w: &mut Vec<String>) -> Vec<A
                 v.push(Allowed {
                     source,
                     requesters: requesters(source),
+                    group: domains::group(source),
                     unit,
                     ranges,
                     refused: None,
@@ -626,7 +615,7 @@ pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
     }
     let mut pins = Vec::new();
     // AMD: each segment's device table, once built.
-    let mut tables: Vec<(u16, Result<u64, String>)> = Vec::new();
+    let mut tables: Vec<(u16, Result<Tables, String>)> = Vec::new();
     for (n, u) in i.units.iter().enumerate() {
         // Intel's tables are a unit's own, AMD's a segment's.
         let here = |a: &Allowed| match i.kind {
@@ -645,7 +634,12 @@ pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
                 }
                 let table = tables.iter().find(|t| t.0 == u.segment);
                 match table.map(|t| t.1.clone()) {
-                    Some(Ok(t)) => amd::turn_on(info, u, t, sources, &mut warnings).map(Live::Amd),
+                    Some(Ok(t)) => match t.base_register() {
+                        Some(base) => {
+                            amd::turn_on(info, u, base, t, sources, &mut warnings).map(Live::Amd)
+                        }
+                        None => Err("device table out of reach".into()),
+                    },
                     Some(Err(e)) => Err(e),
                     None => Err("no device table".into()),
                 }

@@ -753,7 +753,7 @@ EDU=(-device edu,dma_mask=0xffffffffffffffff,addr=8 -device edu,dma_mask=0xfffff
 EDU_ON="$(dma_line 'reads and writes 0x[0-9a-f]+000-0x[0-9a-f]+fff only') && $(dma_line 'reads 0x[0-9a-f]+000-0x[0-9a-f]+fff only') && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; 0 warnings\$"
 # QEMU 8.2's AMD unit blocks without recording it, so only Intel's is read.
 EDU_BLOCKED=' && ^iommu 0: blocked [0-9a-f:.]+: .* 0x[0-9a-f]+000'
-EDU_PASS=' && ^KTEST PASS .*iommu_blocks_a_real_devices_dma$ && ^KTEST PASS .*iommu_blocks_a_real_devices_forged_interrupts$ && ^KTEST PASS .*iommu_lets_a_listed_hpets_messages_through$'
+EDU_PASS=' && ^KTEST PASS .*iommu_blocks_a_real_devices_dma$ && ^KTEST PASS .*iommu_blocks_a_real_devices_forged_interrupts$ && ^KTEST PASS .*iommu_lets_a_listed_hpets_messages_through$ && ^KTEST PASS .*dma_driver_moves_data_through_its_buffers$ && ^KTEST PASS .*dma_driver_reaches_nothing_it_gave_back$ && ^KTEST PASS .*dma_driver_addresses_fit_the_device$'
 VTD_SCALABLE='version [0-9.]+, 48-bit addresses, 3/4 levels, scalable mode, .*, caching mode yes'
 scenario "dma-attack-no-iommu" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 30 kvm -- "${EDU[@]}"
 scenario "dma-attack-intel" "$(intel 8 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"
@@ -765,6 +765,12 @@ has_uefi && scenario "dma-attack-amd-uefi" "$(amd 8 "$EDU_ON")$EDU_PASS" "$ISO" 
 # QEMU 8.2's AMD unit takes a device behind a bridge for 00:00.0, so what
 # is given to one can't be shown there, only that nothing gets through.
 scenario "dma-attack-amd-behind-bridge" "$(amd 10 "$EDU_ON")$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on -device edu,dma_mask=0xffffffffffffffff,addr=8 -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2
+# The test DMA driver: a device behind a hotplug-capable root port with no
+# IOMMU, and two behind one bridge to conventional PCI, which share an ID
+# and so a domain.
+scenario "dma-driver-root-port" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 40 kvm -- -device pcie-root-port,id=rp,chassis=9,slot=9 -device edu,dma_mask=0xffffffffffffffff,bus=rp
+BRIDGED=(-device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2 -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=3)
+scenario "dma-driver-intel-one-bridge" "$(intel 10 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off "${BRIDGED[@]}"
 # Units that firmware left on (iommudirt=, kernel/src/iommu/dirt.rs): the
 # device writes RAM through the firmware's tables, and after the kernel took
 # the unit over, which stays on throughout, it can't write the same page

@@ -2,15 +2,14 @@
 //! memory firmware set aside for them, which reach exactly that memory at
 //! its own addresses.
 //!
-//! Tables are filled in before the unit is pointed at them, so the order
-//! of the writes does not matter here. Changing an entry of a table in use
-//! needs the order in design/drivers.md, "Multi-word entries".
+//! Those are filled in before the unit is pointed at them. Drivers' devices
+//! get their domains later, in a table in use, by the order in
+//! design/drivers.md, "Multi-word entries".
 
 use super::Caps;
 use super::table::{self, Mode};
+use crate::domain::{Domain, Format};
 use crate::mem::{Memory, Range, Refused};
-
-const PAGE: u64 = 4096;
 
 /// The format a unit's tables get: scalable where it has that and can use
 /// second-stage tables in it, else legacy.
@@ -70,60 +69,107 @@ impl Tables {
         table::root_register(self.root, self.mode)
     }
 
-    /// Let requests from `source` reach `ranges`, and nothing else, in a
-    /// domain of its own. Whole pages are mapped. On a refusal the source
-    /// stays blocked. Once per source.
-    pub fn allow(
-        &mut self,
-        mem: &mut impl Memory,
-        source: u16,
-        ranges: &[Range],
-    ) -> Result<(), Refused> {
+    /// A new domain, with nothing mapped and no device in it.
+    pub fn domain(&mut self, mem: &mut impl Memory) -> Result<Domain, Refused> {
         let levels = self.levels.ok_or(Refused::Range)?;
-        if ranges
-            .iter()
-            .any(|r| r.last < r.first || r.last >= self.end)
-        {
-            return Err(Refused::Range);
-        }
         if self.next_domain >= self.domains {
             return Err(Refused::Domains);
         }
-        let domain = self.next_domain as u16;
-        let top = mem.page().ok_or(Refused::Memory)?;
+        let id = self.next_domain as u16;
+        let domain = Domain::new(mem, id, Format::Vtd, levels, self.end)?;
+        self.next_domain += 1;
+        Ok(domain)
+    }
+
+    /// Let requests from `sources` reach `ranges`, and nothing else, in a new
+    /// domain. Whole pages are mapped. On a refusal they stay blocked. Once
+    /// per source.
+    pub fn allow(
+        &mut self,
+        mem: &mut impl Memory,
+        sources: &[u16],
+        ranges: &[Range],
+    ) -> Result<Domain, Refused> {
+        if self.levels.is_none() {
+            return Err(Refused::Range);
+        }
+        Domain::holds(self.end, ranges)?;
+        let mut domain = self.domain(mem)?;
         for r in ranges {
-            for page in r.first / PAGE..=r.last / PAGE {
-                map(mem, top, levels, page * PAGE, r.write).ok_or(Refused::Memory)?;
+            domain.map_same(mem, *r)?;
+        }
+        for (n, source) in sources.iter().enumerate() {
+            if let Err(why) = self.attach(mem, *source, &mut domain) {
+                for attached in &sources[..n] {
+                    self.detach(mem, *attached)?;
+                }
+                return Err(why);
             }
         }
-        let width = u64::from(levels) - 2;
-        let (bus, devfn) = (u64::from(source >> 8), u64::from(source & 0xFF));
-        let root = self.root + 16 * bus;
+        Ok(domain)
+    }
+
+    /// Put a source that is blocked in a domain. The unit may be on: the
+    /// entry counts from the last write, and the unit has to be told to
+    /// forget that it was blocked. On a refusal it stays blocked.
+    pub fn attach(
+        &self,
+        mem: &mut impl Memory,
+        source: u16,
+        domain: &mut Domain,
+    ) -> Result<(), Refused> {
+        let (top, id) = (domain.top(), u64::from(domain.id));
+        let width = u64::from(domain.levels()) - 2;
         match self.mode {
             Mode::Legacy => {
-                let context = child(mem, root, 1).ok_or(Refused::Memory)? + 16 * devfn;
-                mem.write(context + 8, width | u64::from(domain) << 8);
+                let context = self.context(mem, source)?;
+                mem.write(context + 8, width | id << 8);
                 // Translation type (bits 3:2) 0: translated requests from
                 // the device are blocked.
                 mem.write(context, top | 1);
             }
             Mode::Scalable => {
-                let half = root + 8 * (devfn >> 7);
-                let context = child(mem, half, 1).ok_or(Refused::Memory)? + 32 * (devfn & 0x7F);
-                let directory = mem.page().ok_or(Refused::Memory)?;
-                let entry = child(mem, directory, 1).ok_or(Refused::Memory)?;
-                // The PASID entry, for PASID 0, which requests without one
-                // use (RID_PASID, left 0 in the context entry): address
-                // width in bits 4:2, second-stage only (2) in bits 8:6.
-                mem.write(entry + 8, u64::from(domain));
-                mem.write(entry, top | 2 << 6 | width << 2 | 1);
+                let context = self.context(mem, source)?;
+                let directory = match domain.directory {
+                    Some(d) => d,
+                    None => {
+                        let directory = mem.page().ok_or(Refused::Memory)?;
+                        let entry = child(mem, directory, 1).ok_or(Refused::Memory)?;
+                        // The PASID entry, for PASID 0, which requests
+                        // without one use (RID_PASID, left 0 in the context
+                        // entry): address width in bits 4:2, second-stage
+                        // only (2) in bits 8:6.
+                        mem.write(entry + 8, id);
+                        mem.write(entry, top | 2 << 6 | width << 2 | 1);
+                        *domain.directory.insert(directory)
+                    }
+                };
                 // No device TLB, PASIDs or page requests (bits 2 to 4),
                 // and the smallest directory (bits 11:9).
                 mem.write(context, directory | 1);
             }
         }
-        self.next_domain += 1;
         Ok(())
+    }
+
+    /// Block a source again. The unit has to be told to forget its entry
+    /// before anything else is put there.
+    pub fn detach(&self, mem: &mut impl Memory, source: u16) -> Result<(), Refused> {
+        let context = self.context(mem, source)?;
+        mem.write(context, 0);
+        mem.write(context + 8, 0);
+        Ok(())
+    }
+
+    /// Where a source's context entry is, with its table made.
+    fn context(&self, mem: &mut impl Memory, source: u16) -> Result<u64, Refused> {
+        let (bus, devfn) = (u64::from(source >> 8), u64::from(source & 0xFF));
+        let root = self.root + 16 * bus;
+        let (at, offset) = match self.mode {
+            Mode::Legacy => (root, 16 * devfn),
+            Mode::Scalable => (root + 8 * (devfn >> 7), 32 * (devfn & 0x7F)),
+        };
+        Ok(child(mem, at, 1).ok_or(Refused::Memory)? + offset)
     }
 }
 
@@ -137,18 +183,4 @@ fn child(mem: &mut impl Memory, at: u64, flags: u64) -> Option<u64> {
     let page = mem.page()?;
     mem.write(at, page | flags);
     Some(page)
-}
-
-/// Map one page to itself. Bits 0 and 1 allow reads and writes, at every
-/// level.
-fn map(mem: &mut impl Memory, top: u64, levels: u8, page: u64, write: bool) -> Option<()> {
-    let slot = |table: u64, level: u8| table + 8 * (page >> (12 + 9 * u32::from(level)) & 0x1FF);
-    let mut table = top;
-    for level in (1..levels).rev() {
-        table = child(mem, slot(table, level), 0b11)?;
-    }
-    let at = slot(table, 0);
-    let old = mem.read(at);
-    mem.write(at, old | page | if write { 0b11 } else { 0b01 });
-    Some(())
 }

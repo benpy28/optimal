@@ -416,12 +416,35 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   says, so there the kernel's own clearing of Remote IRR does the EOI's
   work; neither unit's ACPI table names the HPET, so messages
   claimed for one are tested with edu in its place, not with a real HPET; and no test there has shown that a missing
-  invalidation would be noticed. A boot on a real Intel and a real AMD machine has to
+  invalidation of an interrupt entry would be noticed. A boot on a real Intel and a real AMD machine has to
   confirm all of these.
   The 1c test: edu, the test device, raises an interrupt it was given,
   then forges others by writing to the message address: a vector or entry
   that is free, an I/O APIC pin's, another device's, and its own after it
   was given back. Only the one it was given arrives.
+- **Domains, as built (1c, with the test DMA driver).** A driver claims a
+  device, which turns on its bus mastering and that of the bridges above
+  it; dropping the claim turns them off again, except bridges another
+  claimed device or a firmware-run one needs, and blocks the device's
+  requester IDs. Devices firmware still runs can't be claimed. Functions
+  that share a requester ID, directly or through others, are one group and
+  one domain; ports without ACS don't join groups yet, because the kernel
+  doesn't read ACS yet. A group's domain and its page tables are kept for
+  good, so a buffer a driver leaks stays mapped to memory no one reuses.
+  Addresses given to devices are first-fit pages from 1 MiB to 4 GiB,
+  only where the machine has RAM and outside the group's firmware
+  reserved ranges: a bridge would send an address inside a device's memory
+  window to that device, past the unit, and no such window overlaps RAM.
+  One unmapped page follows each buffer. A buffer's memory is freed only
+  after the domain's translations were invalidated and the unit reported
+  that done, which on Intel also waits for requests under way; if the unit
+  doesn't answer, the memory is leaked, with a warning. The whole domain is
+  invalidated each time, not single pages: simpler, and its cost is not
+  measured yet. A device no unit covers gets its buffers from a region of
+  4 MiB that holds nothing else, by physical address.
+  Values are copied in and out of a buffer, never borrowed, because the
+  device may change them at any time. Not built yet: `DescRing`, streaming
+  maps, pools smaller than a page, and the claim rules for hotplug ports.
 - **Multi-word entries.** VT-d context entries are 128 bits (legacy) or 256
   bits (scalable), PASID entries 512 bits and AMD-Vi device table entries
   256 bits, and the IOMMU doesn't read

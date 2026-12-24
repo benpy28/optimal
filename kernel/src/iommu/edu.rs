@@ -12,12 +12,14 @@ use optimal_apic::msi::{self, Message};
 use optimal_iommu::cover::{By, Interrupter, Source};
 use optimal_iommu::mem::Range;
 use optimal_mm::PAGE_SIZE;
+use optimal_pci::addr::Bdf;
 use optimal_pci::caps;
 use optimal_pci::header::{COMMAND_STATUS, command};
 use optimal_pci::scan::Function;
 
 use super::{Allowed, BLOCKING, Fault, Iommus, Kind, Sender, get, poll_faults};
 use crate::arch::idt::InterruptFrame;
+use crate::dma::buffer::{Buffer, Device};
 use crate::irq::{self, level};
 use crate::ktest;
 use crate::mm::frames::{self, phys_to_virt};
@@ -59,6 +61,7 @@ pub fn allowed(i: &Iommus) -> Option<Allowed> {
     Some(Allowed {
         source,
         requesters: super::requesters(source),
+        group: super::domains::group(source),
         unit,
         ranges: alloc::vec![range(g.both, true), range(g.read_only, false)],
         refused: None,
@@ -72,6 +75,7 @@ pub fn first(ranges: Vec<Range>) -> Allowed {
     Allowed {
         source: Source { segment, id },
         requesters: alloc::vec![id],
+        group: alloc::vec![id],
         unit: 0,
         ranges,
         refused: None,
@@ -138,8 +142,15 @@ impl Edu {
     }
     /// One transfer, waited for.
     fn copy(&self, from: u64, to: u64, to_ram: bool) {
-        // Source, destination, count, command (bit 0 start, bit 1 to RAM).
-        let start = 1 | u64::from(to_ram) << 1;
+        self.start(from, to, to_ram, false);
+        self.finish();
+    }
+    /// Start one, with an interrupt when it is done if `tell`. The device
+    /// takes its time (100 ms) before it moves anything.
+    fn start(&self, from: u64, to: u64, to_ram: bool, tell: bool) {
+        // Source, destination, count, command (bit 0 start, bit 1 to RAM,
+        // bit 2 interrupt).
+        let start = 1 | u64::from(to_ram) << 1 | u64::from(tell) << 2;
         for (at, v) in [
             (0x80, from),
             (0x88, to),
@@ -150,8 +161,10 @@ impl Edu {
             // page the test owns.
             unsafe { ((self.regs + at) as *mut u64).write_volatile(v) };
         }
+    }
+    fn finish(&self) {
         let end = crate::clock::now_ns() + 5_000_000_000;
-        // SAFETY: as above.
+        // SAFETY: the DMA command register, mapped.
         while unsafe { ((self.regs + 0x98) as *const u64).read_volatile() } & 1 != 0 {
             assert!(crate::clock::now_ns() < end, "edu's DMA never finished");
             core::hint::spin_loop();
@@ -324,31 +337,45 @@ impl Sends {
             id: self.f.bdf.routing_id(),
         })
     }
+    fn capability(&self, at: u16, v: u32) {
+        crate::pci::get().write(self.segment, self.f.bdf, self.cap + at, v);
+    }
+    /// Send `m` for its interrupts from now on.
+    fn message(&self, m: Message) {
+        let control = crate::pci::get().read(self.segment, self.f.bdf, self.cap);
+        assert_ne!(control & 1 << 23, 0, "edu's messages have 64-bit addresses");
+        self.capability(4, m.address);
+        self.capability(8, 0);
+        self.capability(12, m.data);
+        self.capability(0, control | 1 << 16);
+    }
+    /// Send none.
+    fn quiet(&self) {
+        let control = crate::pci::get().read(self.segment, self.f.bdf, self.cap);
+        self.capability(0, control & !(1 << 16));
+    }
+    /// Its interrupt registers: 60h raises, 64h acknowledges, by bits.
+    fn register(&self, at: u64, v: u32) {
+        // SAFETY: registers of the device, mapped.
+        unsafe { ((self.edu.regs + at) as *mut u32).write_volatile(v) }
+    }
+    /// Acknowledge a transfer's interrupt.
+    fn acknowledge(&self) {
+        self.register(0x64, 0x100);
+    }
     /// Raise its interrupt with message `m`, and say whether `vector` came.
     /// One that has not after 20 ms never does: QEMU delivers it before the
     /// register write that raises it is done.
     fn send(&self, m: Message, vector: u8) -> bool {
-        let pci = crate::pci::get();
-        let write = |at, v| pci.write(self.segment, self.f.bdf, self.cap + at, v);
-        let control = pci.read(self.segment, self.f.bdf, self.cap);
-        assert_ne!(control & 1 << 23, 0, "edu's messages have 64-bit addresses");
-        write(4, m.address);
-        write(8, 0);
-        write(12, m.data);
-        write(0, control | 1 << 16);
+        self.message(m);
         let before = irq::count(vector);
-        let register = |at: u64, v: u32| {
-            // SAFETY: the device's interrupt registers, mapped: 60h raises,
-            // 64h acknowledges.
-            unsafe { ((self.edu.regs + at) as *mut u32).write_volatile(v) }
-        };
-        register(0x60, 1);
+        self.register(0x60, 1);
         let end = crate::clock::now_ns() + 20_000_000;
         while irq::count(vector) == before && crate::clock::now_ns() < end {
             core::hint::spin_loop();
         }
-        register(0x64, 1);
-        write(0, control & !(1 << 16));
+        self.register(0x64, 1);
+        self.quiet();
         match irq::count(vector) - before {
             0 => false,
             1 => true,
@@ -375,7 +402,13 @@ ktest!(iommu_blocks_a_real_devices_forged_interrupts, {
     const OWN: u8 = 0x90;
     const OTHER: u8 = 0x91;
     let first = Sends::new(segment, f);
-    let second = devices().nth(1).map(|(s, f)| Sends::new(s, f));
+    // Not one behind the same bridge: they can't be told apart.
+    let second = devices().nth(1).map(|(s, f)| Sends::new(s, f)).filter(|s| {
+        !s.sender()
+            .ids()
+            .iter()
+            .any(|id| first.sender().ids().contains(id))
+    });
     let unit = match get().kind {
         Kind::None => None,
         _ => BLOCKING.get().unwrap().units[0].as_ref(),
@@ -478,4 +511,246 @@ ktest!(iommu_lets_a_listed_hpets_messages_through, {
     // One the table does not list is refused.
     assert!(level::claim_msi(VECTOR, Sender::Hpet(HPET - 1), ignore).is_err());
     poll_faults();
+});
+
+/// The test DMA driver: one edu device, claimed the way drivers will.
+struct Driver {
+    device: Device,
+    edu: Edu,
+}
+
+/// Bytes [`Edu::copy`] moves, in values.
+const WORDS: usize = BYTES / 4;
+
+impl Driver {
+    fn new(segment: u16, f: &Function) -> Driver {
+        Driver {
+            // The scenarios give it a 64-bit reach.
+            device: Device::claim(segment, f, 64).unwrap(),
+            edu: Edu::map(segment, f),
+        }
+    }
+    /// Does a unit stand between it and memory?
+    fn covered(&self) -> bool {
+        self.device.place().is_some()
+    }
+    /// Send values `n..n + WORDS` of `from` to the same place in `to`,
+    /// through the device.
+    fn copy(&self, from: &Buffer<u32>, to: &Buffer<u32>, n: usize) {
+        self.edu.read_ram(from.iova(n).raw());
+        self.edu.write_ram(to.iova(n).raw());
+    }
+}
+
+/// A buffer for `d` with a different value in every place.
+fn pattern(d: &Driver, len: usize, seed: u32) -> Buffer<'_, u32> {
+    let mut b = d.device.buffer(len, false).unwrap();
+    (0..len).for_each(|n| b.write(n, seed.wrapping_add(n as u32).wrapping_mul(0x9E37_79B1)));
+    b
+}
+
+fn is_bus_master(segment: u16, bdf: Bdf) -> bool {
+    crate::pci::get().read(segment, bdf, COMMAND_STATUS) as u16 & command::BUS_MASTER != 0
+}
+
+// Data goes to the device and back through two buffers, also across a page
+// border and with an interrupt for each transfer, and only the part that
+// was sent changes. A buffer the device may only read stays as it is.
+ktest!(dma_driver_moves_data_through_its_buffers, {
+    let Some((segment, f)) = devices().next() else {
+        return;
+    };
+    let free = frames::free_bytes();
+    let d = Driver::new(segment, f);
+    assert!(is_bus_master(segment, f.bdf));
+    const PAGE: usize = PAGE_SIZE as usize / 4;
+    {
+        let from = pattern(&d, 3 * PAGE, 1);
+        let to = d.device.buffer::<u32>(3 * PAGE, true).unwrap();
+        assert!((0..3 * PAGE).all(|n| to.read(n) == 0));
+        let phys_shows = |b: &Buffer<u32>| b.iova(0).raw() == b.phys();
+        assert!(d.covered() || (phys_shows(&from) && phys_shows(&to)));
+        for n in [0, PAGE - WORDS / 2, 3 * PAGE - WORDS] {
+            d.copy(&from, &to, n);
+        }
+        let sent = |n: usize| {
+            [0, PAGE - WORDS / 2, 3 * PAGE - WORDS]
+                .iter()
+                .any(|s| (*s..s + WORDS).contains(&n))
+        };
+        for n in 0..3 * PAGE {
+            let want = if sent(n) { from.read(n) } else { 0 };
+            assert_eq!(to.read(n), want, "{n}");
+        }
+        if d.covered() {
+            let old: Vec<u32> = (0..WORDS).map(|n| from.read(n)).collect();
+            d.edu.read_ram(from.iova(WORDS).raw());
+            d.edu.write_ram(from.iova(0).raw());
+            assert!((0..WORDS).all(|n| from.read(n) == old[n]));
+        }
+
+        // With interrupts: one for each transfer, counted by the core.
+        if irq::controllers().is_some() {
+            const VECTOR: u8 = 0x93;
+            let sends = Sends::new(segment, f);
+            let m = level::claim_msi(VECTOR, sends.sender(), ignore).unwrap();
+            sends.message(m.message);
+            for k in 1..=3u32 {
+                let before = irq::count(VECTOR);
+                let end = crate::clock::now_ns() + 5_000_000_000;
+                d.edu
+                    .start(from.iova(k as usize).raw(), BUFFER, false, true);
+                while irq::count(VECTOR) == before {
+                    assert!(crate::clock::now_ns() < end, "no interrupt");
+                    core::hint::spin_loop();
+                }
+                d.edu.finish();
+                sends.acknowledge();
+                assert_eq!(irq::count(VECTOR), before + 1);
+                d.edu.write_ram(to.iova(0).raw());
+                assert_eq!(to.read(0), from.read(k as usize));
+            }
+            sends.quiet();
+            m.release();
+            // `Sends` puts the command register back as it found it: on.
+            drop(sends);
+            assert!(is_bus_master(segment, f.bdf));
+        }
+    }
+    let covered = d.covered();
+    drop(d);
+    assert!(!is_bus_master(segment, f.bdf));
+    for bridge in crate::pci::get().functions() {
+        let above = bridge.0 == segment && bridge.1.leads_to(f.bdf.bus());
+        assert!(!above || !is_bus_master(segment, bridge.1.bdf));
+    }
+    // Every page came back, but for tables (or the region), which are kept:
+    // so a second time costs none.
+    let once = frames::free_bytes();
+    assert!(once <= free);
+    let d = Driver::new(segment, f);
+    drop(pattern(&d, 3 * PAGE, 1));
+    drop(d);
+    assert_eq!(frames::free_bytes(), once, "covered: {covered}");
+});
+
+// A buffer that was given back is out of the device's reach at once, also
+// for a transfer that was under way; so is one of another device, and all
+// of them once the driver gives the device back.
+ktest!(dma_driver_reaches_nothing_it_gave_back, {
+    // The last one: the first has memory of its own to test with as well.
+    // QEMU 8.2's AMD unit takes any device behind a bridge for 00:00.0.
+    let seen = |(_, f): &(u16, &Function)| get().kind != Kind::AmdVi || f.bdf.bus() == 0;
+    let Some((segment, f)) = devices().filter(seen).last() else {
+        return;
+    };
+    let d = Driver::new(segment, f);
+    let from = pattern(&d, WORDS, 7);
+    d.edu.read_ram(from.iova(0).raw());
+    let mine = d.device.buffer::<u32>(WORDS, true).unwrap();
+    let (iova, phys) = (mine.iova(0).raw(), mine.phys());
+    d.edu.write_ram(iova);
+    assert_eq!(mine.read(5), from.read(5));
+    let word = |phys: u64| {
+        // SAFETY: RAM, in the direct map; volatile, as a device may write it.
+        unsafe { (phys_to_virt(phys) as *const u32).read_volatile() }
+    };
+    // Under way when the buffer goes.
+    d.edu.start(BUFFER, iova, true, false);
+    drop(mine);
+    let again = frames::alloc(0).unwrap();
+    fill(phys, 0xA5);
+    d.edu.finish();
+    if d.covered() {
+        assert_eq!(word(phys), 0xA5A5_A5A5);
+        d.edu.write_ram(iova);
+        assert_eq!(word(phys), 0xA5A5_A5A5);
+        // The same address, given out again, leads to the new buffer.
+        let new = d.device.buffer::<u32>(WORDS, true).unwrap();
+        assert_eq!(new.iova(0).raw(), iova);
+        d.edu.write_ram(iova);
+        assert_eq!(new.read(5), from.read(5));
+    } else {
+        // Nothing stops it, but the memory was no one else's: it is not
+        // given to the kernel, only to the next buffer.
+        assert_eq!(word(phys + 20), from.read(5));
+        assert_ne!(again, phys);
+        assert_eq!(d.device.buffer::<u32>(WORDS, true).unwrap().phys(), phys);
+    }
+    frames::free(again, 0).unwrap();
+
+    // Another device, by the first one's address.
+    let of = |segment, f: &Function| Source {
+        segment,
+        id: f.bdf.routing_id(),
+    };
+    let (first_segment, first) = devices().next().unwrap();
+    if first.bdf != f.bdf {
+        let mine = d.device.buffer::<u32>(WORDS, true).unwrap();
+        let other = Driver::new(first_segment, first);
+        let one_group = other.device.place() == d.device.place();
+        let group = super::domains::group(of(segment, f));
+        assert_eq!(
+            one_group,
+            !d.covered() || group.contains(&first.bdf.routing_id())
+        );
+        let theirs = pattern(&other, WORDS, 99);
+        other.edu.read_ram(theirs.iova(0).raw());
+        other.edu.write_ram(mine.iova(0).raw());
+        let landed = mine.read(5) == theirs.read(5);
+        assert_eq!(landed, one_group);
+        // Taken by a driver, it is no one else's.
+        assert!(Device::claim(first_segment, first, 64).is_err());
+    }
+
+    // The device back: its domain is there again for the next driver, but
+    // until then even its buffers' addresses lead nowhere.
+    let place = d.device.place();
+    let leaked = d.device.buffer::<u32>(WORDS, true).unwrap();
+    let (iova, phys) = (leaked.iova(0).raw(), leaked.phys());
+    core::mem::forget(leaked);
+    drop(from);
+    drop(d);
+    if place.is_some() {
+        let pci = crate::pci::get();
+        let edu = Edu::map(segment, f);
+        let off = pci.read(segment, f.bdf, COMMAND_STATUS) as u16;
+        pci.set_command(segment, f.bdf, off | command::BUS_MASTER);
+        edu.write_ram(iova);
+        // Unless a device that carries the same ID still needs it.
+        let group = super::domains::group(of(segment, f));
+        let shared = BLOCKING
+            .get()
+            .unwrap()
+            .allowed
+            .iter()
+            .any(|a| a.group == group);
+        assert_eq!(word(phys + 20) != 0, shared);
+        pci.set_command(segment, f.bdf, off);
+    }
+    let d = Driver::new(segment, f);
+    assert_eq!(d.device.place(), place);
+    // A leaked buffer stays the device's: its address is not reused.
+    let new = d.device.buffer::<u32>(WORDS, true).unwrap();
+    assert_ne!(new.iova(0).raw(), iova);
+    poll_faults();
+});
+
+// Addresses stay below what the device can send, and past the last one there
+// is an error, not a wrong address.
+ktest!(dma_driver_addresses_fit_the_device, {
+    let Some((segment, f)) = devices().next() else {
+        return;
+    };
+    let d = Device::claim(segment, f, 28).unwrap();
+    if d.place().is_some() {
+        let b = d.buffer::<u8>(3 * PAGE_SIZE as usize, true).unwrap();
+        assert!(b.iova(0).raw() >= 1 << 20);
+        assert!(b.iova(3 * PAGE_SIZE as usize - 1).raw() < 1 << 28);
+        assert!(d.buffer::<u8>(1 << 28, true).is_err());
+    }
+    assert!(d.buffer::<u64>(usize::MAX, true).is_err());
+    drop(d);
+    let d = Device::claim(segment, f, 12).unwrap();
+    assert!(d.buffer::<u8>(1, true).is_err());
 });

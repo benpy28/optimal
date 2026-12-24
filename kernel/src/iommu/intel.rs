@@ -15,6 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use optimal_iommu::domain::Domain;
 use optimal_iommu::interrupt::Interrupt;
 use optimal_iommu::ring::Commands;
 use optimal_iommu::vtd::build::{self, Tables};
@@ -35,6 +36,7 @@ use crate::mm::frames::phys_to_virt;
 pub struct Live {
     regs: Regs,
     caps: vtd::Caps,
+    tables: Tables,
     queue: Queue,
     /// Interrupts go through this.
     interrupts: Option<Table>,
@@ -98,7 +100,7 @@ pub fn turn_on_in(
     const NO_MEMORY: &str = "no memory for its tables";
     let mut pages = Pages;
     let mut tables = Tables::new(&mut pages, &caps, mode).ok_or(NO_MEMORY)?;
-    super::allow_all(allowed, |id, ranges| tables.allow(&mut pages, id, ranges));
+    super::domains::allow_all(allowed, |ids, ranges| tables.allow(&mut pages, ids, ranges));
     let root = tables.root_register().ok_or("root table out of reach")?;
     let width = match mode {
         Mode::Legacy => Width::Narrow,
@@ -134,6 +136,7 @@ pub fn turn_on_in(
     let mut live = Live {
         regs,
         caps,
+        tables,
         queue,
         interrupts: None,
     };
@@ -389,5 +392,60 @@ impl Live {
                 .write32(vtd::FAULT_STATUS, fault::Status::CLEAR_OVERFLOW);
         }
         status.overflow
+    }
+}
+
+/// Devices in and out of domains ([`super::domains`]).
+#[cfg_attr(
+    not(feature = "ktest"),
+    expect(dead_code, reason = "first used outside tests by drivers")
+)]
+impl Live {
+    pub fn domain(&mut self) -> Result<Domain, String> {
+        let domain = self.tables.domain(&mut Pages);
+        domain.map_err(|e| format!("no domain for it: {e:?}"))
+    }
+
+    /// Put a blocked source in a domain.
+    pub fn attach(&mut self, source: u16, domain: &mut Domain) -> Result<(), String> {
+        let done = self.tables.attach(&mut Pages, source, domain);
+        done.map_err(|e| format!("can't be put in a domain: {e:?}"))?;
+        self.forget_sources()
+    }
+
+    /// Block a source again.
+    pub fn detach(&mut self, source: u16) -> Result<(), String> {
+        let done = self.tables.detach(&mut Pages, source);
+        done.map_err(|e| format!("can't be blocked: {e:?}"))?;
+        self.forget_sources()
+    }
+
+    /// Forget who is in which domain. All of it: this is rare, and what a
+    /// unit tags the entries it cached with depends on its mode.
+    fn forget_sources(&mut self) -> Result<(), String> {
+        self.flush_writes()?;
+        self.queue
+            .submit(self.regs, Invalidate::Contexts(Scope::All))?;
+        if self.tables.mode() == Mode::Scalable {
+            self.queue
+                .submit(self.regs, Invalidate::Pasids(Scope::All))?;
+        }
+        self.queue
+            .submit(self.regs, Invalidate::Translations(Scope::All))?;
+        self.queue.wait(self.regs)
+    }
+
+    /// Forget a domain's translations, and wait for the requests using them.
+    /// `only_added`: pages were mapped where nothing was, which only units
+    /// with caching mode remember.
+    pub fn forget_domain(&mut self, domain: u16, only_added: bool) -> Result<(), String> {
+        self.flush_writes()?;
+        if only_added && !self.caps.caching_mode {
+            return Ok(());
+        }
+        let scope = Scope::Domain(domain);
+        self.queue
+            .submit(self.regs, Invalidate::Translations(scope))?;
+        self.queue.wait(self.regs)
     }
 }

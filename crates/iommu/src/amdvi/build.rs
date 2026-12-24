@@ -3,14 +3,14 @@
 //! exactly that memory at its own addresses, and the I/O APICs, whose
 //! interrupts go through a table.
 //!
-//! As in [`crate::vtd::build`], the table is filled in before a unit is
-//! pointed at it.
+//! As in [`crate::vtd::build`], those are filled in before a unit is
+//! pointed at the table, and drivers' devices get their domains later.
 
 use super::remap;
 use super::table::{self, ENTRIES, ENTRY_BYTES};
+use crate::domain::{Domain, Format};
 use crate::mem::{Memory, Range, Refused};
 
-const PAGE: u64 = 4096;
 /// Page-table levels: 4, which reach 48 bits and which every unit has.
 const LEVELS: u8 = 4;
 const END: u64 = 1 << 48;
@@ -18,7 +18,7 @@ const END: u64 = 1 << 48;
 const READ: u64 = 1 << 61;
 const WRITE: u64 = 1 << 62;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Tables {
     base: u64,
     next_domain: u32,
@@ -65,53 +65,47 @@ impl Tables {
         Some(interrupts)
     }
 
+    /// A new domain, with nothing mapped and no device in it.
+    pub fn domain(&mut self, mem: &mut impl Memory) -> Result<Domain, Refused> {
+        let id = u16::try_from(self.next_domain).map_err(|_| Refused::Domains)?;
+        let domain = Domain::new(mem, id, Format::AmdVi, LEVELS, END)?;
+        self.next_domain += 1;
+        Ok(domain)
+    }
+
     /// As [`crate::vtd::build::Tables::allow`].
     pub fn allow(
         &mut self,
         mem: &mut impl Memory,
-        source: u16,
+        sources: &[u16],
         ranges: &[Range],
-    ) -> Result<(), Refused> {
-        if ranges.iter().any(|r| r.last < r.first || r.last >= END) {
-            return Err(Refused::Range);
-        }
-        let domain = u16::try_from(self.next_domain).map_err(|_| Refused::Domains)?;
-        let top = mem.page().ok_or(Refused::Memory)?;
+    ) -> Result<Domain, Refused> {
+        Domain::holds(END, ranges)?;
+        let domain = self.domain(mem)?;
         for r in ranges {
-            for page in r.first / PAGE..=r.last / PAGE {
-                map(mem, top, page * PAGE, r.write).ok_or(Refused::Memory)?;
-            }
+            domain.map_same(mem, *r)?;
         }
+        for source in sources {
+            self.attach(mem, *source, &domain);
+        }
+        Ok(domain)
+    }
+
+    /// Put a source in a domain, before a unit is pointed at the table. In
+    /// one in use, [`dma_half`] has to be written as a whole.
+    pub fn attach(&self, mem: &mut impl Memory, source: u16, domain: &Domain) {
         let entry = self.base + u64::from(source) * ENTRY_BYTES;
-        mem.write(entry + 8, u64::from(domain));
-        // V and TV as in the blocked entry, and the paging mode in bits
-        // 11:9.
-        let mode = u64::from(LEVELS) << 9;
-        mem.write(entry, table::DMA_BLOCKED[0] | mode | top | READ | WRITE);
-        self.next_domain += 1;
-        Ok(())
+        let [low, high] = dma_half(domain);
+        mem.write(entry + 8, high);
+        mem.write(entry, low);
     }
 }
 
-/// Map one page to itself. Entries hold a present bit (0), the level of the
-/// table they point to (bits 11:9, 0 for a page), and IR and IW, which
-/// count at every level.
-fn map(mem: &mut impl Memory, top: u64, page: u64, write: bool) -> Option<()> {
-    let slot = |table: u64, level: u8| table + 8 * (page >> (12 + 9 * u32::from(level)) & 0x1FF);
-    let mut table = top;
-    for level in (1..LEVELS).rev() {
-        let at = slot(table, level);
-        let old = mem.read(at);
-        table = if old != 0 {
-            old & 0x000F_FFFF_FFFF_F000
-        } else {
-            let new = mem.page()?;
-            mem.write(at, new | u64::from(level) << 9 | READ | WRITE | 1);
-            new
-        };
-    }
-    let at = slot(table, 0);
-    let old = mem.read(at);
-    mem.write(at, old | page | READ | if write { WRITE } else { 0 } | 1);
-    Some(())
+/// The DMA half of the device table entry (bits 127:0) that puts a source in
+/// a domain: V and TV as in the blocked entry, the paging mode in bits 11:9,
+/// and the domain ID.
+pub fn dma_half(domain: &Domain) -> [u64; 2] {
+    let mode = u64::from(domain.levels()) << 9;
+    let low = table::DMA_BLOCKED[0] | mode | domain.top() | READ | WRITE;
+    [low, u64::from(domain.id)]
 }

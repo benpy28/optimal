@@ -21,12 +21,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use optimal_iommu::amdvi::build::Tables;
+use optimal_iommu::amdvi::build::{Tables, dma_half};
 use optimal_iommu::amdvi::event::Event;
 use optimal_iommu::amdvi::queue::{self, Command};
 use optimal_iommu::amdvi::remap as entries;
 use optimal_iommu::amdvi::table;
 use optimal_iommu::amdvi::{self, Control, Enable, Status};
+use optimal_iommu::domain::Domain;
 use optimal_iommu::interrupt::Deliver;
 use optimal_iommu::mem::Memory;
 use optimal_iommu::ring::{self, Commands, Log};
@@ -58,14 +59,17 @@ pub struct Live {
     log: Log,
     /// The device table in use, mapped.
     table: Mapped,
+    /// Hands out domain IDs. A unit's own from here on: each has caches of
+    /// its own.
+    tables: Tables,
     /// Interrupts are blocked but for what [`Live::set_interrupt`] let
     /// through.
     interrupts: bool,
 }
 
-/// Build a segment's device table: the value for its units' base register.
+/// Build a segment's device table.
 /// Interrupts of all but `ioapics` are blocked, or with `None` they pass.
-pub fn tables(allowed: &mut [Allowed], ioapics: Option<&[&IoApic]>) -> Result<u64, String> {
+pub fn tables(allowed: &mut [Allowed], ioapics: Option<&[&IoApic]>) -> Result<Tables, String> {
     const NO_MEMORY: &str = "no memory for its device table";
     let mut pages = Pages;
     let mut tables = Tables::new(&mut pages, ioapics.is_some()).ok_or(NO_MEMORY)?;
@@ -79,10 +83,8 @@ pub fn tables(allowed: &mut [Allowed], ioapics: Option<&[&IoApic]>) -> Result<u6
             entries::set(&mut pages, table, vector, entry);
         }
     }
-    super::allow_all(allowed, |id, ranges| tables.allow(&mut pages, id, ranges));
-    tables
-        .base_register()
-        .ok_or_else(|| "device table out of reach".into())
+    super::domains::allow_all(allowed, |ids, ranges| tables.allow(&mut pages, ids, ranges));
+    Ok(tables)
 }
 
 /// A device table: the kernel's, or one the firmware left in use.
@@ -140,12 +142,14 @@ fn inherited(info: &BootInfo, regs: Regs, ioapics: &[&IoApic]) -> Result<Mapped,
     }
 }
 
-/// Turn a unit on, with the device table `table` ([`tables`]), or with that
+/// Turn a unit on, with the device table `table` ([`tables`] made
+/// it: `tables`), or with that
 /// table's contents if it is on already. `ioapics` as for that.
 pub fn turn_on(
     info: &BootInfo,
     unit: &Unit,
     table: u64,
+    tables: Tables,
     ioapics: Option<&[&IoApic]>,
     warnings: &mut Vec<String>,
 ) -> Result<Live, String> {
@@ -182,6 +186,7 @@ pub fn turn_on(
         events: memory::page().ok_or(NO_MEMORY)?,
         log: Log::new(PAGE_SIZE, queue::ENTRY_BYTES).ok_or(NO_MEMORY)?,
         table: old.unwrap_or(own),
+        tables,
         interrupts: ioapics.is_some(),
     };
     // Both queues off while their registers change, should firmware have
@@ -461,5 +466,53 @@ impl Live {
         unsafe { at.write_volatile(event) };
         let next = (tail + queue::ENTRY_BYTES) % PAGE_SIZE;
         self.regs.write64(amdvi::EVENT_TAIL, next);
+    }
+}
+
+/// Devices in and out of domains ([`super::domains`]).
+#[cfg_attr(
+    not(feature = "ktest"),
+    expect(dead_code, reason = "first used outside tests by drivers")
+)]
+impl Live {
+    pub fn domain(&mut self) -> Result<Domain, String> {
+        let domain = self.tables.domain(&mut Pages);
+        domain.map_err(|e| format!("no domain for it: {e:?}"))
+    }
+
+    /// Put a blocked source in a domain.
+    pub fn attach(&mut self, source: u16, domain: &Domain) -> Result<(), String> {
+        self.set_dma(source, dma_half(domain))
+    }
+
+    /// Block a source again.
+    pub fn detach(&mut self, source: u16) -> Result<(), String> {
+        let [low, high, ..] = table::DMA_BLOCKED;
+        self.set_dma(source, [low, high])
+    }
+
+    /// Between blocked and one domain a single write of the entry's DMA half
+    /// is the whole change.
+    fn set_dma(&mut self, source: u16, half: [u64; 2]) -> Result<(), String> {
+        let row = u64::from(source);
+        if row >= self.table.entries {
+            return Err(format!("the device table has no entry for ID {source:#x}"));
+        }
+        if !cpu::has_cmpxchg16b() {
+            return Err("the CPU can't write half an entry at once".into());
+        }
+        let old = self.table.half(row, 0)[1] as u16;
+        self.table.put(row, 0, half);
+        self.submit(Command::DeviceEntry(source))?;
+        self.submit(Command::Domain(old))?;
+        self.wait()
+    }
+
+    /// Forget a domain's translations, and wait for the requests using them.
+    /// Also after pages were only added: some units remember that nothing
+    /// was there.
+    pub fn forget_domain(&mut self, domain: u16) -> Result<(), String> {
+        self.submit(Command::Domain(domain))?;
+        self.wait()
     }
 }
