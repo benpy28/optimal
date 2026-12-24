@@ -155,6 +155,10 @@ struct Ctx {
     /// Inside the argument of an `:is()` or `:where()`, which has already
     /// been checked to be an `<any-value>`, nested arguments included.
     any_value_checked: bool,
+    /// Directly inside the argument of `:is()`, `:where()` or `:not()`: the
+    /// default namespace doesn't affect a subject without a type or
+    /// universal selector (4.2, 4.3).
+    logical_argument: bool,
 }
 
 impl Ctx {
@@ -165,6 +169,7 @@ impl Ctx {
         in_has: false,
         after_element_backed: None,
         any_value_checked: false,
+        logical_argument: false,
     };
 
     fn deeper(self) -> Result<Ctx, SelectorError> {
@@ -379,7 +384,31 @@ impl<'p, 'a> Parser<'p, 'a> {
             pseudo_before = !unit.pseudos.is_empty();
             rest.push((combinator, unit));
         }
-        Ok(Selector { first, rest })
+        let mut sel = Selector { first, rest };
+        self.imply_default_namespace(&mut sel, ctx);
+        Ok(sel)
+    }
+
+    /// "If a default namespace is declared, compound selectors without type
+    /// selectors in them still only match elements in that default
+    /// namespace" (5.3), except the subject in `:is()`, `:where()` and
+    /// `:not()`.
+    fn imply_default_namespace(&self, sel: &mut Selector, ctx: Ctx) {
+        let Some(url) = self.ns.default_namespace() else {
+            return;
+        };
+        let exempt = usize::from(ctx.logical_argument);
+        let affected = sel.rest.len() + 1 - exempt;
+        let units = std::iter::once(&mut sel.first).chain(sel.rest.iter_mut().map(|(_, u)| u));
+        for unit in units.take(affected) {
+            if !matches!(
+                unit.compound.first(),
+                Some(Simple::Type { .. } | Simple::Universal { .. })
+            ) {
+                unit.compound
+                    .insert(0, Simple::DefaultNamespace(url.into()));
+            }
+        }
     }
 
     /// A `<complex-selector-unit>` at `s[*pos]`. Stops at whitespace, a
@@ -657,6 +686,7 @@ impl<'p, 'a> Parser<'p, 'a> {
         let logical = Ctx {
             no_pseudo_elements: true,
             compound_only: ctx.compound_only || ctx.after_element_backed.is_some(),
+            logical_argument: true,
             ..inner
         };
         // Arguments of the other pseudo-classes start afresh, apart from
@@ -665,6 +695,7 @@ impl<'p, 'a> Parser<'p, 'a> {
             no_pseudo_elements: true,
             compound_only: false,
             after_element_backed: None,
+            logical_argument: false,
             ..inner
         };
         if is("is") || is("where") {
@@ -770,6 +801,7 @@ impl<'p, 'a> Parser<'p, 'a> {
         let ctx = Ctx {
             compound_only: true,
             after_element_backed: None,
+            logical_argument: false,
             ..inner
         };
         let sel = self.complex(s, 0, ctx)?;

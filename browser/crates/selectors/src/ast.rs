@@ -94,6 +94,11 @@ pub enum Simple {
         /// The prefix to serialize before `|`, if one is needed.
         prefix: Option<Box<str>>,
     },
+    /// What a declared default namespace adds to a compound selector with no
+    /// type or universal selector (5.3): only elements in this namespace.
+    /// Not written in the selector, so it serializes to nothing and has no
+    /// specificity. Comes first in the compound selector.
+    DefaultNamespace(Box<str>),
     /// An ID selector (6.7).
     Id(Box<str>),
     /// A class selector (6.6).

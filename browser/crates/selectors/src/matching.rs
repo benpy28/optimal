@@ -31,18 +31,29 @@
 //!   that match `S`;
 //! - for each part of each relative selector in `:has()`, whether the rest
 //!   of it can be found from an element;
-//! - the canonical form of each `:lang()` range and content language.
+//! - the canonical form of each `:lang()` range and content language;
+//! - whether `:host-context()` matches, the slot each assigned element ends
+//!   up in, and what each shadow host's `exportparts` forwards.
 //!
-//! Not matched yet, because the DOM has no shadow trees: `:host`,
-//! `:host()`, `:host-context()`, `:has-slotted`, `::slotted()` and
-//! `::part()` never match. A selector whose subject is a pseudo-element
-//! never matches an element ("match a selector against an element");
-//! matching pseudo-elements comes with the cascade.
+//! A shadow tree's own selectors are matched by a [`MatchSession`] made with
+//! [`MatchSession::in_shadow_tree`] (css-shadow-1). There the shadow host
+//! stands in for the shadow root, as the featureless parent of the tree's
+//! top elements: only `:host`, `:host()`, `:host-context()`, and `:has()`
+//! and the logical combinations with them, match it. (selectors-4 8.4 also
+//! makes `:scope` with no scoping root equivalent to `:host`; css-shadow-1's
+//! list leaves it out, and so do web-platform-tests, which are followed.)
+//!
+//! A selector whose subject is a pseudo-element never matches an element
+//! ("match a selector against an element"). `::slotted()` and `::part()`
+//! represent real elements of other trees, which
+//! [`MatchSession::matches_slotted_or_part`] asks about. Matching other
+//! pseudo-elements (also after these two, and those that `exportparts`
+//! forwards) comes with the cascade.
 
 use crate::ast::*;
 use crate::lang::{Range, Tag};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// An element of the tree being matched: a cheap handle (an index, or a
@@ -102,6 +113,25 @@ pub trait Element: Clone + Eq + Hash {
     /// (`:root`, `:empty`, `:scope`, the child-indexed and typed
     /// child-indexed ones) or the shadow tree ones.
     fn state(&self, pc: PseudoClassKeyword) -> bool;
+    /// The shadow host of the shadow tree this element is in, or `None` in
+    /// a document or any other tree. Defaults to `None`, for a DOM without
+    /// shadow trees.
+    fn containing_shadow_host(&self) -> Option<Self> {
+        None
+    }
+    /// The first element child of the element's shadow root, if it has one.
+    fn first_shadow_child(&self) -> Option<Self> {
+        None
+    }
+    /// The slot the element is assigned to (DOM: its assigned slot, whether
+    /// the shadow root is open or closed).
+    fn assigned_slot(&self) -> Option<Self> {
+        None
+    }
+    /// What a slot in a shadow tree holds; `None` for any other element.
+    fn slot_contents(&self) -> Option<SlotContents> {
+        None
+    }
     /// Whether the element's custom state set holds `name` (`:state()`).
     fn custom_state(&self, name: &str) -> bool;
     /// Calls `f` with the element's content language as a BCP 47 tag, empty
@@ -120,6 +150,19 @@ pub enum Direction {
     Rtl,
 }
 
+/// What a slot in a shadow tree holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotContents {
+    /// No node is assigned to it, so it shows its own children.
+    Fallback,
+    /// Nodes are assigned to it, but they flatten to nothing: all are slots
+    /// that hold nothing and have no children to fall back to.
+    Empty,
+    /// Nodes, text included, once its assigned nodes are flattened (DOM:
+    /// "find flattened slottables").
+    Slotted,
+}
+
 /// What `:scope` represents (8.4).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scope<E> {
@@ -129,9 +172,9 @@ pub enum Scope<E> {
     Element(E),
     /// A virtual scoping root: the document or document fragment at the
     /// root of a tree, which acts as the parent of its element children
-    /// (those that share `first_child`'s parent). It is featureless: only `:scope` (and selectors made
-    /// of it) matches it, and it can't be the subject. `first_child` is its
-    /// first element child.
+    /// (those that share `first_child`'s parent). It is featureless: only `:scope`
+    /// (and selectors made of it) matches it, and it can't be the subject.
+    /// `first_child` is its first element child.
     Root {
         /// The first element child of the document or fragment.
         first_child: Option<E>,
@@ -181,21 +224,7 @@ pub fn matches<E: Element>(list: &SelectorList, element: &E, cx: &MatchContext<'
 /// scoping root and match `list`, in tree order. The scope must be an element
 /// or a virtual root.
 pub fn query_all<E: Element>(list: &SelectorList, cx: &MatchContext<'_, E>) -> Vec<E> {
-    let session = MatchSession::new(cx);
-    let (first, stop) = match &cx.scope {
-        Scope::Element(e) => (e.first_element_child(), Some(e.clone())),
-        Scope::Root { first_child } => (first_child.clone(), None),
-        Scope::None => panic!("query_all needs a scoping root"),
-    };
-    let mut out = Vec::new();
-    let mut next = first;
-    while let Some(e) = next {
-        if session.matches(list, &e) {
-            out.push(e.clone());
-        }
-        next = following_in_subtree(&e, stop.as_ref());
-    }
-    out
+    MatchSession::new(cx).query_all(list)
 }
 
 /// Matching many elements in one context, with the caches described in
@@ -205,26 +234,48 @@ pub fn query_all<E: Element>(list: &SelectorList, cx: &MatchContext<'_, E>) -> V
 /// change during it.
 pub struct MatchSession<'s, E> {
     cx: &'s MatchContext<'s, E>,
+    /// The host of the shadow tree whose selectors are matched.
+    host: Option<E>,
     caches: Caches<E>,
 }
 
 impl<'s, E: Element> MatchSession<'s, E> {
-    /// A session with empty caches.
+    /// A session with empty caches, for selectors that belong to a document
+    /// (or any tree that isn't a shadow tree).
     pub fn new(cx: &'s MatchContext<'s, E>) -> Self {
         MatchSession {
             cx,
+            host: None,
             caches: Caches::default(),
+        }
+    }
+
+    /// A session with empty caches, for selectors "in the context of a
+    /// shadow tree" (css-shadow-1): those of a style sheet in the shadow
+    /// tree of `host`, or passed to `querySelector()` on its shadow root or
+    /// an element in it (with that as the scoping root). It matches them
+    /// against the elements of the shadow tree, and against `host` itself.
+    pub fn in_shadow_tree(cx: &'s MatchContext<'s, E>, host: E) -> Self {
+        MatchSession {
+            cx,
+            host: Some(host),
+            caches: Caches::default(),
+        }
+    }
+
+    fn matcher<'a>(&'a self, nesting: &'a [&'a SelectorList]) -> Matcher<'a, E> {
+        Matcher {
+            cx: self.cx,
+            host: self.host.as_ref(),
+            view: View::Tree,
+            nesting,
+            caches: &self.caches,
         }
     }
 
     /// Whether any selector in `list` matches `element`, as [`matches()`].
     pub fn matches(&self, list: &'s SelectorList, element: &E) -> bool {
-        Matcher {
-            cx: self.cx,
-            nesting: self.cx.nesting,
-            caches: &self.caches,
-        }
-        .list(list, &Node::El(element.clone()))
+        self.matches_nested(list, self.cx.nesting, element)
     }
 
     /// Whether any selector in `list` matches `element`, with `nesting` as
@@ -240,12 +291,47 @@ impl<'s, E: Element> MatchSession<'s, E> {
         nesting: &[&'s SelectorList],
         element: &E,
     ) -> bool {
-        Matcher {
-            cx: self.cx,
-            nesting,
-            caches: &self.caches,
+        let node = if self.host.as_ref() == Some(element) {
+            Node::Root
+        } else {
+            Node::El(element.clone())
+        };
+        self.matcher(nesting).list(list, &node)
+    }
+
+    /// Whether `element` is represented by a `::slotted()` or `::part()`
+    /// pseudo-element that any selector in `list` ends with, with `nesting`
+    /// as for [`Self::matches_nested`]. `element` is then usually in another
+    /// tree than the selectors: in the tree of the shadow host or further
+    /// out for `::slotted()`, in a shadow tree further in for `::part()`.
+    /// Pseudo-classes after the pseudo-element (`::part(x):hover`) must match
+    /// it too. A selector that goes on to another pseudo-element
+    /// (`::part(x)::before`) represents no element, so it doesn't match.
+    pub fn matches_slotted_or_part(
+        &self,
+        list: &'s SelectorList,
+        nesting: &[&'s SelectorList],
+        element: &E,
+    ) -> bool {
+        self.matcher(nesting).slotted_or_part(list, element)
+    }
+
+    /// "Match a selector against a tree", as [`query_all`].
+    pub fn query_all(&self, list: &'s SelectorList) -> Vec<E> {
+        let (first, stop) = match &self.cx.scope {
+            Scope::Element(e) => (e.first_element_child(), Some(e)),
+            Scope::Root { first_child } => (first_child.clone(), None),
+            Scope::None => panic!("query_all needs a scoping root"),
+        };
+        let mut out = Vec::new();
+        let mut next = first;
+        while let Some(e) = next {
+            if self.matches(list, &e) {
+                out.push(e.clone());
+            }
+            next = following_in_subtree(&e, stop);
         }
-        .list(list, &Node::El(element.clone()))
+        out
     }
 }
 
@@ -270,11 +356,28 @@ fn following_in_subtree<E: Element>(e: &E, root: Option<&E>) -> Option<E> {
     }
 }
 
-/// An element, or the virtual scoping root.
+/// An element, or the featureless root above the tree's top elements: the
+/// virtual scoping root, the shadow host seen from its shadow tree, or both
+/// at once (the shadow root as the scoping root).
 #[derive(Clone, Debug, PartialEq)]
 enum Node<E> {
     El(E),
     Root,
+}
+
+/// How a selector sees the elements it is matched against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum View {
+    /// As elements of the session's tree, with its shadow host as the root.
+    Tree,
+    /// As elements of the tree they are in, from inside `:host()`,
+    /// `:host-context()` or `::slotted()`: nothing is a shadow host.
+    Light,
+    /// As the pseudo-element that represents them, from the pseudo-classes
+    /// after `::slotted()` or `::part()`: tree structure, `:has()`,
+    /// `:scope` and the `:host` family never match (css-pseudo-4 section
+    /// 5), and there are no parents or siblings.
+    Pseudo,
 }
 
 /// The outcome of matching part of a complex selector. A failure says
@@ -294,6 +397,8 @@ enum Res {
 
 struct Matcher<'c, E> {
     cx: &'c MatchContext<'c, E>,
+    host: Option<&'c E>,
+    view: View,
     /// The rules `&` stands for at this point (a suffix of cx.nesting is
     /// dropped as `&` is followed outwards).
     nesting: &'c [&'c SelectorList],
@@ -301,10 +406,10 @@ struct Matcher<'c, E> {
 }
 
 /// Where a selector sits during one call: its address (the selectors are
-/// borrowed for the whole call, so no two share one) and how many nesting
-/// rules `&` can still stand for, which is all its matching depends on
-/// besides the element.
-type SelKey = (usize, usize);
+/// borrowed for the whole call, so no two share one), how many nesting
+/// rules `&` can still stand for, and the view (`&` can reach one selector
+/// in several), which is all its matching depends on besides the element.
+type SelKey = (usize, usize, View);
 
 /// An element's 1-based index among the siblings that match an `of S`
 /// argument, and how many match; `None` if it doesn't match.
@@ -324,6 +429,9 @@ struct Position {
 /// the element it starts from (`None` for the virtual root).
 type HasKey<E> = (SelKey, usize, Option<E>);
 
+/// Inner part names -> the outer names they are forwarded under.
+type PartNames = HashMap<Vec<u8>, Vec<Vec<u8>>>;
+
 /// The caches of one call (see the module documentation). Each holds
 /// results that depend only on the tree and the selector, never on the
 /// subject being matched.
@@ -338,6 +446,16 @@ struct Caches<E> {
     of: RefCell<HashMap<(SelKey, E), OfIndex>>,
     /// Whether a search of `:has()` succeeds (see `Matcher::leads_to`).
     has: RefCell<HashMap<HasKey<E>, bool>>,
+    /// `:host-context()` argument -> whether it matches for the session's
+    /// host.
+    host_context: RefCell<HashMap<SelKey, bool>>,
+    /// An element, or a slot that is passed on the way out from it -> the
+    /// slot of the session's shadow tree it ends up in (see
+    /// `Matcher::slot_for`).
+    slot: RefCell<HashMap<E, Option<E>>>,
+    /// Shadow host -> the outer names it gives each part name (its
+    /// `exportparts`).
+    forwards: RefCell<HashMap<E, PartNames>>,
     /// `:lang()` argument (by address) -> its ranges, canonicalized.
     ranges: RefCell<HashMap<usize, Vec<Range>>>,
     /// Content language -> its canonical form.
@@ -351,6 +469,9 @@ impl<E> Default for Caches<E> {
             position: RefCell::default(),
             of: RefCell::default(),
             has: RefCell::default(),
+            host_context: RefCell::default(),
+            slot: RefCell::default(),
+            forwards: RefCell::default(),
             ranges: RefCell::default(),
             tags: RefCell::default(),
         }
@@ -445,45 +566,99 @@ fn eq(a: &[u8], b: &[u8], ascii_ci: bool) -> bool {
     }
 }
 
+/// What a selector list gives when some of its selectors aren't allowed to
+/// match, which are `None` (selectors-4, "Featureless Elements"): `None` if
+/// none is, otherwise whether any matches.
+fn any_allowed(results: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut out = None;
+    for r in results {
+        if r == Some(true) {
+            return r;
+        }
+        out = out.or(r);
+    }
+    out
+}
+
 impl<'c, E: Element> Matcher<'c, E> {
+    fn key<T>(&self, selector: &T) -> SelKey {
+        (
+            std::ptr::from_ref(selector) as usize,
+            self.nesting.len(),
+            self.view,
+        )
+    }
+
+    fn with_view(&self, view: View) -> Self {
+        Matcher { view, ..*self }
+    }
+
+    /// The matcher for the rule that `&` stands for, and its selectors;
+    /// `None` outside nesting.
+    fn nesting_parent(&self) -> Option<(Self, &'c SelectorList)> {
+        let (last, outer) = self.nesting.split_last()?;
+        let outer = Matcher {
+            nesting: outer,
+            ..*self
+        };
+        Some((outer, last))
+    }
+
+    /// The shadow host that stands in for the root of the tree.
+    fn shadow_host(&self) -> Option<&'c E> {
+        self.host.filter(|_| self.view == View::Tree)
+    }
+
     fn list(&self, list: &SelectorList, node: &Node<E>) -> bool {
         list.0.iter().any(|s| self.complex(s, node) == Res::Matched)
     }
 
     fn parent(&self, n: &Node<E>) -> Option<Node<E>> {
-        match n {
-            Node::El(e) => match e.parent_element() {
-                Some(p) => Some(Node::El(p)),
-                // A child of the virtual root, if it is the scoping root.
-                None => match &self.cx.scope {
-                    Scope::Root {
-                        first_child: Some(f),
-                    } if f.same_parent(e) => Some(Node::Root),
-                    _ => None,
-                },
-            },
-            Node::Root => None,
+        let Node::El(e) = n else { return None };
+        if self.view == View::Pseudo {
+            return None;
         }
+        if let Some(p) = e.parent_element() {
+            return Some(Node::El(p));
+        }
+        // A child of the virtual root or of the shadow root, if that is
+        // what the selector sees as its root.
+        let under_scope = matches!(
+            &self.cx.scope,
+            Scope::Root { first_child: Some(f) } if f.same_parent(e)
+        );
+        let under_host = self.shadow_host().is_some()
+            && e.containing_shadow_host().as_ref() == self.shadow_host();
+        (under_scope || under_host).then_some(Node::Root)
     }
 
-    fn prev_sibling(n: &Node<E>) -> Option<Node<E>> {
+    fn prev_sibling(&self, n: &Node<E>) -> Option<Node<E>> {
         match n {
-            Node::El(e) => e.prev_sibling_element().map(Node::El),
-            Node::Root => None,
+            Node::El(e) if self.view != View::Pseudo => e.prev_sibling_element().map(Node::El),
+            _ => None,
         }
     }
 
     /// Match the complex selector `sel` with its subject at `node` ("match
     /// a complex selector against an element", 17.2), right to left.
     fn complex(&self, sel: &Selector, node: &Node<E>) -> Res {
-        let unit = |i: usize| {
-            if i == 0 {
-                &sel.first
-            } else {
-                &sel.rest[i - 1].1
-            }
-        };
+        if !self.unit(sel.rest.last().map_or(&sel.first, |(_, u)| u), node) {
+            Res::Local
+        } else if sel.rest.is_empty() {
+            Res::Matched
+        } else {
+            self.leftwards(sel, node)
+        }
+    }
+
+    /// The rest of `sel`, to the left of its subject, which matched at
+    /// `node`; there must be a rest.
+    fn leftwards(&self, sel: &Selector, node: &Node<E>) -> Res {
         let comb = |i: usize| sel.rest[i - 1].0;
+        let unit = |i: usize| match i {
+            0 => &sel.first,
+            _ => &sel.rest[i - 1].1,
+        };
         // Matching unit i at n: `None` if it matches and there is more to
         // match to its left.
         let at = |i: usize, n: &Node<E>| -> Option<bool> {
@@ -493,14 +668,9 @@ impl<'c, E: Element> Matcher<'c, E> {
             (i == 0).then_some(true)
         };
         let top = sel.rest.len();
-        match at(top, node) {
-            Some(true) => return Res::Matched,
-            Some(false) => return Res::Local,
-            None => {}
-        }
         // Searches that walk (descendant and subsequent-sibling
         // combinators) are cached by the element they start from.
-        let key = (std::ptr::from_ref(sel) as usize, self.nesting.len());
+        let key = self.key(sel);
         let cached = |i: usize| {
             matches!(
                 comb(i),
@@ -551,7 +721,7 @@ impl<'c, E: Element> Matcher<'c, E> {
             }
             let next = match c {
                 Combinator::Descendant | Combinator::Child => self.parent(cur),
-                Combinator::NextSibling | Combinator::SubsequentSibling => Self::prev_sibling(cur),
+                Combinator::NextSibling | Combinator::SubsequentSibling => self.prev_sibling(cur),
             };
             let Some(next) = next else {
                 let out = match c {
@@ -595,49 +765,225 @@ impl<'c, E: Element> Matcher<'c, E> {
             return false;
         }
         match node {
-            Node::El(e) => unit.compound.iter().all(|s| self.simple(s, e)),
-            // The virtual root is featureless: each simple selector must be
-            // allowed to match it, and :has() only counts beside another.
-            Node::Root => {
-                unit.compound.iter().all(|s| self.simple_on_root(s))
-                    && unit
-                        .compound
-                        .iter()
-                        .any(|s| !matches!(s, Simple::PseudoClass(PseudoClass::Has(_))))
-            }
+            Node::El(e) => self.compound(&unit.compound, e),
+            Node::Root => self.compound_on_root(&unit.compound) == Some(true),
         }
     }
 
-    /// A simple selector against the featureless virtual root.
-    fn simple_on_root(&self, s: &Simple) -> bool {
-        match s {
-            Simple::PseudoClass(PseudoClass::Keyword(PseudoClassKeyword::Scope)) => true,
-            Simple::Nesting if self.nesting.is_empty() => true,
+    /// A compound selector against the featureless root (selectors-4,
+    /// "Featureless Elements"): `None` if it isn't allowed to match, which
+    /// takes every simple selector being allowed to, and one that isn't
+    /// `:has()`.
+    fn compound_on_root(&self, compound: &[Simple]) -> Option<bool> {
+        let mut out = true;
+        let mut only_has = true;
+        for s in compound {
+            if let Simple::DefaultNamespace(_) = s {
+                // "The default namespace does not prevent the match."
+                continue;
+            }
+            out &= self.simple_on_root(s)?;
+            only_has &= matches!(s, Simple::PseudoClass(PseudoClass::Has(_)));
+        }
+        (!only_has).then_some(out)
+    }
+
+    /// A complex selector with the featureless root as its subject: allowed
+    /// to match if its last compound selector is. Nothing is above or
+    /// beside the root, so only a lone compound selector matches.
+    fn complex_on_root(&self, sel: &Selector) -> Option<bool> {
+        let subject = sel.rest.last().map_or(&sel.first, |(_, u)| u);
+        if !subject.pseudos.is_empty() {
+            return None;
+        }
+        Some(self.compound_on_root(&subject.compound)? && sel.rest.is_empty())
+    }
+
+    fn list_on_root(&self, list: &SelectorList) -> Option<bool> {
+        any_allowed(list.0.iter().map(|s| self.complex_on_root(s)))
+    }
+
+    /// A simple selector against the featureless root: `None` if it isn't
+    /// allowed to match it.
+    fn simple_on_root(&self, s: &Simple) -> Option<bool> {
+        let pc = match s {
             Simple::Nesting => {
-                let (last, outer) = self.nesting.split_last().expect("not empty");
-                Matcher {
-                    cx: self.cx,
-                    nesting: outer,
-                    caches: self.caches,
-                }
-                .list(last, &Node::Root)
+                return match self.nesting_parent() {
+                    Some((outer, list)) => outer.list_on_root(list),
+                    None => self.root_is_scope().then_some(true),
+                };
             }
-            Simple::PseudoClass(PseudoClass::Is(f) | PseudoClass::Where(f)) => {
-                self.forgiving(f, &Node::Root)
+            Simple::PseudoClass(pc) => pc,
+            _ => return None,
+        };
+        match pc {
+            PseudoClass::Keyword(PseudoClassKeyword::Scope) => self.root_is_scope().then_some(true),
+            PseudoClass::Keyword(PseudoClassKeyword::Host) => self.shadow_host().map(|_| true),
+            PseudoClass::Host(arg) => self
+                .shadow_host()
+                .map(|h| self.with_view(View::Light).compound(arg, h)),
+            PseudoClass::HostContext(arg) => self.shadow_host().map(|h| self.host_context(arg, h)),
+            PseudoClass::Is(f) | PseudoClass::Where(f) => {
+                any_allowed(f.0.iter().map(|item| match item {
+                    ForgivingItem::Valid(s) => self.complex_on_root(s),
+                    ForgivingItem::Invalid(_) => None,
+                }))
             }
-            Simple::PseudoClass(PseudoClass::Has(rel)) => self.has(rel, &Node::Root),
-            // :not() can only match when its argument is allowed to match
-            // and doesn't; every selector allowed to match the virtual root
-            // does match it.
-            _ => false,
+            PseudoClass::Not(list) => self.list_on_root(list).map(|m| !m),
+            PseudoClass::Has(rel) => Some(self.has(rel, &Node::Root)),
+            _ => None,
         }
     }
 
-    fn forgiving(&self, f: &Forgiving, node: &Node<E>) -> bool {
-        f.0.iter().any(|item| match item {
-            ForgivingItem::Valid(s) => self.complex(s, node) == Res::Matched,
-            ForgivingItem::Invalid(_) => false,
+    /// Whether the featureless root is the scoping root.
+    fn root_is_scope(&self) -> bool {
+        match &self.cx.scope {
+            Scope::Root { .. } => true,
+            Scope::Element(e) => self.shadow_host() == Some(e),
+            Scope::None => false,
+        }
+    }
+
+    /// `:host-context()`: whether the shadow host or one of its
+    /// shadow-including ancestors matches `arg`.
+    fn host_context(&self, arg: &Vec<Simple>, host: &E) -> bool {
+        let key = self.key(arg);
+        if let Some(known) = self.caches.host_context.borrow().get(&key) {
+            return *known;
+        }
+        let light = self.with_view(View::Light);
+        let mut next = Some(host.clone());
+        let mut found = false;
+        while let Some(e) = next {
+            found = light.compound(arg, &e);
+            if found {
+                break;
+            }
+            next = e.parent_element().or_else(|| e.containing_shadow_host());
+        }
+        self.caches.host_context.borrow_mut().insert(key, found);
+        found
+    }
+
+    /// See [`MatchSession::matches_slotted_or_part`].
+    fn slotted_or_part(&self, list: &SelectorList, e: &E) -> bool {
+        list.0.iter().any(|sel| {
+            let subject = sel.rest.last().map_or(&sel.first, |(_, u)| u);
+            let [pseudo] = &subject.pseudos[..] else {
+                return false;
+            };
+            // Whether the pseudo-element's originating element matches.
+            let origin = |n: &Node<E>| {
+                let compound = match n {
+                    Node::El(o) => self.compound(&subject.compound, o),
+                    Node::Root => self.compound_on_root(&subject.compound) == Some(true),
+                };
+                compound && (sel.rest.is_empty() || self.leftwards(sel, n) == Res::Matched)
+            };
+            let represents = match &pseudo.element {
+                PseudoElement::Slotted(arg) => self.slot_for(e).is_some_and(|slot| {
+                    self.with_view(View::Light).compound(arg, e) && origin(&Node::El(slot))
+                }),
+                PseudoElement::Part(names) => self.part_hosts(e, names, origin),
+                _ => false,
+            };
+            represents && {
+                let view = self.with_view(View::Pseudo);
+                pseudo.classes.iter().all(|pc| view.pseudo_class(pc, e))
+            }
         })
+    }
+
+    /// The slot of the session's shadow tree that `e` is assigned to, after
+    /// flattening. A slot's own fallback children aren't assigned to it, but
+    /// are to the slots it is assigned to itself in turn.
+    fn slot_for(&self, e: &E) -> Option<E> {
+        let host = self.shadow_host()?;
+        // Slots are replaced with what they hold.
+        if e.slot_contents().is_some() {
+            return None;
+        }
+        // The elements passed on the way up share the answer.
+        let mut path = Vec::new();
+        let mut at = e.clone();
+        let found = loop {
+            if let Some(known) = self.caches.slot.borrow().get(&at) {
+                break known.clone();
+            }
+            path.push(at.clone());
+            let Some(parent) = at.parent_element() else {
+                break None;
+            };
+            at = match at.assigned_slot() {
+                // The parent of an assigned node is the slot's shadow host.
+                Some(slot) if parent == *host => break Some(slot),
+                Some(slot) => slot,
+                None if parent.slot_contents() == Some(SlotContents::Fallback) => parent,
+                None => break None,
+            };
+        };
+        let mut slots = self.caches.slot.borrow_mut();
+        for e in path {
+            slots.insert(e, found.clone());
+        }
+        found
+    }
+
+    /// Whether `e` is a part under all of `names` of some shadow host in the
+    /// session's tree (or of the session's own host) that `origin` accepts:
+    /// `e` is in the host's shadow tree, or in one further in whose hosts
+    /// forward it (css-shadow-1, "calculate the part element map").
+    fn part_hosts(&self, e: &E, names: &[Box<str>], origin: impl Fn(&Node<E>) -> bool) -> bool {
+        let Some(part) = e.attribute(b"", b"part") else {
+            return false;
+        };
+        let mut exposed: HashSet<Vec<u8>> = part
+            .split(|&b| is_ws(b))
+            .filter(|w| !w.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect();
+        let mut next = e.containing_shadow_host();
+        while let Some(h) = next {
+            let outer = h.containing_shadow_host();
+            let node = if self.shadow_host() == Some(&h) {
+                Some(Node::Root)
+            } else if outer.as_ref() == self.shadow_host() {
+                Some(Node::El(h.clone()))
+            } else {
+                None
+            };
+            if let Some(node) = node
+                && names.iter().all(|n| exposed.contains(n.as_bytes()))
+                && origin(&node)
+            {
+                return true;
+            }
+            let mut forwards = self.caches.forwards.borrow_mut();
+            let forwards = forwards.entry(h).or_insert_with_key(|h| {
+                let mut map: HashMap<_, Vec<_>> = HashMap::new();
+                for (inner, outer) in
+                    part_mappings(h.attribute(b"", b"exportparts").unwrap_or_default())
+                {
+                    map.entry(inner.to_vec()).or_default().push(outer.to_vec());
+                }
+                map
+            });
+            exposed = exposed
+                .iter()
+                .filter_map(|name| forwards.get(name))
+                .flatten()
+                .cloned()
+                .collect();
+            if exposed.is_empty() {
+                return false;
+            }
+            next = outer;
+        }
+        false
+    }
+
+    fn compound(&self, compound: &[Simple], e: &E) -> bool {
+        compound.iter().all(|s| self.simple(s, e))
     }
 
     fn simple(&self, s: &Simple, e: &E) -> bool {
@@ -651,6 +997,7 @@ impl<'c, E: Element> Matcher<'c, E> {
                     }
             }
             Simple::Universal { ns, .. } => Self::namespace(ns, e.namespace()),
+            Simple::DefaultNamespace(url) => url.as_bytes() == e.namespace(),
             Simple::Id(id) => e.id().is_some_and(|v| eq(v, id.as_bytes(), self.cx.quirks)),
             Simple::Class(c) => e.class_attribute().is_some_and(|v| {
                 v.split(|&b| is_ws(b))
@@ -658,14 +1005,9 @@ impl<'c, E: Element> Matcher<'c, E> {
             }),
             Simple::Attribute(a) => Self::attribute(a, e),
             Simple::PseudoClass(pc) => self.pseudo_class(pc, e),
-            Simple::Nesting => match self.nesting.split_last() {
+            Simple::Nesting => match self.nesting_parent() {
                 None => self.scope(e),
-                Some((last, outer)) => Matcher {
-                    cx: self.cx,
-                    nesting: outer,
-                    caches: self.caches,
-                }
-                .list(last, &Node::El(e.clone())),
+                Some((outer, list)) => outer.list(list, &Node::El(e.clone())),
             },
         }
     }
@@ -743,6 +1085,9 @@ impl<'c, E: Element> Matcher<'c, E> {
 
     fn pseudo_class(&self, pc: &PseudoClass, e: &E) -> bool {
         use PseudoClassKeyword as K;
+        if self.view == View::Pseudo && needs_tree(pc) {
+            return false;
+        }
         match pc {
             PseudoClass::Keyword(k) => match k {
                 K::Root => e.is_root(),
@@ -767,10 +1112,15 @@ impl<'c, E: Element> Matcher<'c, E> {
                     p.type_index == p.type_count
                 }
                 K::OnlyOfType => self.position(e).type_count == 1,
-                K::Host | K::HasSlotted => false,
+                K::HasSlotted => e.slot_contents() == Some(SlotContents::Slotted),
+                // Only the featureless shadow host.
+                K::Host => false,
                 _ => e.state(*k),
             },
-            PseudoClass::Is(f) | PseudoClass::Where(f) => self.forgiving(f, &Node::El(e.clone())),
+            PseudoClass::Is(f) | PseudoClass::Where(f) => f.0.iter().any(|item| match item {
+                ForgivingItem::Valid(s) => self.complex(s, &Node::El(e.clone())) == Res::Matched,
+                ForgivingItem::Invalid(_) => false,
+            }),
             PseudoClass::Not(list) => !self.list(list, &Node::El(e.clone())),
             PseudoClass::Has(rel) => self.has(rel, &Node::El(e.clone())),
             PseudoClass::NthChild(anb, of) => self
@@ -855,7 +1205,7 @@ impl<'c, E: Element> Matcher<'c, E> {
             let p = self.position(e);
             return Some((p.index, p.count));
         };
-        let key = (std::ptr::from_ref(of) as usize, self.nesting.len());
+        let key = self.key(of);
         if let Some(r) = self.caches.of.borrow().get(&(key, e.clone())) {
             return *r;
         }
@@ -902,7 +1252,7 @@ impl<'c, E: Element> Matcher<'c, E> {
     /// where an answer is known.
     fn leads_to(&self, r: &RelativeSelector, anchor: Option<E>) -> bool {
         let sel = &r.selector;
-        let key = (std::ptr::from_ref(sel) as usize, self.nesting.len());
+        let key = self.key(sel);
         // The combinator left of unit i, and unit i.
         let part = |i: usize| match i.checked_sub(1) {
             None => (r.combinator, &sel.first),
@@ -915,10 +1265,13 @@ impl<'c, E: Element> Matcher<'c, E> {
             }
             let first = match (part(i).0, &e) {
                 (Combinator::Child | Combinator::Descendant, Some(e)) => e.first_element_child(),
-                (Combinator::Child | Combinator::Descendant, None) => match &self.cx.scope {
-                    Scope::Root { first_child } => first_child.clone(),
-                    _ => None,
-                },
+                (Combinator::Child | Combinator::Descendant, None) => {
+                    match (self.shadow_host(), &self.cx.scope) {
+                        (Some(host), _) => host.first_shadow_child(),
+                        (None, Scope::Root { first_child }) => first_child.clone(),
+                        (None, _) => None,
+                    }
+                }
                 (_, Some(e)) => e.next_sibling_element(),
                 (_, None) => None,
             };
@@ -1035,6 +1388,51 @@ impl<'c, E: Element> Matcher<'c, E> {
     fn learn(&self, key: SelKey, i: usize, e: Option<E>, result: bool) {
         self.caches.has.borrow_mut().insert((key, i, e), result);
     }
+}
+
+/// The pseudo-classes that never match an element-backed pseudo-element
+/// (css-pseudo-4 section 5): the tree-structural ones (selectors-4 section
+/// 13), `:has()`, `:scope` and the `:host` family.
+fn needs_tree(pc: &PseudoClass) -> bool {
+    use PseudoClassKeyword as K;
+    match pc {
+        PseudoClass::Keyword(k) => matches!(
+            k,
+            K::Root
+                | K::Empty
+                | K::FirstChild
+                | K::LastChild
+                | K::OnlyChild
+                | K::FirstOfType
+                | K::LastOfType
+                | K::OnlyOfType
+                | K::Scope
+                | K::Host
+        ),
+        PseudoClass::NthChild(..)
+        | PseudoClass::NthLastChild(..)
+        | PseudoClass::NthOfType(_)
+        | PseudoClass::NthLastOfType(_)
+        | PseudoClass::Has(_)
+        | PseudoClass::Host(_)
+        | PseudoClass::HostContext(_) => true,
+        _ => false,
+    }
+}
+
+/// "Rules for parsing a list of part mappings" (css-shadow-1): the valid
+/// mappings in an `exportparts` attribute, inner name first.
+fn part_mappings(list: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    list.split(|&b| b == b',').filter_map(|mapping| {
+        let mut names = mapping.split(|&b| b == b':').map(|part| {
+            let mut words = part.split(|&b| is_ws(b)).filter(|w| !w.is_empty());
+            // One token, and nothing after it.
+            words.next().filter(|_| words.next().is_none())
+        });
+        let inner = names.next()??;
+        let outer = names.next().unwrap_or(Some(inner))?;
+        names.next().is_none().then_some((inner, outer))
+    })
 }
 
 /// A search in progress for `:has()` (see `Matcher::leads_to`).

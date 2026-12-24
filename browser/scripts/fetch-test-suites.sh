@@ -65,9 +65,9 @@ fetch_sparse wpt-css https://github.com/web-platform-tests/wpt.git 6852422b49e7d
 # matching runs.
 fetch_sparse wpt-dom https://github.com/web-platform-tests/wpt.git 6852422b49e7dc8037d7f130ee07cf991fb73f05 dom/nodes/selectors.js dom/nodes/ParentNode-querySelector-All.js dom/nodes/ParentNode-querySelector-All-content.html dom/nodes/ParentNode-querySelector-All-content.xht
 
-# web-platform-tests again, at the same commit: the :lang() tests, which the
-# selectors crate runs.
-fetch_sparse wpt-selectors https://github.com/web-platform-tests/wpt.git 6852422b49e7dc8037d7f130ee07cf991fb73f05 css/selectors/i18n css/selectors/selectors-4
+# web-platform-tests again, at the same commit: the :lang(), shadow tree and
+# featureless element tests, which the selectors crate runs.
+fetch_sparse wpt-selectors https://github.com/web-platform-tests/wpt.git 6852422b49e7dc8037d7f130ee07cf991fb73f05 css/selectors/i18n css/selectors/selectors-4 css/css-shadow 'css/selectors/featureless-*'
 
 # The IANA Language Subtag Registry, from Unicode CLDR's copy (iana.org serves
 # only the latest one, so it can't be pinned). tools/gen_lang_table.py makes

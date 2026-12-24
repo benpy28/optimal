@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::match_reference::{Model, RefScope};
+use common::match_reference::{Model, RefScope, RefView};
 use common::tree::{El, HTML, Kind, Tree};
 use optimal_selectors::{
     MatchContext, MatchSession, Namespaces, Scope, SelectorList, matches, parse_selector, query_all,
@@ -238,6 +238,8 @@ fn check(
     };
     let model = Model {
         t,
+        host: None,
+        view: RefView::Tree,
         scope,
         quirks,
         nesting: nesting.iter().map(|l| (*l).clone()).collect(),
