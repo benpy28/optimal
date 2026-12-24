@@ -1,0 +1,12 @@
+[package]
+name = "optimal-ucode"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "CPU microcode logic for the Optimal kernel: walking a blob of Intel updates and AMD containers, choosing the update for one processor, and the load-and-verify sequence over any processor. Pure, safe Rust with no hardware access, written from the Intel SDM Vol. 3A (microcode update facilities) and AMD's published container tool and release notes, and tested on the host."
+
+[dependencies]
+
+[dev-dependencies]
+# Property-based testing (MIT OR Apache-2.0).
+proptest = { version = "1", default-features = false, features = ["std"] }

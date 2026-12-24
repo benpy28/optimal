@@ -1,7 +1,7 @@
 //! Control registers, CPU feature detection and the security baseline.
 
-use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
+use core::arch::{asm, global_asm};
 
 pub fn read_cr0() -> u64 {
     let v;
@@ -63,6 +63,82 @@ pub unsafe fn write_msr(msr: u32, value: u64) {
         asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32,
              options(nostack, preserves_flags))
     };
+}
+
+// RDMSR and WRMSR that survive a #GP. The faulting instruction is at a
+// known address, and the #GP handler (idt::dispatch, through msr_recovery)
+// continues at the routine's own failure exit instead of crashing. Both
+// use only registers the C calling convention lets a function clobber.
+//   try_rdmsr_raw(edi: msr, rsi: *mut u64) -> eax: 1 if read, 0 on a fault
+//   try_wrmsr_raw(edi: msr, rsi: value) -> eax: 1 if written, 0 on a fault
+global_asm!(
+    ".section .text.try_msr, \"ax\"",
+    ".global try_rdmsr_raw",
+    "try_rdmsr_raw:",
+    "    mov ecx, edi",
+    ".global try_rdmsr_insn",
+    "try_rdmsr_insn:",
+    "    rdmsr",
+    "    mov [rsi], eax",
+    "    mov [rsi + 4], edx",
+    "    mov eax, 1",
+    "    ret",
+    ".global try_wrmsr_raw",
+    "try_wrmsr_raw:",
+    "    mov ecx, edi",
+    "    mov eax, esi",
+    "    mov rdx, rsi",
+    "    shr rdx, 32",
+    ".global try_wrmsr_insn",
+    "try_wrmsr_insn:",
+    "    wrmsr",
+    "    mov eax, 1",
+    "    ret",
+    ".global try_msr_failed",
+    "try_msr_failed:",
+    "    xor eax, eax",
+    "    ret",
+);
+
+unsafe extern "C" {
+    fn try_rdmsr_raw(msr: u32, out: *mut u64) -> u32;
+    fn try_wrmsr_raw(msr: u32, value: u64) -> u32;
+    // Labels inside the routines above: only their addresses are used.
+    fn try_rdmsr_insn();
+    fn try_wrmsr_insn();
+    fn try_msr_failed();
+}
+
+/// The RDMSR and the WRMSR above, whose faults are recovered from.
+pub fn msr_recovery_points() -> [u64; 2] {
+    [
+        try_rdmsr_insn as *const () as u64,
+        try_wrmsr_insn as *const () as u64,
+    ]
+}
+
+/// Where to continue after a #GP at `rip`, if it is one of those two.
+pub fn msr_recovery(rip: u64) -> Option<u64> {
+    msr_recovery_points()
+        .contains(&rip)
+        .then_some(try_msr_failed as *const () as u64)
+}
+
+/// Read an MSR this CPU may not have: None if it faults.
+pub fn try_read_msr(msr: u32) -> Option<u64> {
+    let mut v = 0;
+    // SAFETY: a fault on the RDMSR comes back as 0 (msr_recovery), and
+    // `v` is a valid place for the 8 bytes.
+    (unsafe { try_rdmsr_raw(msr, &raw mut v) } != 0).then_some(v)
+}
+
+/// Write an MSR, returning false if the CPU faults on it.
+///
+/// # Safety
+/// As for `write_msr`, except that the CPU may refuse the value.
+pub unsafe fn try_write_msr(msr: u32, value: u64) -> bool {
+    // SAFETY: forwarded from the caller; a fault comes back as 0.
+    unsafe { try_wrmsr_raw(msr, value) != 0 }
 }
 
 pub const MSR_EFER: u32 = 0xC000_0080;

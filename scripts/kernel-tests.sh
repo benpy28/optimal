@@ -39,6 +39,7 @@ for fw in "${firmwares[@]}"; do
         # The interrupt controllers, the clocks and the timer must come up
         # clean too.
         if grep -qE "OPTIMAL: ktest [0-9]+ passed, 0 failed" "$log" && ! grep -qE "KTEST FAIL|KERNEL PANIC|EXCEPTION" "$log" &&
+            grep -qE "^microcode: .*; 0 warnings$" "$log" &&
             grep -qE "^interrupts: on; 0 warnings$" "$log" && grep -qE "^time: reference hpet .*; 0 warnings$" "$log" &&
             grep -qE "^timer: lapic [0-9.]+ MHz .*; events (tsc-deadline|lapic one-shot); .*; 0 warnings$" "$log" &&
             grep -qE "^refine: .*; 0 warnings$" "$log" && grep -qE "^watchdog: .*; 0 warnings$" "$log" &&
@@ -46,6 +47,7 @@ for fw in "${firmwares[@]}"; do
             ok=yes
         fi
         check "$name" "$log" "$ok"
+        grep "^microcode:" "$log" 2>/dev/null | sed 's/^/    /'
         grep -E "^(timer?|refine|watchdog|eoi|level|pci|iommu):" "$log" 2>/dev/null | sed 's/^/    /'
         grep "KTEST PASS" "$log" 2>/dev/null | sed 's/^/    /'
 
