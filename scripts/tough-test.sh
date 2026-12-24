@@ -190,12 +190,15 @@ boot_ok() {
     if [[ "$rest" != *"pci:"* ]]; then
         rest="$rest && ^pci: (ecam, |legacy ports ).*; 0 warnings\$"
     fi
+    if [[ "$rest" != *"iommu: "* ]]; then
+        rest="$rest && ^iommu: none .*; 0 warnings\$"
+    fi
     while :; do
         re="${rest%% && *}"
         if ! grep -qE -- "$re" "$log"; then
             echo "EXPECTED a line matching: $re"
             grep "^microcode" "$log"
-            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|time|timer|refine|watchdog|tscfake|pci|OPTIMAL-QUIRK)" "$log"
+            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|time|timer|refine|watchdog|tscfake|pci|iommu|OPTIMAL-QUIRK)" "$log"
             return 1
         fi
         [ "$re" = "$rest" ] && return 0
@@ -710,6 +713,26 @@ scenario "pci-topology" "$PCI_TOPO_EXPECT" "$ISO" bios q35 512M 2 30 kvm -- "${P
 has_uefi && scenario "pci-topology-uefi" "$PCI_TOPO_EXPECT" "$ISO" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
 # No MCFG (the pc machine): the legacy ports, with its 6 default functions.
 scenario "pci-pc-legacy-ports" "boot:^acpi: .*; 0 warnings\$ && ^pci: legacy ports \(no usable MCFG\), segment 0 buses 0-255; 6 functions, 0 bridges; 0 warnings\$" "$ISO" bios pc 512M 2 30 kvm
+# IOMMUs (step 1c4b): QEMU's Intel unit, plain and with every option the
+# kernel will have to handle (x2APIC interrupt destinations, scalable mode,
+# 48-bit tables, caching mode), and its AMD unit, each covering every
+# function and the I/O APIC, alone and on the PCI topology above. KVM must
+# leave the I/O APIC to QEMU (kernel-irqchip=split) for interrupt remapping,
+# and QEMU offers x2APIC destinations (eim) only under KVM.
+IOMMU_OK='0 reserved ranges, 0 scopes for absent devices; .*; 0 warnings'
+intel() { echo "boot:^acpi: .* DMAR .*; 0 warnings\$ && ^iommu 0: at 0xfed90000, segment 0, $1 functions; $2; firmware left translation off, interrupt remapping off, protected memory off\$ && ^iommu: vt-d, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$"; }
+amd() { echo "boot:^acpi: .* IVRS .*; 0 warnings\$ && ^iommu 0: at 0xfed80000, segment 0, $1 functions; .*; firmware left it off\$ && ^iommu: amd-vi, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$"; }
+Q35_SPLIT=q35,kernel-irqchip=split
+VTD_PLAIN='version 1\.0, 39-bit addresses, 3 levels, legacy mode, interrupt remapping yes \(x2APIC no\), queued invalidation yes, coherent no, caching mode no'
+VTD_ALL='version [0-9.]+, 48-bit addresses, 3/4 levels, scalable mode, interrupt remapping yes \(x2APIC yes\), queued invalidation yes, coherent (yes|no), caching mode yes'
+scenario "iommu-intel" "$(intel 6 "$VTD_PLAIN")" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off
+scenario "iommu-intel-all" "$(intel 6 "$VTD_ALL")" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=on,x-scalable-mode=on,aw-bits=48,caching-mode=on
+scenario "iommu-intel-topology" "$(intel 18 "$VTD_PLAIN")" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${PCI_TOPO[@]}"
+has_uefi && scenario "iommu-intel-uefi" "$(intel 6 "$VTD_PLAIN")" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off
+scenario "iommu-amd" "$(amd 6)" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on
+scenario "iommu-amd-topology" "$(amd 18)" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${PCI_TOPO[@]}"
+has_uefi && scenario "iommu-amd-uefi" "$(amd 6)" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on
+
 # MCFG quirks from the firmware-quirk injector (step 1c4a2), on the same
 # topology. With the MCFG taken out of both root tables, q35 must fall back
 # to the legacy ports and still find all 18 functions (the scan reads only

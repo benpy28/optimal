@@ -19,6 +19,8 @@ optimal-apic = { path = "../crates/apic" }
 optimal-time = { path = "../crates/time" }
 # PCI configuration-space addressing, header decoding and enumeration, tested on the host.
 optimal-pci = { path = "../crates/pci" }
+# IOMMU device coverage and register decoding, tested on the host.
+optimal-iommu = { path = "../crates/iommu" }
 
 [features]
 # Build the in-kernel test suite into the image (CI boots this build).
