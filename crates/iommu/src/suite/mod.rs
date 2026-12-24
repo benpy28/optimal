@@ -1,6 +1,7 @@
 //! Tests: hand-worked machines and register values (with the working in
 //! comments), and random topologies against a plain reference model.
 
+mod build;
 mod cover;
 mod formats;
 mod regs;

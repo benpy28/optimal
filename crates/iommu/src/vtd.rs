@@ -1,6 +1,7 @@
 //! VT-d registers (Intel VT-d specification 4.1, chapter 11), and the
 //! structures in memory they point at.
 
+pub mod build;
 pub mod fault;
 pub mod queue;
 pub mod table;
@@ -68,6 +69,8 @@ pub struct Caps {
     pub iotlb_offset: u64,
     /// SMTS: scalable-mode translation.
     pub scalable: bool,
+    /// SSTS: with second-stage tables in it.
+    pub scalable_second_stage: bool,
 }
 
 impl Caps {
@@ -91,6 +94,7 @@ impl Caps {
             x2apic: bit(ecap, 3) && bit(ecap, 4),
             iotlb_offset: 16 * (ecap >> 8 & 0x3FF),
             scalable: bit(ecap, 43),
+            scalable_second_stage: bit(ecap, 46),
         }
     }
 

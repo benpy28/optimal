@@ -20,6 +20,7 @@ extern crate alloc;
 
 pub mod amdvi;
 pub mod cover;
+pub mod mem;
 pub mod ring;
 pub mod vtd;
 

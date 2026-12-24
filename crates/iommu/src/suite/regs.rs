@@ -30,6 +30,7 @@ fn vtd_hand_worked() {
             x2apic: false,
             iotlb_offset: 0x500,
             scalable: true,
+            scalable_second_stage: false,
         }
     );
     // The IOTLB registers end at 0x510, the 8 records at 0x480.
@@ -56,6 +57,7 @@ fn vtd_each_bit_alone() {
             c.interrupt_remapping,
             c.x2apic,
             c.scalable,
+            c.scalable_second_stage,
         ]
         .iter()
         .enumerate()
@@ -67,7 +69,7 @@ fn vtd_each_bit_alone() {
         assert_eq!(flags(1 << bit, 0), [field]);
         assert_eq!(flags(!(1u64 << bit), 0).contains(&field), field == 1);
     }
-    for (bit, field) in [(0, 6), (1, 7), (3, 8), (43, 10)] {
+    for (bit, field) in [(0, 6), (1, 7), (3, 8), (43, 10), (46, 11)] {
         assert_eq!(flags(0, 1 << bit), [field]);
     }
     // EIM means nothing without IR.

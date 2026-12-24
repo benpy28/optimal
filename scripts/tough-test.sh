@@ -721,9 +721,11 @@ scenario "pci-pc-legacy-ports" "boot:^acpi: .*; 0 warnings\$ && ^pci: legacy por
 # function and the I/O APIC, alone and on the PCI topology above. KVM must
 # leave the I/O APIC to QEMU (kernel-irqchip=split) for interrupt remapping,
 # and QEMU offers x2APIC destinations (eim) only under KVM.
-IOMMU_OK='0 reserved ranges, 0 scopes for absent devices; .*; 0 warnings'
-intel() { echo "boot:^acpi: .* DMAR .*; 0 warnings\$ && ^iommu 0: at 0xfed90000, segment 0, $1 functions; $2; firmware left translation off, interrupt remapping off, protected memory off\$ && ^iommu: vt-d, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$"; }
-amd() { echo "boot:^acpi: .* IVRS .*; 0 warnings\$ && ^iommu 0: at 0xfed80000, segment 0, $1 functions; .*; firmware left it off\$ && ^iommu: amd-vi, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$ && ^dma: 0000:[0-9a-f:.]+ left on: it is an IOMMU\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings\$"; }
+IOMMU_OK='0 reserved ranges, 0 scopes for absent devices; 0 warnings'
+VTD_ON='^iommu: blocking DMA with 1 of 1 units; 0 devices reach memory reserved for them; 0 warnings$'
+intel() { echo "boot:^acpi: .* DMAR .*; 0 warnings\$ && ^iommu 0: at 0xfed90000, segment 0, $1 functions; $2; firmware left translation off, interrupt remapping off, protected memory off\$ && ^iommu: vt-d, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$ && ${3:-$VTD_ON}"; }
+amd() { echo "boot:^acpi: .* IVRS .*; 0 warnings\$ && ^iommu 0: at 0xfed80000, segment 0, $1 functions; .*; firmware left it off\$ && ^iommu: amd-vi, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$ && ^iommu: not blocking DMA yet \(AMD units\); 0 warnings\$ && ^dma: 0000:[0-9a-f:.]+ left on: it is an IOMMU\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings\$"; }
+dma_line() { echo "^iommu: 0000:[0-9a-f:.]+ $1\$"; }
 Q35_SPLIT=q35,kernel-irqchip=split
 VTD_PLAIN='version 1\.0, 39-bit addresses, 3 levels, legacy mode, interrupt remapping yes \(x2APIC no\), queued invalidation yes, coherent no, caching mode no'
 VTD_ALL='version [0-9.]+, 48-bit addresses, 3/4 levels, scalable mode, interrupt remapping yes \(x2APIC yes\), queued invalidation yes, coherent (yes|no), caching mode yes'
@@ -734,6 +736,22 @@ has_uefi && scenario "iommu-intel-uefi" "$(intel 6 "$VTD_PLAIN")" "$ISO" uefi "$
 scenario "iommu-amd" "$(amd 6)" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on
 scenario "iommu-amd-topology" "$(amd 18)" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${PCI_TOPO[@]}"
 has_uefi && scenario "iommu-amd-uefi" "$(amd 6)" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on
+# A device that really does DMA (QEMU's edu, driven by a kernel test): its
+# write arrives with no IOMMU, and with one it reaches two pages it was
+# given and is blocked from the rest, in legacy and scalable mode, and
+# behind a bridge whose ID its requests carry. Then a display controller,
+# which may only read the framebuffer in RAM, beside a USB controller with
+# nothing reserved for it.
+EDU=(-device edu,dma_mask=0xffffffffffffffff,addr=8)
+EDU_ON="$(dma_line 'reads and writes 0x[0-9a-f]+000-0x[0-9a-f]+fff only') && $(dma_line 'reads 0x[0-9a-f]+000-0x[0-9a-f]+fff only') && ^iommu 0: blocked [0-9a-f:.]+: .* 0x[0-9a-f]+000 && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; 0 warnings\$"
+EDU_PASS=' && ^KTEST PASS .*iommu_blocks_a_real_devices_dma$'
+VTD_SCALABLE='version [0-9.]+, 48-bit addresses, 3/4 levels, scalable mode, .*, caching mode yes'
+scenario "dma-attack-no-iommu" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 30 kvm -- "${EDU[@]}"
+scenario "dma-attack-intel" "$(intel 7 "$VTD_PLAIN" "$EDU_ON")$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"
+has_uefi && scenario "dma-attack-intel-uefi" "$(intel 7 "$VTD_PLAIN" "$EDU_ON")$EDU_PASS" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"
+scenario "dma-attack-intel-scalable" "$(intel 7 "$VTD_SCALABLE" "$EDU_ON")$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off,x-scalable-mode=on,aw-bits=48,caching-mode=on "${EDU[@]}"
+scenario "dma-attack-intel-behind-bridge" "$(intel 9 "$VTD_PLAIN" "$EDU_ON")$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2
+has_uefi && scenario "iommu-intel-display-uefi" "boot:$(dma_line 'reads 0x[0-9a-f]+-0x[0-9a-f]+ only') && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; 0 warnings\$ && ^dma: .*; left on: 2 functions, 0 bridges above them, 0 exposed; framebuffer in RAM; 0 warnings\$" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off -vga none -device ramfb -device virtio-gpu-pci,addr=4 -device usb-ehci,id=ehci,addr=5 -device usb-kbd,bus=ehci.0
 
 # Bus mastering off at boot (step 1c4b2). USB controllers firmware left
 # running stay on: an EHCI and a UHCI one on the root bus and an xHCI one

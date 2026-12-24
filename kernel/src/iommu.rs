@@ -3,9 +3,9 @@
 //! and work out which PCI functions, I/O APICs and HPETs it covers
 //! (`optimal_iommu`).
 //!
-//! Nothing here writes a register yet: blocking DMA and remapping
-//! interrupts are the next steps. Until then only `crate::dma` holds
-//! devices back, by their bridges, and the boot line says so.
+//! [`init`] only reads registers. After `crate::dma` has quietened the
+//! devices, [`block`] turns the units on with every device's DMA blocked
+//! ([`intel`]; AMD's units are a later step, and the boot line says so).
 
 use alloc::format;
 use alloc::string::String;
@@ -14,14 +14,22 @@ use core::fmt::Write;
 
 use optimal_acpi::dmar::{Dmar, Units};
 use optimal_acpi::ivrs::Ivrs;
-use optimal_iommu::cover::{self, By, Cover, Segment};
+use optimal_iommu::cover::{self, By, Cover, Segment, Source};
+use optimal_iommu::mem::{Range, Refused};
+use optimal_iommu::vtd::fault;
 use optimal_iommu::{amdvi, vtd};
 use optimal_mm::PAGE_SIZE;
 
-use crate::bootinfo::BootInfo;
+use crate::bootinfo::{BootInfo, Kind as MemoryKind};
+use crate::dma::{Dma, Keep};
 use crate::mm::paging;
-use crate::sync::Once;
+use crate::sync::{IrqSpinLock, Once};
 
+mod intel;
+mod memory;
+
+#[cfg(feature = "ktest")]
+mod edu;
 #[cfg(feature = "ktest")]
 mod tests;
 
@@ -55,6 +63,16 @@ impl Regs {
     pub fn read64(self, offset: u64) -> u64 {
         // SAFETY: as in read32.
         unsafe { (self.at(offset, 8) as *const u64).read_volatile() }
+    }
+    fn write32(self, offset: u64, value: u32) {
+        // SAFETY: as in read32. What a write makes the unit do is up to
+        // the callers, `intel` alone: they only ever point it at tables
+        // from `memory`, which are never freed, and block more DMA.
+        unsafe { (self.at(offset, 4) as *mut u32).write_volatile(value) }
+    }
+    fn write64(self, offset: u64, value: u64) {
+        // SAFETY: as in write32.
+        unsafe { (self.at(offset, 8) as *mut u64).write_volatile(value) }
     }
 }
 
@@ -334,7 +352,7 @@ pub fn report(i: &Iommus) {
     };
     let (covered, of) = i.cover.covered();
     crate::println!(
-        "iommu: {kind}, {} units; cover {covered} of {of} functions, {} of {} I/O APICs, {} HPETs; {} reserved ranges, {} scopes for absent devices; not blocking DMA yet; {} warnings",
+        "iommu: {kind}, {} units; cover {covered} of {of} functions, {} of {} I/O APICs, {} HPETs; {} reserved ranges, {} scopes for absent devices; {} warnings",
         i.units.len(),
         i.ioapics.0,
         i.ioapics.1,
@@ -343,4 +361,246 @@ pub fn report(i: &Iommus) {
         i.cover.absent,
         i.warnings.len()
     );
+}
+
+/// A device that keeps some memory while everything else is blocked.
+pub struct Allowed {
+    pub source: Source,
+    /// Every ID its requests may carry ([`cover::requesters`]).
+    pub requesters: Vec<u16>,
+    pub unit: usize,
+    pub ranges: Vec<Range>,
+    /// Why it was blocked after all.
+    pub refused: Option<Refused>,
+}
+
+/// What [`block`] did.
+pub struct Blocking {
+    /// One for each of [`Iommus::units`]; `None` if it is not on.
+    units: Vec<Option<IrqSpinLock<Blocked>>>,
+    pub allowed: Vec<Allowed>,
+    pub warnings: Vec<String>,
+}
+
+struct Blocked {
+    live: intel::Live,
+    /// Faults since it was turned on, and times it lost some.
+    faults: u64,
+    overflows: u64,
+    #[cfg(feature = "ktest")]
+    last: Option<fault::Fault>,
+}
+
+static BLOCKING: Once<Blocking> = Once::new();
+
+/// How many faults of each unit are logged one by one; the rest are only
+/// counted, so a device that keeps trying can't fill the log.
+const LOGGED: u64 = 8;
+
+/// Every ID the requests of the function `of` may carry.
+fn requesters(of: Source) -> Vec<u16> {
+    crate::pci::get()
+        .segments
+        .iter()
+        .filter(|s| s.number == of.segment)
+        .flat_map(|s| cover::requesters(&s.scan.functions, of.id))
+        .collect()
+}
+
+/// The devices that need memory while everything is blocked: those
+/// `crate::dma` left running, for the ranges firmware reserved for them,
+/// and for a display the framebuffer it reads.
+fn allowed(i: &Iommus, info: &BootInfo, dma: &Dma, w: &mut Vec<String>) -> Vec<Allowed> {
+    let mut v = Vec::new();
+    for s in &dma.segments {
+        for (bdf, why) in &s.plan.kept {
+            let source = Source {
+                segment: s.number,
+                id: bdf.routing_id(),
+            };
+            let of = i.cover.functions.iter().find(|f| f.0 == source);
+            let Some(&(_, By::Unit(unit))) = of else {
+                continue;
+            };
+            let mut ranges = Vec::new();
+            for r in i.cover.reserved.iter().filter(|r| r.source == source) {
+                // Firmware marks these ranges reserved in the memory map.
+                // One that is not could be memory the kernel uses.
+                let ours = info.memory_map().iter().any(|e| {
+                    e.kind.is_ram()
+                        && e.kind != MemoryKind::AcpiNvs
+                        && e.base <= r.last
+                        && r.first < e.base + e.len
+                });
+                if ours {
+                    w.push(format!(
+                        "reserved range {:#x}-{:#x} is ordinary RAM; not given to its device",
+                        r.first, r.last
+                    ));
+                } else {
+                    ranges.push(Range {
+                        first: r.first,
+                        last: r.last,
+                        write: true,
+                    });
+                }
+            }
+            if *why == Keep::Display
+                && dma.screen_in_ram
+                && let Some(fb) = &info.framebuffer
+                && fb.pitch * fb.height > 0
+            {
+                ranges.push(Range {
+                    first: fb.phys,
+                    last: fb.phys + (fb.pitch * fb.height - 1),
+                    write: false,
+                });
+            }
+            if !ranges.is_empty() {
+                v.push(Allowed {
+                    source,
+                    requesters: requesters(source),
+                    unit,
+                    ranges,
+                    refused: None,
+                });
+            }
+        }
+    }
+    v
+}
+
+/// After `dma::init`: turn on every unit the kernel can, with all DMA
+/// blocked but for what [`allowed`] lists.
+pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
+    let i = get();
+    let mut warnings = Vec::new();
+    let mut all = allowed(i, info, dma, &mut warnings);
+    #[cfg(feature = "ktest")]
+    all.extend(edu::allowed(i));
+    let mut units = Vec::new();
+    let mut done = Vec::new();
+    for (n, u) in i.units.iter().enumerate() {
+        let (mut mine, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|a| a.unit == n);
+        all = rest;
+        let on = (i.kind == Kind::Vtd).then(|| intel::turn_on(u, &mut mine));
+        units.push(match on {
+            Some(Ok(live)) => {
+                done.append(&mut mine);
+                Some(IrqSpinLock::new(Blocked {
+                    live,
+                    faults: 0,
+                    overflows: 0,
+                    #[cfg(feature = "ktest")]
+                    last: None,
+                }))
+            }
+            Some(Err(e)) => {
+                warnings.push(format!("unit {n} not turned on: {e}"));
+                None
+            }
+            None => None,
+        });
+    }
+    BLOCKING.set(Blocking {
+        units,
+        allowed: done,
+        warnings,
+    })
+}
+
+/// Take what the units recorded since the last call: log the first
+/// [`LOGGED`] of each, count the rest. Called whenever the idle loop wakes
+/// (their interrupt is a later step).
+pub fn poll_faults() {
+    let Some(b) = BLOCKING.get() else { return };
+    for (n, unit) in b.units.iter().enumerate() {
+        let Some(unit) = unit else { continue };
+        let mut u = unit.lock();
+        let u = &mut *u;
+        let faults = &mut u.faults;
+        #[cfg(feature = "ktest")]
+        let last = &mut u.last;
+        let lost = u.live.take_faults(|f| {
+            *faults += 1;
+            #[cfg(feature = "ktest")]
+            {
+                *last = Some(f);
+            }
+            if *faults <= LOGGED {
+                log_fault(n, &f);
+                if *faults == LOGGED {
+                    crate::println!("iommu {n}: further faults are only counted");
+                }
+            }
+        });
+        u.overflows += u64::from(lost);
+        if lost && u.overflows == 1 {
+            crate::println!("iommu {n}: more faults than it can record; some were lost");
+        }
+    }
+}
+
+fn log_fault(n: usize, f: &fault::Fault) {
+    let (bus, dev, func) = (f.source >> 8, f.source >> 3 & 31, f.source & 7);
+    let why = match fault::reason(f.reason) {
+        Some(why) => why.into(),
+        None => format!("reason {:#x}", f.reason),
+    };
+    let what = if f.interrupt {
+        "interrupt entry"
+    } else {
+        match f.access {
+            fault::Access::Write => "write to",
+            fault::Access::Read => "read of",
+            fault::Access::Page => "page request for",
+            fault::Access::Atomic => "atomic access to",
+        }
+    };
+    crate::println!(
+        "iommu {n}: blocked {bus:02x}:{dev:02x}.{func}: {what} {:#x} ({why})",
+        f.address
+    );
+}
+
+/// What [`block`] did, after [`report`]'s lines.
+pub fn report_blocking(b: &Blocking) {
+    let i = get();
+    if i.kind == Kind::None {
+        return;
+    }
+    let mut warnings = b.warnings.len();
+    for w in &b.warnings {
+        crate::println!("iommu: warning: {w}");
+    }
+    let mut reach = 0;
+    for a in &b.allowed {
+        let id = a.source.id;
+        let name = format!(
+            "{:04x}:{:02x}:{:02x}.{}",
+            a.source.segment,
+            id >> 8,
+            id >> 3 & 31,
+            id & 7
+        );
+        if let Some(why) = a.refused {
+            warnings += 1;
+            crate::println!("iommu: warning: {name} blocked from its reserved memory: {why:?}");
+            continue;
+        }
+        reach += 1;
+        for r in &a.ranges {
+            let how = if r.write { "reads and writes" } else { "reads" };
+            crate::println!("iommu: {name} {how} {:#x}-{:#x} only", r.first, r.last);
+        }
+    }
+    let on = b.units.iter().flatten().count();
+    let of = b.units.len();
+    if i.kind == Kind::AmdVi {
+        crate::println!("iommu: not blocking DMA yet (AMD units); {warnings} warnings");
+    } else {
+        crate::println!(
+            "iommu: blocking DMA with {on} of {of} units; {reach} devices reach memory reserved for them; {warnings} warnings"
+        );
+    }
 }

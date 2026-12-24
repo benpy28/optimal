@@ -8,8 +8,11 @@
 #   flags, an opcode), and on disjoint bits OR and XOR give the same value,
 #   so these mutants are equivalent. The layouts are pinned by hand-worked
 #   values and by cutting every field back out in src/suite/formats.rs.
-#   (vtd::command, whose fields can overlap, is not excluded.)
+#   In `map` the old entry is ORed with a new one that is put together the
+#   same way, and `^` binds tighter than `|`, so there too only disjoint
+#   bits are XORed. Built tables are read back by the model unit in
+#   src/suite/build.rs. (vtd::command, whose fields can overlap, is not excluded.)
 exclude_re = [
-    "replace \\| with \\^ in (address_register|base_register|root_register|root_legacy|root_scalable|Invalidate::encode|Command::encode)",
+    "replace \\| with \\^ in (address_register|base_register|root_register|root_legacy|root_scalable|Invalidate::encode|Command::encode|Tables::allow|child|map)",
     "vtd\\.rs:\\d+:\\d+: replace \\| with \\^$",
 ]

@@ -54,8 +54,8 @@ ktest!(iommu_covers_every_function_and_io_apic, {
     assert_eq!(i.ioapics, (1, 1));
 });
 
-// Reading the registers again gives what boot saw, and the unit is as the
-// firmware left it: off, because nothing has turned it on yet.
+// Reading the registers again gives what boot saw. The firmware left the
+// units off; the kernel has turned Intel's on since, through its queue.
 ktest!(iommu_registers_read_back, {
     for u in &get().units {
         let (r, state) = u.state.as_ref().unwrap();
@@ -69,6 +69,9 @@ ktest!(iommu_registers_read_back, {
                 assert!(caps.levels3 || caps.levels4 || caps.levels5);
                 assert!(caps.queued_invalidation);
                 assert!(!status.translation && !status.interrupt_remapping);
+                let now = vtd::Status::decode(r.read32(vtd::GLOBAL_STATUS));
+                assert!(now.translation && now.queued_invalidation);
+                assert!(!now.interrupt_remapping);
             }
             State::AmdVi { control, .. } => assert!(!control.enabled),
         }

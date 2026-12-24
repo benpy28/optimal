@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use optimal_acpi::dmar::{Scope, ScopeKind, Units};
 use optimal_acpi::ivrs::{Ivrs, Special};
 use optimal_pci::addr::Bdf;
+use optimal_pci::caps::port_type;
 use optimal_pci::scan::Function;
 
 /// One PCI segment's functions.
@@ -90,6 +91,28 @@ impl Cover {
             Some(_) => self.conflicts.push(new.source),
         }
     }
+}
+
+/// Every ID requests from the function with this ID may carry on their way
+/// to the unit: its own and, for each bridge above it, what the bridge may
+/// put there instead. A PCI Express to PCI bridge uses its secondary bus
+/// number with device and function 0, or its own ID, and a conventional
+/// bridge its own ID; PCI Express ports pass IDs on as they are.
+pub fn requesters(functions: &[Function], id: u16) -> Vec<u16> {
+    let mut ids = alloc::vec![id];
+    for f in functions.iter().filter(|f| f.leads_to((id >> 8) as u8)) {
+        let own = f.bdf.routing_id();
+        match (f.express, f.bridge) {
+            (Some(e), Some(b)) if e.port_type == port_type::PCIE_TO_PCI => {
+                ids.extend([u16::from(b.secondary) << 8, own]);
+            }
+            (None, _) => ids.push(own),
+            _ => {}
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// Where a scope's path leads: each step but the last must be a bridge
