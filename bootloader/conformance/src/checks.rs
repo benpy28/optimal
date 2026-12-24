@@ -1169,7 +1169,11 @@ fn simple_responses(t: &mut T, c: &Ctx) {
         check!(
             t,
             "cmdline",
-            s.is_some() && want.is_none_or(|w| s == Some(w)),
+            // slots-case.sh's safe-mode entries add this word.
+            s.is_some_and(|s| {
+                let s = s.strip_suffix(" optimal.safe=1").unwrap_or(s);
+                want.is_none_or(|w| s == w)
+            }),
             "cmdline {s:?}, expected {want:?}"
         );
         println!("info cmdline: {:?}", s.unwrap_or(""));

@@ -140,6 +140,44 @@ impl Chosen {
     }
 }
 
+impl Chosen {
+    /// Whether the menu should offer safe mode although the config asks for
+    /// no menu (`bootstate::after_failure`).
+    pub fn after_failure(&self) -> bool {
+        match &self.decided {
+            Some(d) => match d.target {
+                Target::Slot(s) => bootstate::after_failure(&d.state, s, d.why),
+                Target::Recovery => false,
+            },
+            None => false,
+        }
+    }
+
+    /// The person picked a safe-mode entry: gives back the try this boot
+    /// used. If the write fails, the try stays used.
+    pub fn safe_mode(&mut self) {
+        let Some(d) = &mut self.decided else { return };
+        let (Target::Slot(slot), Some(w)) = (d.target, &d.written) else {
+            return;
+        };
+        let Some(back) = bootstate::give_back(w, slot) else {
+            return;
+        };
+        let to = d.next.other();
+        if write_var(to, &back.encode()) {
+            (d.written, d.next) = (Some(back), to);
+            println!(
+                "Slot: safe mode uses no try; tries left A {} B {}; state version {}",
+                back.tries[0], back.tries[1], back.version
+            );
+        } else {
+            println!(
+                "Slot: WARNING: the loader state could not be written; this safe-mode boot used a try"
+            );
+        }
+    }
+}
+
 /// One directory that can hold a bootable config.
 #[derive(Clone, Copy)]
 pub enum Place {

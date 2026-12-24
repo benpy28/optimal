@@ -598,6 +598,17 @@ requirements; this is how the loader meets them.
     single-config volume has nowhere else to go and stops at once.
   - Nothing is measured until an image's files are loaded and checked, so
     PCR 8 and 9 hold the image that boots and nothing of a refused one.
+- **Safe-mode entry.** An entry whose command line has the word
+  `optimal.safe=1` is a safe-mode entry (the same signed word tells the
+  kernel). It cannot be the default entry: its boots use no try, so booting
+  it unasked would turn boot counting off.
+  - The menu offers it for 5 s, even with `timeout 0`, when an earlier
+    start seems to have failed: the slot is on trial and has used a try
+    before this boot, or this boot is a fallback from the other slot.
+  - A slot's try is used and written before its config is read, so a hang in
+    the loader still counts. Picking safe mode then writes the state again
+    with the try given back. If that write fails, the try stays used and
+    the loader says so. Flags and the floor are never touched.
 - **Not trusted for security:** a forged state can only pick between
   signed, above-floor slots and the recovery image.
 - **Tests:** host tests work the record layout and every decision by hand,
@@ -624,14 +635,17 @@ requirements; this is how the loader meets them.
   while state writes are refused, or a floor variable exists. Eight
   cases damage images or put them below the floor and check what boots
   instead, the tries, the refusal when nothing is left, and (with a swtpm)
-  PCR 8 and 9 against a host replay of the image that booted. Twenty
-  mutants must each be caught by a case.
+  PCR 8 and 9 against a host replay of the image that booted. Three cases
+  cover the safe-mode entry: offered, picked with real key presses through
+  QEMU's monitor, and not shown for a good slot. Twenty-four mutants must each be caught by a case.
 
 **Not done yet:**
 
 - A power cut during the state write on a real boot (the torn-write
   property is tested on the host; the failing write is tested on a boot).
-- The safe-mode entry, whose boots leave tries, flags and the floor alone.
+- Offering safe mode after a slot already marked good crashes or fails its
+  health check: that needs user space to leave a note in the loader state
+  (F13, Phase 12).
 - Falling back from a kernel whose files match but that the handoff refuses
   (a malformed ELF, or no room for it): the loader stops with an error.
 - **Loader updates** with their own trial: two loader directories

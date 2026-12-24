@@ -57,13 +57,20 @@
 #   bad-measured   bad-config with a TPM: PCR 8 and 9 hold B alone, equal to
 #                  a replay on the host
 #
+# With a safe-mode entry in A's config (no menu asked for):
+#   safe-offered   A on trial with a try already used: the menu offers safe
+#                  mode for 5 s, then the normal entry boots and uses a try
+#   safe-chosen    the same, and the person picks safe mode with the arrow
+#                  and Enter keys: the try is given back
+#   safe-not-due   A good: no menu
+#
 # Then the mutants: one-line breaks the cases must catch.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
 CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 VARS_TEMPLATE=${OVMF_VARS_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.fd}
-ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new newer-slot newer-spent newer-torn newer-recovery newer-both newer-refused newer-variable bad-config bad-kernel bad-trial bad-slots bad-recovery below-floor bad-all bad-measured"
+ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new newer-slot newer-spent newer-torn newer-recovery newer-both newer-refused newer-variable bad-config bad-kernel bad-trial bad-slots bad-recovery below-floor bad-all bad-measured safe-offered safe-chosen safe-not-due"
 cases="${*:-$ALL mutants}"
 SIGN=target/release/optimal-boot-sign
 ST="python3 -I scripts/bootstate.py"
@@ -86,6 +93,8 @@ put_config() {
     local conf="$W/$2.conf"
     printf 'optimal-boot-config 2\nsvn %s\ntimeout 0\n%sentry optimal\n  title %s\n  kernel /EFI/optimal/%s/optimal-kernel sha512:%s\n  cmdline %s\n' \
         "$3" "${REPORT_PCRS:+report-pcrs on$'\n'}" "$2" "$2" "$4" "$OB_EXPECT_CMDLINE" > "$conf"
+    [ -z "${SAFE_ENTRY:-}" ] || printf 'entry safe\n  title %s in safe mode\n  kernel /EFI/optimal/%s/optimal-kernel sha512:%s\n  cmdline %s optimal.safe=1\n' \
+        "$2" "$2" "$4" "$OB_EXPECT_CMDLINE" >> "$conf"
     "$SIGN" sign "$OUT/keys/config.secret" "$conf"
     mcopy -o -i "$1" "$conf" "::EFI/optimal/$2/optimal-boot.conf"
     mcopy -o -i "$1" "$conf.sig" "::EFI/optimal/$2/optimal-boot.conf.sig"
@@ -132,6 +141,27 @@ build_image() {
 # damage <directory name> <svn>: its config names a kernel hash that does
 # not match.
 damage() { put_config "$W/case.img@@1M" "$1" "$2" "$(printf '%0128d' 0)"; }
+# press <log name> <key...>: once the menu shows, sends keys through QEMU's
+# monitor ($W/mon).
+press() {
+    python3 -I - "$W/mon" "$D/$1.log" "${@:2}" <<'PY'
+import socket, sys, time
+mon, log, *keys = sys.argv[1:]
+for _ in range(1200):
+    try:
+        if b"any key stops" in open(log, "rb").read():
+            break
+    except FileNotFoundError:
+        pass
+    time.sleep(0.1)
+s = socket.socket(socket.AF_UNIX)
+s.connect(mon)
+for k in keys:
+    s.sendall(f"sendkey {k}\n".encode())
+    time.sleep(0.5)
+s.close()
+PY
+}
 # tear <directory name>: its config no longer matches its signature.
 tear() {
     sed "s/title $1/title torn/" "$D/$1.conf" > "$W/torn.conf"
@@ -336,6 +366,27 @@ one() {
             got=$(grep -a "^OPTIMAL-BOOT: PCR[89] sha256 " "$D/bad-measured.log" | awk '{print $4}' | tr '\n' ' ')
             [ "$got" = "$want " ] || { echo "  PCR 8 and 9: $got"; echo "  replay:      $want"; ok=0; }
             [ $ok = 1 ] ;;
+        safe-offered)
+            SAFE_ENTRY=1 newer slot-a 3; set_state 1 9 A 2 3 - g && boot safe-offered \
+                && expect safe-offered "A (on trial; tries left A 1 B 3; state version 10)" slot-a \
+                "A reason trial state version 10 tries left 1" \
+                && grep -aqF 'If this one fails too, choose "slot-a in safe mode".' "$D/safe-offered.log" \
+                && grep -aqx "Booting: slot-a" "$D/safe-offered.log" \
+                && state_is "OptimalBootState1 9 A 2 3 - g|OptimalBootState2 10 A 1 3 - g" ;;
+        safe-chosen)
+            SAFE_ENTRY=1 newer slot-a 3; set_state 1 9 A 2 3 - g || return 1
+            QEMU_MORE=(-monitor "unix:$W/mon,server,nowait")
+            rm -f "$D/safe-chosen.log"
+            press safe-chosen down ret &
+            boot safe-chosen && expect safe-chosen "safe mode uses no try; tries left A 2 B 3; state version 11" slot-a \
+                "A reason trial state version 11 tries left 2" \
+                && grep -aqx "Booting: slot-a in safe mode" "$D/safe-chosen.log" \
+                && grep -aq "^info cmdline: .* optimal.safe=1" "$D/safe-chosen.log" \
+                && state_is "OptimalBootState1 11 A 2 3 - g|OptimalBootState2 10 A 1 3 - g" ;;
+        safe-not-due)
+            SAFE_ENTRY=1 newer slot-a 3; set_state 1 9 A 3 3 g - && boot safe-not-due \
+                && expect safe-not-due "A (marked good;" slot-a "A reason good state version 9 tries left 3" \
+                && ! grep -aq "any key stops" "$D/safe-not-due.log" ;;
         *) echo "unknown case $1"; return 2 ;;
     esac
 }
@@ -382,6 +433,10 @@ if [[ " $cases " == *" mutants "* ]]; then
       "bad-recovery-first#loader/src/boot.rs#s/slots_first && matches/false \&\& matches/#below-floor"
       "bad-stops#loader/src/boot.rs#s/, authority, None, &failed\) else/, authority, Some(u64::MAX), \&failed) else/#bad-config"
       "bad-floor-skipped#loader/src/boot.rs#s/if !svn::admits\(floor, cfg\.svn\)/if false/#below-floor"
+      "safe-uses-a-try#loader/src/boot.rs#s/if entry\.is_safe\(\)/if false/#safe-chosen"
+      "safe-same-var#$L#s/let to = d\.next\.other\(\)/let to = d.next/#safe-chosen"
+      "safe-never-offered#$C#s/before\.tries\[i\] < MAX_TRIES/false/#safe-offered"
+      "safe-always-offered#loader/src/boot.rs#s/chosen\.after_failure\(\)/true/#safe-not-due"
       "first-wins#$C#s/\(Some\(a\), Some\(b\)\) if b\.version > a\.version => \(b, Var::First\),//#newer-second"
     )
     backup=$(mktemp -d)

@@ -365,6 +365,30 @@ pub fn redirect(old: &State, stored_version: u64, to: Slot) -> Option<(State, Op
         .then_some((from, d.write))
 }
 
+/// The state to write when the person picked a safe-mode entry, whose boots
+/// leave the tries alone: `written` with the try `slot` just used given
+/// back. None if there is nothing to give back (no try was used, or the
+/// version is at its maximum).
+pub fn give_back(written: &State, slot: Slot) -> Option<State> {
+    let i = slot.index();
+    if written.good[i] || written.tries[i] >= MAX_TRIES {
+        return None;
+    }
+    let mut s = *written;
+    s.version = s.version.checked_add(1)?;
+    s.tries[i] += 1;
+    Some(s)
+}
+
+/// Whether an earlier boot seems to have failed, so the menu offers safe
+/// mode: this one is a fallback, or `slot` is on trial and has already used
+/// a try in `before`, the state before this boot's own try.
+pub fn after_failure(before: &State, slot: Slot, why: Option<Why>) -> bool {
+    let i = slot.index();
+    matches!(why, Some(Why::Fallback | Why::Unusable))
+        || !before.good[i] && before.tries[i] < MAX_TRIES
+}
+
 /// What the kernel is told about this boot (`protocol::BootSlot`): the
 /// target, why (None: the state write failed), the state now in the
 /// variables (`written`, or `old` when nothing was written) and, for
@@ -914,6 +938,44 @@ mod tests {
             assert_eq!(redirect(&s, 4, Slot::B), None);
         }
         assert_eq!(redirect(&old, u64::MAX, Slot::B), None);
+    }
+
+    /// A safe-mode boot of a slot on trial leaves everything but the version
+    /// as it was before the boot.
+    #[test]
+    fn give_back_undoes_the_try() {
+        // B on its second try: 2 left, 1 after this boot, 2 again.
+        let s = st(Slot::B, [3, 2], [true, false], [false, false]);
+        let w = decide(&s).write.unwrap();
+        assert_eq!((w.version, w.tries), (8, [3, 1]));
+        let back = give_back(&w, Slot::B).unwrap();
+        assert_eq!((back.version, back.tries), (9, [3, 2]));
+        assert!(after_failure(&s, Slot::B, Some(Why::Trial)));
+        // The first try of an update is no failure; a fallback is one.
+        let first = st(Slot::B, [3, 3], [true, false], [false, false]);
+        assert!(!after_failure(&first, Slot::B, Some(Why::Trial)));
+        assert!(!after_failure(&first, Slot::A, Some(Why::Good)));
+        assert!(after_failure(&first, Slot::A, Some(Why::Fallback)));
+
+        fuzzkit::run("bootstate-give-back", 0x5afe, |r| {
+            let s = random_state(r);
+            let d = decide(&s);
+            let (Target::Slot(slot), Some(w)) = (d.target, d.write) else {
+                return;
+            };
+            let Some(back) = give_back(&w, slot) else {
+                assert!(s.good[slot.index()] || w.version == u64::MAX);
+                return;
+            };
+            assert_eq!(back.version, w.version + 1);
+            let same = State {
+                version: s.version,
+                active: s.active,
+                ..back
+            };
+            assert_eq!(same, s);
+            assert_eq!(back.active, slot);
+        });
     }
 
     /// `redirect` agrees with `countable`, never touches the flags, and

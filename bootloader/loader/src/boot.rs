@@ -233,13 +233,14 @@ fn next_image(
 fn load_image(
     vol: &Volume,
     p: &Picked,
-    label: &str,
+    chosen: &Chosen,
     authority: svn::Authority,
 ) -> Result<Files, String> {
     let cfg = &p.cfg;
     let cfg_path = format!("{}/optimal-boot.conf", p.dir);
     println!(
-        "Config: {cfg_path} ({label}), signature valid (key {})",
+        "Config: {cfg_path} ({}), signature valid (key {})",
+        chosen.label,
         Hex(&sig::key_id(&TRUSTED_KEYS[p.key])[..8])
     );
     // Without a counter or variable, this is the newest config that can
@@ -259,7 +260,7 @@ fn load_image(
         floor.value,
         floor.rule.describe()
     );
-    let entry = menu::choose(cfg);
+    let entry = menu::choose(cfg, chosen.after_failure());
     println!("Booting: {}", cfg.entry(entry).title);
     Files::load(vol, cfg, entry)
 }
@@ -743,7 +744,7 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
     let mut first_failure: Option<String> = None;
     let (picked, files) = loop {
         let why = match candidate {
-            Ok(p) => match load_image(&vol, &p, chosen.label, authority) {
+            Ok(p) => match load_image(&vol, &p, &chosen, authority) {
                 Ok(files) => break (p, files),
                 Err(m) => {
                     failed.push(p.dir);
@@ -771,8 +772,11 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
         key: key_index,
         cfg,
     } = picked;
-    let boot_slot = chosen.booted(dir_index);
     let entry = cfg.entry(files.entry);
+    if entry.is_safe() {
+        chosen.safe_mode();
+    }
+    let boot_slot = chosen.booted(dir_index);
     let kref = entry.kernel();
 
     // ---- Measurements, only of the image that boots ----
