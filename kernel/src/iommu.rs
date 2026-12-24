@@ -42,6 +42,8 @@ mod dirt;
 #[cfg(feature = "ktest")]
 pub mod edu;
 #[cfg(feature = "ktest")]
+pub mod hostile;
+#[cfg(feature = "ktest")]
 mod tests;
 
 pub use remap::{Route, Sender, change_pin, pin_index, route_msi, unroute_msi};

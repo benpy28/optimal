@@ -83,6 +83,11 @@ scenario() {
         skipped=$((skipped + 1))
         return 0
     fi
+    if [ -n "$QEMU_HOSTILE" ] && [ ! -x build/qemu-10.2/qemu ]; then
+        echo "SKIP: $name (scripts/fetch-qemu.sh not run)"
+        skipped=$((skipped + 1))
+        return 0
+    fi
     QEMU_EXTRA=("$@")
     if [ "$accel" = tcg ] || [ "$KVM" = no ]; then
         QEMU_ACCEL=(-accel "tcg,thread=multi")
@@ -808,6 +813,27 @@ STORM_EDU=(-device "$EDU_DEVICE,addr=8")
 scenario "iommu-storm-intel" "$(intel 7 "$VTD_PLAIN" "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off "${STORM_EDU[@]}"
 scenario "iommu-storm-intel-scalable" "$(intel 7 "$VTD_SCALABLE" "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off,x-scalable-mode=on,aw-bits=48,caching-mode=on "${STORM_EDU[@]}"
 scenario "iommu-storm-amd" "$(amd 7 "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device amd-iommu,intremap=on "${STORM_EDU[@]}"
+# A device that does DMA wherever it likes (scripts/hostile-device.py, on
+# QEMU 10.2; kernel/src/iommu/hostile.rs): with no IOMMU, all it tries goes
+# through. With one, nothing outside its buffers does, on the root bus and
+# behind a root port, nor a message that is not its own, and it is stopped
+# when it does not give up. QEMU 10.2's AMD unit applies its tables to
+# nothing without dma-remap=on. It takes a device behind a port for 00:00.0,
+# so there that device is given no buffers.
+HOSTILE=build/optimal-ktest-hostile.iso
+HOSTILE_UNIT="$REMAPS && ^iommu: blocking DMA with 1 of 1 units; 0 devices reach memory reserved for them; 0 warnings\$ && ^hostile: passed\$ && ^iommu 0: [0-9a-f:.]+ caused [0-9]+ faults, more than 100 in a second"
+HOSTILE_AMD="$HOSTILE_UNIT && ^dma: 0000:[0-9a-f:.]+ left on: it is an IOMMU\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings\$"
+PORT=(-device pcie-root-port,id=rp,chassis=9,slot=9)
+VTD_VFIO=intel-iommu,intremap=on,eim=off,caching-mode=on
+QEMU_HOSTILE='"addr":"8"'
+scenario "hostile-no-iommu" "boot:^iommu: none .*; 0 warnings\$ && ^hostile: with no IOMMU, all of it went through\$" "$HOSTILE" bios q35 512M 2 40 kvm
+scenario "hostile-intel" "boot:$HOSTILE_UNIT; .* stopped 0000:00:08\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO"
+scenario "hostile-intel-scalable" "boot:$HOSTILE_UNIT; .* stopped 0000:00:08\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO,x-scalable-mode=on,aw-bits=48"
+scenario "hostile-amd" "boot:$HOSTILE_AMD && ^iommu 0: .*; stopped 0000:00:08\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device amd-iommu,intremap=on,dma-remap=on
+QEMU_HOSTILE='"bus":"rp"'
+scenario "hostile-intel-root-port" "boot:$HOSTILE_UNIT; .* stopped 0000:01:00\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO" "${PORT[@]}"
+scenario "hostile-amd-root-port" "boot:$HOSTILE_AMD" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device amd-iommu,intremap=on,dma-remap=on "${PORT[@]}"
+QEMU_HOSTILE=""
 # Units that firmware left on (iommudirt=, kernel/src/iommu/dirt.rs): the
 # device writes RAM through the firmware's tables, and after the kernel took
 # the unit over, which stays on throughout, it can't write the same page

@@ -548,7 +548,7 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   written contract; target 3b at 1c and the `core-io` estimate; every other
   IOMMU entry is a `PAtomicU64`, and the models call the shim abstractly);
   the low half first becomes the blocking form
-  (V=1, TV=1, Mode=0, IR=IW=0) and the upper half IV=1, IntCtl=00b, then
+  (V=1, TV=1, Mode=4 with an empty table, IR=IW=0) and the upper half IV=1, IntCtl=00b, then
   INVALIDATE_DEVTAB_ENTRY and COMPLETION_WAIT; then the final upper half,
   then the final low half, each followed by the same invalidation. Every
   live device table entry rewrite (inherited-table takeover, domain
@@ -583,7 +583,9 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   domain with nothing mapped; only `DmaBuffer`s and streaming maps appear in
   it. Requester IDs with no device assigned are blocked too, not left open:
   on AMD-Vi all 65,536 device table entries of every segment are written
-  with V=1, TV=1, Mode=0 with IR=IW=0 (every access refused) and IV=1 with
+  with V=1, TV=1, IR=IW=0 and Mode=4 leading to an empty table (every
+  access refused, by either alone: Mode=0 would do by the specification, but
+  QEMU 10.2.1 let a vfio-user device through with it) and IV=1 with
   interrupts blocked (IntCtl=00b), because an entry with V=0 passes DMA
   untranslated and IV=0 passes interrupts unremapped; on Intel, where a
   not-present root or context entry blocks and faults every request, unused
@@ -762,6 +764,17 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   a device that ignores its own BME, forge another device's requester ID,
   send PASID prefixes or enforce ACS Source Validation, so those tests are
   in the 4a hardware gate.
+- **Hostile device, as built (1c).** `scripts/hostile-device.py` is written
+  from QEMU's vfio-user document and not on libvfio-user, whose DMA calls
+  take only addresses QEMU mapped. It runs on Ubuntu 26.04's build of QEMU
+  10.2.1 (`scripts/fetch-qemu.sh`), on the root bus and behind a root port;
+  the attacks are in `kernel/src/iommu/hostile.rs`. QEMU's limits: a message
+  written by hand carries no requester ID, so on Intel only entries no one
+  has are tried that way, the rest through the MSI capability; the AMD unit
+  applies its tables only with `dma-remap=on`, records no page address and
+  no refused message, still records a source with SA=1, and takes a device
+  behind a port for 00:00.0, so there it gets no domain. Not built yet: DMA
+  from firmware through `ExitBootServices` and IOMMU bring-up.
 - **Hardware test and audit (Phase 4a gate):** from a PCILeech-class FPGA
   board in a D1 reference machine with firmware pre-boot protection: the
   1c attacks, a device that ignores its own BME, requester-ID spoofing

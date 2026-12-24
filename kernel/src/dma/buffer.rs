@@ -52,7 +52,7 @@ pub struct Device {
 }
 
 /// The bridges above a device, from the CPU down.
-pub(super) fn above(segment: u16, bdf: Bdf) -> impl Iterator<Item = Bdf> {
+pub fn above(segment: u16, bdf: Bdf) -> impl Iterator<Item = Bdf> {
     // In scan order a bridge comes before what is below it.
     crate::pci::get()
         .functions()

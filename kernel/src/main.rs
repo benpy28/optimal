@@ -154,6 +154,10 @@ extern "C" fn kmain_on_own_tables() -> ! {
         iommu::edu::storm();
     }
     #[cfg(feature = "ktest")]
+    if boot::arg(cmdline, "hostile").is_some() {
+        iommu::hostile::run();
+    }
+    #[cfg(feature = "ktest")]
     ktest::run_all();
 
     crate::println!("{BOOT_OK}");
