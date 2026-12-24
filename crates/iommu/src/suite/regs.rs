@@ -116,14 +116,14 @@ fn amdvi_registers() {
     assert!(!amdvi::Control::decode(!1).enabled);
     let f = |v| {
         let f = amdvi::Features::decode(v);
-        (f.x2apic, f.invalidate_all, f.levels)
+        (f.x2apic, f.levels)
     };
-    assert_eq!(f(0), (false, false, Some(4)));
-    assert_eq!(f(1 << 2), (true, false, Some(4)));
-    assert_eq!(f(1 << 6 | 1 << 10), (false, true, Some(5)));
-    assert_eq!(f(2 << 10), (false, false, Some(6)));
-    assert_eq!(f(3 << 10), (false, false, None));
-    assert_eq!(f(!(1 << 2 | 1 << 6 | 3 << 10)), (false, false, Some(4)));
+    assert_eq!(f(0), (false, Some(4)));
+    assert_eq!(f(1 << 2), (true, Some(4)));
+    assert_eq!(f(1 << 6 | 1 << 10), (false, Some(5)));
+    assert_eq!(f(2 << 10), (false, Some(6)));
+    assert_eq!(f(3 << 10), (false, None));
+    assert_eq!(f(!(1 << 2 | 1 << 6 | 3 << 10)), (false, Some(4)));
 }
 
 proptest! {

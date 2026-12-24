@@ -345,7 +345,7 @@ pub fn report(i: &Iommus) {
                 ..
             } => write!(
                 line,
-                "up to {} levels, x2APIC {}; firmware left it {}",
+                "says up to {} levels, x2APIC {} (not relied on); firmware left it {}",
                 f.levels.unwrap_or(4),
                 yes(f.x2apic),
                 on(control.enabled)

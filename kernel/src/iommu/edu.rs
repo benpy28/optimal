@@ -184,6 +184,8 @@ ktest!(iommu_blocks_a_real_devices_dma, {
         let u = unit.unwrap().lock();
         (u.faults, u.last)
     };
+    // Other tests may have had faults recorded before.
+    let mut seen = if unit.is_some() { refusals().0 } else { 0 };
     edu.write_ram(secret);
     if unit.is_none() {
         // The device's buffer starts out as zeroes.
@@ -195,7 +197,6 @@ ktest!(iommu_blocks_a_real_devices_dma, {
         // QEMU 8.2's AMD unit blocks without recording anything, so there
         // only the blocking itself is checked.
         let records = get().kind == Kind::Vtd;
-        let mut seen = 0;
         // Since the last call, a write to (or read of) `page` was recorded.
         let mut recorded = |page: u64, is_write: bool| {
             let (n, last) = refusals();

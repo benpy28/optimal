@@ -55,13 +55,14 @@ pub fn queues_off(control: u64) -> u64 {
     control & !(1 << 2 | 1 << 12)
 }
 
-/// The control register to start a unit afresh from: [`queues_off`], what
-/// firmware asks for ([`control_from_flags`]), one device table and not
-/// several (DevTblSegEn, bits 36:34, clear), and IommuEn clear. For a unit
-/// that is on, that lets all DMA through until it is on again: only for one
-/// whose device table is lost.
-pub fn fresh(control: u64, flags: u8) -> u64 {
-    queues_off(control) & !(7 << 34 | 1) | control_from_flags(flags)
+/// The control register to start a unit afresh from: what firmware asks for
+/// ([`control_from_flags`]) and nothing else, so that nothing firmware
+/// turned on that this kernel does not know (such as device tables in
+/// several parts) stays on. IommuEn is clear: for a unit that is on, that
+/// lets all DMA through until it is on again, so only for one whose device
+/// table can't be kept.
+pub fn fresh(flags: u8) -> u64 {
+    control_from_flags(flags)
 }
 
 /// The control register with the event log off: a log that overflowed only
@@ -110,26 +111,35 @@ impl Status {
 pub struct Control {
     /// IommuEn: requests are looked up in the device table.
     pub enabled: bool,
-    /// DevTblSegEn: the device table is in several parts.
-    pub segmented: bool,
+    /// Anything past the bits the first units had (12:0) is on. One of the
+    /// later ones splits the device table into parts, which a kernel that
+    /// takes it for whole would leave letting DMA through. That is
+    /// DevTblSegEn, bits 36:34, but UNCONFIRMED: not checked against the
+    /// text of section 3.4 of specification 48882. So which bit it is does
+    /// not matter here: a unit with any of them on is not taken for one
+    /// with a whole table.
+    pub unknown: bool,
 }
 
 impl Control {
     pub fn decode(v: u64) -> Control {
         Control {
             enabled: v & 1 != 0,
-            segmented: v >> 34 & 7 != 0,
+            unknown: v >> 13 != 0,
         }
     }
 }
 
-/// What the extended feature register says.
+/// What the extended feature register says, for the boot log only. The first
+/// units had no such register, and these bits are UNCONFIRMED: not checked
+/// against the text of section 3.4 of specification 48882. Nothing may
+/// depend on them until they are. Tables have 4 levels, which every unit
+/// has, and caches are emptied entry by entry, not with
+/// INVALIDATE_IOMMU_ALL, whose support (IASup) is one of these bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Features {
     /// XTSup: interrupts can target 32-bit (x2APIC) destinations.
     pub x2apic: bool,
-    /// IASup: INVALIDATE_IOMMU_ALL works.
-    pub invalidate_all: bool,
     /// HATS: the most page-table levels, 4 to 6; `None` if reserved.
     pub levels: Option<u8>,
 }
@@ -138,7 +148,6 @@ impl Features {
     pub fn decode(v: u64) -> Features {
         Features {
             x2apic: v & 1 << 2 != 0,
-            invalidate_all: v & 1 << 6 != 0,
             levels: match v >> 10 & 3 {
                 3 => None,
                 n => Some(4 + n as u8),

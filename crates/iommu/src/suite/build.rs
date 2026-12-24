@@ -1,7 +1,6 @@
 //! Tables built in a model memory, read back by a model unit that walks
 //! them from the root register the way the specification describes.
 
-
 use proptest::prelude::*;
 
 use crate::amdvi;

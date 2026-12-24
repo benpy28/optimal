@@ -196,12 +196,12 @@ fn amdvi_control_and_status_hand_worked() {
         assert_eq!(e.with(1 << 40), 1 << 40 | e.with(0));
     }
     assert_eq!(amdvi::event_log_off(!0), !4);
-    // Bits 2 and 12; and 36:34 and 0 as well, with PassPW (8) asked for.
+    // Bits 2 and 12.
     assert_eq!(amdvi::queues_off(!0), !0x1004);
-    assert_eq!(amdvi::fresh(!0, 0), !0x1C_0000_1005);
-    assert_eq!(amdvi::fresh(0x1005, 2), 0x100);
-    assert!((34..37).all(|b| amdvi::Control::decode(1 << b).segmented));
-    assert!(!amdvi::Control::decode(!(7 << 34)).segmented);
+    // PassPW (8) asked for.
+    assert_eq!((amdvi::fresh(0), amdvi::fresh(2)), (0, 0x100));
+    assert!((13..64).all(|b| amdvi::Control::decode(1 << b).unknown));
+    assert!(!amdvi::Control::decode(0x1FFF).unknown);
     // IVHD flags: HtTunEn 0, PassPW 1, ResPassPW 2, Isoc 3, Coherent 5 are
     // control bits 1, 8, 9, 11, 10. IotlbSup, PrefSup and PPRSup (4, 6, 7)
     // say what the unit has, and set nothing.
@@ -302,7 +302,6 @@ fn amdvi_commands_hand_worked() {
         Domain(0xABCD).encode(),
         Some([0x3000_ABCD_0000_0000, 0x7FFF_FFFF_FFFF_F003])
     );
-    assert_eq!(All.encode(), Some([0x8000_0000_0000_0000, 0]));
 }
 
 #[test]

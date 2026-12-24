@@ -764,7 +764,8 @@ scenario "dma-attack-amd-behind-bridge" "$(amd 10 "$EDU_ON")$EDU_PASS" "$ISO" bi
 # the unit over, which stays on throughout, it can't write the same page
 # again. In both Intel modes, the plain one also where the kernel would
 # pick the other; on AMD with a whole device table to rewrite, with one for
-# bus 0 only, and with one in memory the kernel had already taken as free.
+# bus 0 only, with one in memory the kernel had already taken as free, and
+# with a feature on that the kernel does not know.
 left_on() { echo "boot:^iommudirt: applied: $1; edu wrote .* && ^iommu 0: at 0x[0-9a-f]+, segment 0, 8 functions; .*firmware left ($2) && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; ${3:-0} warnings\$$EDU_PASS"; }
 AMD_SELF=' && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings$'
 LEFT=build/optimal-ktest-iommudirt
@@ -774,6 +775,7 @@ scenario "iommu-left-on-scalable" "$(left_on scalable 'translation on')$EDU_BLOC
 scenario "iommu-left-on-amd" "$(left_on table 'it on')$AMD_SELF" "$LEFT-table.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
 scenario "iommu-left-on-amd-small" "$(left_on small 'it on')$AMD_SELF" "$LEFT-small.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
 scenario "iommu-left-on-amd-lost" "$(left_on lost 'it on' 1)$AMD_SELF && ^iommu: warning: firmware left the unit at 0xfed80000 on, and its device table can't be kept" "$LEFT-lost.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
+scenario "iommu-left-on-amd-parts" "$(left_on parts 'it on' 1)$AMD_SELF && ^iommu: warning: firmware left the unit at 0xfed80000 on, and its device table can't be kept \(the unit uses features the kernel does not know" "$LEFT-parts.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
 has_uefi && scenario "iommu-intel-display-uefi" "boot:$(dma_line 'reads 0x[0-9a-f]+-0x[0-9a-f]+ only') && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; 0 warnings\$ && ^dma: .*; left on: 2 functions, 0 bridges above them, 0 exposed; framebuffer in RAM; 0 warnings\$" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off -vga none -device ramfb -device virtio-gpu-pci,addr=4 -device usb-ehci,id=ehci,addr=5 -device usb-kbd,bus=ehci.0
 
 # Bus mastering off at boot (step 1c4b2). USB controllers firmware left

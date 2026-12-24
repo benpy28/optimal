@@ -342,9 +342,20 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   mapped first, with an invalidation between the steps of each write
   (below). If the memory map gives that table's memory to the kernel as
   free, the kernel has written over it by the time it looks, and what the
-  unit lets through is chance: only then is IommuEn cleared, and set again
+  unit lets through is chance; and if the control register has anything on
+  past bits 12:0, the table may be in several parts (DevTblSegEn), which
+  rewriting one part would leave open. Only in these cases is IommuEn cleared, and set again
   with the kernel's own table, after bus mastering is off on every device
-  that isn't a named exception, with a warning in the boot log. Optimal Boot
+  that isn't a named exception, with a warning in the boot log.
+  Three AMD register fields are unconfirmed, because the text of sections
+  3.4 and 3.4.x of specification 48882 couldn't be read when the code was
+  written: IASup (INVALIDATE_IOMMU_ALL works) and HATS (page-table levels)
+  in the extended feature register, and DevTblSegEn in the control
+  register. The kernel depends on none of them: it empties caches entry by
+  entry, uses 4 levels, which the first edition already has, and
+  treats every control bit past 12 alike. Reading those register tables in
+  the current specification, and a boot on an AMD machine whose firmware
+  leaves the unit on, would confirm them. Optimal Boot
   builds its tables in the mode the kernel will choose (next bullet), so a
   loader hand-off never forces the kernel into the other mode.
 - **Translation mode, PASID and PRI.** On Intel, with translation off at

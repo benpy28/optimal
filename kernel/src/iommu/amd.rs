@@ -9,9 +9,11 @@
 //! address can't change then, so the kernel keeps the firmware's table and
 //! rewrites its entries in place. The firmware may have kept that table in
 //! memory it handed over as free, though, which the kernel has been using
-//! since: such a table is lost, whatever it still lets through is chance,
-//! and the unit is turned off and on again with the kernel's own, with a
-//! warning.
+//! since: such a table is lost, and whatever it still lets through is
+//! chance. Or the unit has something on that the kernel does not know,
+//! which may split the table into parts. In both cases the unit is turned
+//! off and on again with the kernel's own table and nothing unknown on,
+//! with a warning.
 
 use alloc::format;
 use alloc::string::String;
@@ -21,8 +23,8 @@ use optimal_iommu::amdvi::build::Tables;
 use optimal_iommu::amdvi::event::Event;
 use optimal_iommu::amdvi::queue::{self, Command};
 use optimal_iommu::amdvi::table;
-use optimal_iommu::amdvi::{self, Control, Enable, Features, Status};
-use optimal_iommu::ring::{Commands, Log};
+use optimal_iommu::amdvi::{self, Control, Enable, Status};
+use optimal_iommu::ring::{self, Commands, Log};
 use optimal_mm::PAGE_SIZE;
 
 use super::memory::{self, Pages};
@@ -40,6 +42,8 @@ pub struct Live {
     regs: Regs,
     commands: u64,
     ring: Commands,
+    /// Its head register, as last read.
+    head: u64,
     /// Where the unit answers [`Command::Wait`], and the last answer asked
     /// for.
     status: u64,
@@ -66,8 +70,10 @@ struct Inherited {
 
 /// The table of a unit that is on, if the kernel can rewrite it.
 fn inherited(info: &BootInfo, regs: Regs) -> Result<Inherited, String> {
-    if Control::decode(regs.read64(amdvi::CONTROL)).segmented {
-        return Err("it is in several parts".into());
+    if Control::decode(regs.read64(amdvi::CONTROL)).unknown {
+        return Err(
+            "the unit uses features the kernel does not know, maybe a table in parts".into(),
+        );
     }
     if !cpu::has_cmpxchg16b() {
         return Err("the CPU can't write half an entry at once".into());
@@ -94,13 +100,7 @@ pub fn turn_on(
     table: u64,
     warnings: &mut Vec<String>,
 ) -> Result<Live, String> {
-    let Some((
-        regs,
-        State::AmdVi {
-            features, flags, ..
-        },
-    )) = &unit.state
-    else {
+    let Some((regs, State::AmdVi { flags, .. })) = &unit.state else {
         return Err("its registers can't be used".into());
     };
     let regs = *regs;
@@ -123,6 +123,7 @@ pub fn turn_on(
         regs,
         commands: memory::page().ok_or(NO_MEMORY)?,
         ring: Commands::new(PAGE_SIZE, queue::ENTRY_BYTES).ok_or(NO_MEMORY)?,
+        head: 0,
         status: memory::page().ok_or(NO_MEMORY)?,
         waits: 0,
         events: memory::page().ok_or(NO_MEMORY)?,
@@ -132,7 +133,7 @@ pub fn turn_on(
     // left one on.
     let base = match old {
         Some(_) => amdvi::queues_off(control),
-        None => amdvi::fresh(control, *flags),
+        None => amdvi::fresh(*flags),
     };
     regs.write64(amdvi::CONTROL, base);
     let idle = |s: Status| !s.event_log_running && !s.commands_running;
@@ -158,11 +159,22 @@ pub fn turn_on(
         .into_iter()
         .fold(base, |c, e| e.with(c));
     regs.write64(amdvi::CONTROL, on);
-    // From here on DMA is blocked, by tables the unit has never read
-    // before (or, taken over, after the rewrite); what it might still have cached goes now.
-    live.forget_all(features)?;
+    // Never claim protection that is not there: the unit has to say that it
+    // took all of it.
+    let now = (
+        regs.read64(amdvi::CONTROL),
+        regs.read64(amdvi::DEVICE_TABLE),
+    );
+    if now.0 != on || (old.is_none() && now.1 != table) {
+        return Err(format!("it did not take its settings ({now:#x?})"));
+    }
+    // From here on DMA is blocked, by a table the unit has never read
+    // before; what it might still have cached goes now.
+    if old.is_none() {
+        live.forget_all()?;
+    }
     if let Some(old) = old {
-        let beyond = live.rewrite(features, &old, table)?;
+        let beyond = live.rewrite(&old, table)?;
         if beyond > 0 {
             warnings.push(format!(
                 "the device table firmware left has {} entries; {beyond} IDs beyond them stay blocked",
@@ -185,7 +197,7 @@ impl Live {
     /// forget the entry in between (design/drivers.md, "Multi-word
     /// entries"). The few IDs with memory go first, to be without it for as
     /// short as possible.
-    fn rewrite(&mut self, f: &Features, old: &Inherited, new: u64) -> Result<usize, String> {
+    fn rewrite(&mut self, old: &Inherited, new: u64) -> Result<usize, String> {
         let first = |id: u64| {
             let at = phys_to_virt(table::read_base_register(new).0 + id * table::ENTRY_BYTES);
             // SAFETY: an entry of the kernel's own full table.
@@ -205,47 +217,66 @@ impl Live {
         let rest: Vec<u64> = (0..old.entries).filter(|id| !given.contains(id)).collect();
         for ids in [&given, &rest] {
             ids.iter().for_each(|id| put(*id, 0, [a, b]));
-            self.forget_all(f)?;
+            self.forget_entries(ids)?;
             ids.iter().for_each(|id| put(*id, 1, [c, d]));
-            self.forget_all(f)?;
+            self.forget_entries(ids)?;
             ids.iter().for_each(|id| put(*id, 0, first(*id)));
-            self.forget_all(f)?;
+            self.forget_entries(ids)?;
         }
+        // And every translation the firmware's tables led to.
+        self.forget_all()?;
         Ok(beyond.len())
     }
 
-    /// Forget every cached entry and translation.
-    fn forget_all(&mut self, features: &Features) -> Result<(), String> {
-        if features.invalidate_all {
-            self.submit(Command::All)?;
-        } else {
-            for id in 0..=u16::MAX {
-                self.submit(Command::DeviceEntry(id))?;
-            }
-            for domain in 0..=u16::MAX {
-                self.submit(Command::Domain(domain))?;
-            }
+    /// Forget the cached device table entries of `ids`.
+    fn forget_entries(&mut self, ids: &[u64]) -> Result<(), String> {
+        for id in ids {
+            self.submit(Command::DeviceEntry(*id as u16))?;
         }
         self.wait()
     }
 
+    /// Forget every cached entry and translation, one by one: there is a
+    /// command for all of it, but not every unit has it, and the bit that
+    /// says so is unconfirmed ([`amdvi::Features`]).
+    fn forget_all(&mut self) -> Result<(), String> {
+        for id in 0..=u16::MAX {
+            self.submit(Command::DeviceEntry(id))?;
+        }
+        for domain in 0..=u16::MAX {
+            self.submit(Command::Domain(domain))?;
+        }
+        self.wait()
+    }
+
+    /// Put a command in the buffer. The unit is told of it by the next
+    /// [`Live::wait`], or with the others when the tail passes the middle
+    /// of one of the buffer's quarters: often enough to never wait on a
+    /// full buffer the unit was not told of, and never with tail 0, where
+    /// QEMU 8.2 leaves its head register past the end of the buffer.
     fn submit(&mut self, c: Command) -> Result<(), String> {
         let words = c.encode().ok_or("command out of reach")?;
-        let mut slot = Ok(None);
-        let (ring, regs) = (&mut self.ring, self.regs);
-        until(|| {
-            slot = ring.push(regs.read64(amdvi::COMMAND_HEAD));
-            slot != Ok(None)
-        });
-        let slot = slot
-            .map_err(|e| format!("command head {:#x}", e.0))?
-            .ok_or("command buffer stays full")?;
+        let bad = |e: ring::BadOffset| format!("command head {:#x}", e.0);
+        let mut slot = self.ring.push(self.head).map_err(bad)?;
+        if slot.is_none() {
+            let (ring, head, regs) = (&mut self.ring, &mut self.head, self.regs);
+            let mut got = Ok(None);
+            until(|| {
+                *head = regs.read64(amdvi::COMMAND_HEAD);
+                got = ring.push(*head);
+                got != Ok(None)
+            });
+            slot = got.map_err(bad)?;
+        }
+        let slot = slot.ok_or("command buffer stays full")?;
         let at = phys_to_virt(self.commands + slot) as *mut [u64; 2];
         // SAFETY: `slot` is a whole command inside the buffer's page, which
         // the unit does not read until the tail passes it.
         unsafe { at.write_volatile(words) };
         memory::flush(at as u64);
-        self.regs.write64(amdvi::COMMAND_TAIL, self.ring.tail());
+        if self.ring.tail() % (PAGE_SIZE / 4) == PAGE_SIZE / 8 {
+            self.regs.write64(amdvi::COMMAND_TAIL, self.ring.tail());
+        }
         Ok(())
     }
 
@@ -257,6 +288,11 @@ impl Live {
             store: self.status,
             value,
         })?;
+        if self.ring.tail() == 0 {
+            // See `submit`: one more, that does no harm.
+            self.submit(Command::DeviceEntry(0))?;
+        }
+        self.regs.write64(amdvi::COMMAND_TAIL, self.ring.tail());
         let at = phys_to_virt(self.status) as *const u64;
         // SAFETY: the status page is this unit's, for good; the unit writes
         // the aligned quadword at its start.

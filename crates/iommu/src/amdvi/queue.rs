@@ -26,9 +26,6 @@ pub enum Command {
     /// INVALIDATE_IOMMU_PAGES: forget every translation of a domain, and
     /// the page-table pointers it came through.
     Domain(u16),
-    /// INVALIDATE_IOMMU_ALL: forget everything
-    /// ([`Features::invalidate_all`](super::Features::invalidate_all)).
-    All,
 }
 
 impl Command {
@@ -47,7 +44,6 @@ impl Command {
             // S (bit 0) with address bits 62:12 all ones and bit 63 clear
             // is the whole address space; PDE (bit 1) adds the pointers.
             Command::Domain(d) => [op(3) | u64::from(d) << 32, 0x7FFF_FFFF_FFFF_F003],
-            Command::All => [op(8), 0],
         })
     }
 }

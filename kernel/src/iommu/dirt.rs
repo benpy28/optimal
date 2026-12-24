@@ -10,6 +10,8 @@
 //!   are not valid, which lets every device there reach everything.
 //! - `iommudirt=lost` (AMD): as `small`, but with a full table, in memory
 //!   that is the kernel's.
+//! - `iommudirt=parts` (AMD): as `table`, with a control bit on that the
+//!   kernel does not know.
 //!
 //! The edu device then does a DMA through it, which has to arrive. With
 //! `table` QEMU's unit then has that page cached (it caches nothing for
@@ -66,12 +68,12 @@ pub fn apply(info: &BootInfo, word: &str) {
             intel::turn_on_in(&unit, core::slice::from_mut(&mut edu), Some(mode)).unwrap();
             assert_eq!(edu.refused, None);
         }
-        "table" | "small" | "lost" => {
+        "table" | "small" | "lost" | "parts" => {
             let t = acpi.table(b"IVRS").expect("iommudirt: no IVRS");
             let u = &Ivrs::parse(&t.bytes).unwrap().units[0];
             let unit: Unit = super::amdvi_unit(info, u.segment, u.base, u.flags, w);
             let table = match word {
-                "table" => {
+                "table" | "parts" => {
                     let mut edu = [edu_everywhere(info)];
                     let base = amd::tables(&mut edu).unwrap();
                     amdvi::table::read_base_register(base).0
@@ -88,6 +90,16 @@ pub fn apply(info: &BootInfo, word: &str) {
                 base = base & !0x1FF | 1;
             }
             amd::turn_on(info, &unit, base, w).unwrap();
+            if word == "parts" {
+                let regs = unit.state.unwrap().0;
+                let on = regs.read64(amdvi::CONTROL) | 1 << 34;
+                regs.write64(amdvi::CONTROL, on);
+                assert_eq!(
+                    regs.read64(amdvi::CONTROL),
+                    on,
+                    "iommudirt: parts did not take"
+                );
+            }
         }
         _ => panic!("iommudirt: unknown word {word}"),
     }
