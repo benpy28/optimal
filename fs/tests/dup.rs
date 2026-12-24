@@ -150,6 +150,33 @@ fn bit_flip_in_copy1_is_found_by_recovery_and_repaired() {
 }
 
 #[test]
+fn a_repair_survives_a_failed_commit_attempt() {
+    // The commit that repairs a bad copy fails at each of its writes in
+    // turn (once) and runs again: the copy must be repaired all the same,
+    // not wait until something happens to read it again.
+    for n in 0.. {
+        let mut h = populated(0x4e9a, false, 2000, 0, 60);
+        h.fs().commit().unwrap();
+        let (_, tree) = h.fs().roots_for_tests();
+        let (p0, _) = h.fs().resolve_metadata(tree).unwrap();
+        let mut img = h.fs().device().clean_image();
+        img[p0 as usize * BS] ^= 1;
+        let mut fs = remount(img, false, 1);
+        assert_eq!(fs.recovery_stats().unwrap().bad_copies, 1);
+        let at = fs.device().writes + n;
+        fs.device_mut().faults.fail_write_at = Some(at);
+        fs.commit().unwrap();
+        let hit = fs.device().writes > at;
+        let rep = fsck::check(&mut fs, true).unwrap();
+        assert!(rep.ok() && rep.bad_copies == 0, "{n}: {:?}", rep.errors);
+        if !hit {
+            assert!(n >= 4, "the repairing commit has several writes");
+            break;
+        }
+    }
+}
+
+#[test]
 fn one_bad_copy_of_every_block_loses_nothing() {
     // Damage one copy (chosen at random) of every metadata block and of
     // every chunk-table block. The volume must mount, read back exactly,

@@ -2983,6 +2983,7 @@ impl<D: BlockDevice> Filesystem<D> {
             let attempted = self.txn_generation();
             let bad_before = self.store.space.bad.len();
             self.sb_started = false;
+            let repairs = self.store.io.repairs();
             let e = match self.commit_inner() {
                 Ok(()) => {
                     self.degraded = false;
@@ -2999,7 +3000,13 @@ impl<D: BlockDevice> Filesystem<D> {
             // The on-disk state is still the previous commit (or the failed
             // one, if its superblock landed).
             self.store.io.discard_batch();
+            // The attempt's own repairs go; those queued before it are
+            // still due, unless it ran out of space (repairs need some, and
+            // must not keep the volume from committing).
             self.store.io.discard_repairs();
+            if e != Error::NoSpace {
+                self.store.io.restore_repairs(repairs);
+            }
             if self.poisoned
                 || !matches!(
                     e,
