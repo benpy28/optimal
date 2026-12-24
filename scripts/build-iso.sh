@@ -17,6 +17,10 @@ if [ ! -d "$BUILD/limine" ]; then
 fi
 make -C "$BUILD/limine" >/dev/null
 
+# The CPU vendors' microcode, which the shipped image carries.
+VENDOR_UCODE="$BUILD/microcode-vendor"
+scripts/fetch-microcode.sh "$VENDOR_UCODE"
+
 # make_iso <kernel ELF> <output ISO> [kernel command line [microcode blob...]]
 # Each blob becomes a module with the string "microcode", its hash pinned in
 # limine.conf (the kernel refuses more than one).
@@ -34,6 +38,11 @@ make_iso() {
         printf '\n    module_path: boot():/boot/microcode%s.bin#%s\n    module_string: microcode\n' \
             "$n" "$(b2sum "$blob" | cut -d' ' -f1)" >> "$root/boot/limine/limine.conf"
         n=$((n + 1))
+        if [ "$blob" = "$VENDOR_UCODE/microcode.bin" ]; then
+            # Both vendors ask for their licence to go with the files.
+            mkdir -p "$root/licenses/microcode"
+            cp firmware/microcode/* "$root/licenses/microcode/"
+        fi
     done
     cp "$BUILD"/limine/limine-bios.sys "$BUILD"/limine/limine-bios-cd.bin "$BUILD"/limine/limine-uefi-cd.bin "$root/boot/limine/"
     cp "$BUILD"/limine/BOOTX64.EFI "$BUILD"/limine/BOOTIA32.EFI "$root/EFI/BOOT/"
@@ -53,7 +62,7 @@ cp "$TARGET" "$BUILD/optimal-kernel-ktest"
 (cd kernel && cargo build --release)
 cp "$TARGET" "$BUILD/optimal-kernel"
 
-make_iso "$BUILD/optimal-kernel" "$BUILD/optimal.iso"
+make_iso "$BUILD/optimal-kernel" "$BUILD/optimal.iso" "" "$VENDOR_UCODE/microcode.bin"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest.iso"
 # The test suite after the kernel itself dirties the 8259s, I/O APICs and
 # local APIC the way sloppy firmware leaves them (kernel/src/irq/dirt.rs).
@@ -96,6 +105,8 @@ python3 scripts/microcode-test-blob.py "$BUILD/microcode-test"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode.iso" "" "$BUILD/microcode-test/good.bin"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-cut.iso" "" "$BUILD/microcode-test/cut.bin"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-twice.iso" "" "$BUILD/microcode-test/good.bin" "$BUILD/microcode-test/good.bin"
+# And the vendors' real files, as the shipped image has them.
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-vendor.iso" "" "$VENDOR_UCODE/microcode.bin"
 for name in "${!CRASHTESTS[@]}"; do
     make_iso "$BUILD/optimal-kernel" "$BUILD/crash-$name.iso" "crashtest=$name"
 done
