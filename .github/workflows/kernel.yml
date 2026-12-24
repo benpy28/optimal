@@ -58,6 +58,9 @@ jobs:
       - name: Clock-drift exchange over the serial port (that it works, not how good the clock is)
         run: ./scripts/drift-test.sh
 
+      - name: Pictures of the screen against the serial log (BIOS + UEFI, 640x480 to 4K)
+        run: ./scripts/screen-test.sh
+
       - name: Boot test matrix in QEMU (64 virtual PCs, each booted 3 times)
         env:
           REPEAT: "3"
@@ -71,6 +74,7 @@ jobs:
             build/optimal.iso
             build/boot-logs/
             build/test-logs/
+            build/screen-logs/
           retention-days: 14
 
   # Tough but realistic conditions (scripts/tough-test.sh): odd CPUs, NUMA,

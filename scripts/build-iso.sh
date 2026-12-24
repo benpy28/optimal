@@ -24,6 +24,7 @@ scripts/fetch-microcode.sh "$VENDOR_UCODE"
 # make_iso <kernel ELF> <output ISO> [kernel command line [microcode blob...]]
 # Each blob becomes a module with the string "microcode", its hash pinned in
 # limine.conf (the kernel refuses more than one).
+# RESOLUTION, if set, is the screen mode to ask Limine for (as in 1024x768x24).
 make_iso() {
     local kernel="$1" out="$2" cmdline="${3:-}"
     shift 2; [ "$#" -gt 0 ] && shift
@@ -35,6 +36,9 @@ make_iso() {
     # in build/ for debugging.
     objcopy --strip-debug "$kernel" "$root/boot/optimal-kernel"
     sed "s|^\(    kernel_path:.*\)$|\1\n    cmdline: ${cmdline}|" boot/limine.conf > "$root/boot/limine/limine.conf"
+    if [ -n "${RESOLUTION:-}" ]; then
+        printf '\n    resolution: %s\n' "$RESOLUTION" >> "$root/boot/limine/limine.conf"
+    fi
     local blob n=0
     for blob in "$@"; do
         cp "$blob" "$root/boot/microcode$n.bin"
@@ -66,6 +70,14 @@ cp "$TARGET" "$BUILD/optimal-kernel-ktest"
 cp "$TARGET" "$BUILD/optimal-kernel"
 
 make_iso "$BUILD/optimal-kernel" "$BUILD/optimal.iso" "" "$VENDOR_UCODE/microcode.bin"
+# Other pixel formats and screen sizes for scripts/screen-test.sh, crash
+# reports among them.
+for mode in 1024x768x16 1024x768x24 640x480x32 3840x2160x32; do
+    RESOLUTION="$mode" make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-$mode.iso"
+done
+for mode in 640x480x32 3840x2160x32; do
+    RESOLUTION="$mode" make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-$mode-divide.iso" "crashtest=divide"
+done
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest.iso"
 # The test suite after the kernel itself dirties the 8259s, I/O APICs and
 # local APIC the way sloppy firmware leaves them (kernel/src/irq/dirt.rs).

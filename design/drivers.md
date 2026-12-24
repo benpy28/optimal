@@ -788,6 +788,47 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   Boot's pre-boot order is tested with the same board in the same machine
   when the loader lands (Phase 4b; pre-boot protection, above).
 
+## The console, as built (1d)
+
+What the kernel prints goes to the serial port and to the screen. The logic
+is `crates/console`, safe Rust with no hardware access; the kernel's part
+(`kernel/src/console.rs`) holds the lock and writes the bytes.
+
+- **Font.** Drawn for Optimal, 95 characters and a mark for all others, in
+  `crates/console/src/font.txt`, which is read at compile time. A device's or
+  the firmware's string can't do anything on the screen: there are no escape
+  sequences, and what is no character of the font shows as the mark.
+- **Framebuffer.** The one the bootloader reports first, at 15, 16, 24 or 32
+  bits a pixel. Its size, pitch and colour fields are checked, and one that
+  makes no sense is refused with a warning. With several monitors only the
+  first gets text. The kernel changes no display mode; that is Phase 7. The
+  framebuffer is never read, as that is very slow through a write-combining
+  mapping; a copy of the text says what is on the screen.
+- **Size.** Glyphs are 8 by 16 pixels, and twice or three times as big and
+  so on as soon as 100 columns and 45 rows of them fit.
+- **Boot log.** What is printed before there is a heap is kept (4 KiB) and
+  shown first. Every line is drawn when it is printed, never later, so after a
+  hang the last line on the screen is the last one printed. When the
+  screen is full the text goes up by a quarter of it, not by a line, because
+  redrawing a 4K screen for every line would cost more than the rest of the
+  boot. The lock, with interrupts off, is held for one row of text at a
+  time.
+- **Crash reports.** They have a page of their own, in white on red from the
+  top of the screen down, over the log, whose end stays visible below if
+  there is room. A report never scrolls: the first lines say what happened. If
+  it is too long the last row says that the rest is on the serial port only.
+  It shares no lock and no state with the log and allocates nothing, so a
+  crash inside the log's code, or in the heap, is still shown; so is one
+  before the kernel has its own page tables. A crash while drawing a report
+  is on the serial port only.
+- **Not yet.** The persistent crash log and the reboot after a crash
+  ([core.md](core.md), "Panic policy") come with later phases. Panics with
+  more than one CPU running, where the others have to stop first, come with
+  Phase 2.
+- **Test.** `scripts/screen-test.sh` takes pictures of the screen in QEMU,
+  reads the text in them and compares every row with the serial port. How
+  long a line takes on real hardware is not measured yet.
+
 ## The message interface (tiers 2 and 3)
 
 The isolation layer is itself attack surface: if the boundary is complicated,
