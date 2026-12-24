@@ -22,8 +22,9 @@ pub trait Memory {
     /// A zeroed 4 KiB page, for good: tables are never freed. `None` when
     /// there is no more memory.
     fn page(&mut self) -> Option<u64>;
-    /// Read and write the 8 bytes at `phys`, in a page from
-    /// [`Memory::page`].
+    /// The same, 2 MiB long and aligned to that.
+    fn large_page(&mut self) -> Option<u64>;
+    /// Read and write the 8 bytes at `phys`, in a page from this.
     fn read(&self, phys: u64) -> u64;
     fn write(&mut self, phys: u64, value: u64);
 }

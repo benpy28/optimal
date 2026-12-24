@@ -13,6 +13,6 @@
 #   bits are XORed. Built tables are read back by the model unit in
 #   src/suite/build.rs. (vtd::command, whose fields can overlap, is not excluded.)
 exclude_re = [
-    "replace \\| with \\^ in (address_register|base_register|root_register|root_legacy|root_scalable|Invalidate::encode|Command::encode|Tables::allow|child|map)",
+    "replace \\| with \\^ in (address_register|base_register|root_register|root_legacy|root_scalable|Invalidate::encode|Command::encode|Tables::allow|child|map|control_from_flags)",
     "vtd\\.rs:\\d+:\\d+: replace \\| with \\^$",
 ]

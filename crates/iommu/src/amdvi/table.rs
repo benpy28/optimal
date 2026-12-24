@@ -21,6 +21,11 @@ pub const TABLE_BYTES: u64 = ENTRIES * ENTRY_BYTES;
 /// and LINT set. Translated requests are refused too (I, bit 96, clear).
 pub const BLOCKED: [u64; 4] = [0b11, 0, 1, 0];
 
+/// [`BLOCKED`] for DMA only: with IV clear, interrupt messages still pass
+/// unmapped. For use until interrupts have remapping tables, because the
+/// I/O APIC's and the HPET's go through this table too.
+pub const DMA_BLOCKED: [u64; 4] = [0b11, 0, 0, 0];
+
 /// The device table base register's value for a full table at `phys`.
 /// `None` if the register can't hold it.
 pub fn base_register(phys: u64) -> Option<u64> {

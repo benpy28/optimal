@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 
+use crate::amdvi;
 use crate::mem::{Memory, Range, Refused};
 use crate::vtd::Caps;
 use crate::vtd::build::Tables;
@@ -38,6 +39,12 @@ impl Memory for Pages {
         self.left = self.left.checked_sub(1)?;
         self.next += 4096;
         Some(self.next - 4096)
+    }
+    fn large_page(&mut self) -> Option<u64> {
+        self.left = self.left.checked_sub(1)?;
+        let at = self.next.next_multiple_of(2 << 20);
+        self.next = at + (2 << 20);
+        Some(at)
     }
     fn read(&self, phys: u64) -> u64 {
         self.get(phys)
@@ -128,6 +135,52 @@ fn request(mem: &Pages, root: u64, source: u16, address: u64, write: bool) -> Op
         }
         shift -= 9;
     }
+}
+
+/// The same for an AMD unit, from its device table base register. An entry
+/// with V or TV clear would let the request through, so that panics.
+fn amd_request(
+    mem: &Pages,
+    base: u64,
+    source: u16,
+    address: u64,
+    write: bool,
+) -> Option<(u64, u16)> {
+    // 512 pages of 32-byte entries hold every source.
+    assert_eq!(bits(base, 8, 0), 511);
+    let entry = (base & ADDRESS) + u64::from(source) * 32;
+    let e = mem.get(entry);
+    // V, TV; reserved bits 6:2; no dirty tracking, guest tables or page
+    // requests (8:7, 60:52).
+    assert_eq!(
+        (bits(e, 1, 0), bits(e, 8, 2), bits(e, 60, 52), e >> 63),
+        (3, 0, 0, 0)
+    );
+    // The upper half: no interrupt fields yet.
+    assert_eq!((mem.get(entry + 16), mem.get(entry + 24)), (0, 0));
+    let allowed = |e: u64| bits(e, if write { 62 } else { 61 }, if write { 62 } else { 61 }) == 1;
+    if !allowed(e) {
+        return None;
+    }
+    let mut level = bits(e, 11, 9);
+    assert!((1..=6).contains(&level));
+    let mut table = e & ADDRESS;
+    if address >> (12 + 9 * level) != 0 {
+        return None;
+    }
+    while level > 0 {
+        let e = mem.get(table + (address >> (3 + 9 * level) & 0x1FF) * 8);
+        if e & 1 == 0 || !allowed(e) {
+            return None;
+        }
+        // Bits 8:1 and 58:52 are not used; U and FC (59, 60) stay clear.
+        assert_eq!((bits(e, 8, 1), bits(e, 60, 52), e >> 63), (0, 0, 0));
+        // Next level 0 is a page; this kernel's tables skip none.
+        assert_eq!(bits(e, 11, 9), level - 1);
+        table = e & ADDRESS;
+        level -= 1;
+    }
+    Some((table | address % 4096, mem.get(entry + 8) as u16))
 }
 
 fn caps(levels: [bool; 3], address_bits: u8, scalable: bool, domain_bits: u8) -> Caps {
@@ -255,6 +308,77 @@ fn by_requester_hand_worked() {
     );
 }
 
+/// One page for 00:14.0 (A0h) on AMD, and what each table then holds.
+#[test]
+fn amdvi_hand_worked() {
+    let mut mem = Pages::new(100);
+    let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+    assert_eq!(
+        t.allow(&mut mem, 0xA0, &[rw(0x8A00_0000, 0x8A00_0FFF)]),
+        Ok(())
+    );
+    // The table is at 7_0000_0000h, the pages from 2 MiB after it.
+    let base = 0x7_0000_0000;
+    assert_eq!(t.base_register(), Some(base | 0x1FF));
+    for blocked in [0, 0x9F, 0xA1, 0xFFFF] {
+        assert_eq!(mem.get(base + blocked * 32), 3);
+        assert_eq!(mem.get(base + blocked * 32 + 8), 0);
+    }
+    // IR and IW are 6 in the top digit; mode 4 in bits 11:9 is 800h.
+    let top = base + 0x20_0000;
+    assert_eq!(mem.get(base + 0xA0 * 32), 0x6000_0000_0000_0803 | top);
+    assert_eq!(mem.get(base + 0xA0 * 32 + 8), 1);
+    // 8A000000h: entry 0 (512 GiB each), 2, 50h, 0. Next levels 3, 2, 1
+    // and 0 are 600h, 400h, 200h and 0.
+    let next = |n: u64| 0x6000_0000_0000_0001 | (top + n * 0x1000);
+    assert_eq!(mem.get(top), next(1) | 0x600);
+    assert_eq!(mem.get(top + 0x1000 + 8 * 2), next(2) | 0x400);
+    assert_eq!(mem.get(top + 0x2000 + 8 * 0x50), next(3) | 0x200);
+    assert_eq!(mem.get(top + 0x3000), 0x6000_0000_8A00_0001);
+}
+
+#[test]
+fn amdvi_refusals() {
+    let mut mem = Pages::new(100);
+    let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+    assert_eq!(
+        t.allow(&mut mem, 1, &[rw(0x2000, 0x1000)]),
+        Err(Refused::Range)
+    );
+    assert_eq!(
+        t.allow(&mut mem, 1, &[rw(1 << 48, 1 << 48)]),
+        Err(Refused::Range)
+    );
+    assert_eq!(
+        t.allow(&mut mem, 1, &[rw((1 << 48) - 1, (1 << 48) - 1)]),
+        Ok(())
+    );
+    assert!(amdvi::build::Tables::new(&mut Pages::new(0)).is_none());
+    // Out of memory at any point: the source stays blocked.
+    for left in 1..8 {
+        let mut mem = Pages::new(left);
+        let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+        let got = t.allow(&mut mem, 7, &[rw(0x5000, 0x5FFF)]);
+        let reach = amd_request(&mem, t.base_register().unwrap(), 7, 0x5000, true);
+        assert_eq!(
+            got,
+            if left < 5 {
+                Err(Refused::Memory)
+            } else {
+                Ok(())
+            }
+        );
+        assert_eq!(reach.is_some(), got.is_ok());
+    }
+    // 65,535 domains, 1 to FFFFh.
+    let mut mem = Pages::new(1 << 17);
+    let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+    for s in 1..=0xFFFF {
+        assert_eq!(t.allow(&mut mem, s, &[]), Ok(()));
+    }
+    assert_eq!(t.allow(&mut mem, 0, &[]), Err(Refused::Domains));
+}
+
 /// Running out of memory at any point leaves the source blocked, and
 /// those before it as they were.
 #[test]
@@ -282,6 +406,39 @@ fn out_of_memory_blocks() {
 
 proptest! {
     #![proptest_config(super::config(500))]
+
+    /// The same on AMD, in one table for all 65,536 sources.
+    #[test]
+    fn amdvi_devices_reach_their_ranges_only(
+        devices in prop::collection::btree_map(any::<u16>(), prop::collection::vec((0u64..40, 0u64..5, any::<bool>()), 0..4), 0..6),
+        base in 0u64..1 << 26,
+        others in prop::collection::vec(any::<u16>(), 4),
+    ) {
+        let mut mem = Pages::new(10_000);
+        let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+        for (&source, ranges) in &devices {
+            let r: Vec<Range> = ranges.iter().map(|&(p, n, write)| Range {
+                first: (base + p) * 4096 + 7,
+                last: (base + p + n) * 4096 + 9,
+                write,
+            }).collect();
+            prop_assert_eq!(t.allow(&mut mem, source, &r), Ok(()));
+        }
+        let table = t.base_register().unwrap();
+        for source in devices.keys().copied().chain(others) {
+            for page in 0..48 {
+                let a = (base + page) * 4096 + 0x123;
+                for write in [false, true] {
+                    let want = devices.get(&source).is_some_and(|r| {
+                        r.iter().any(|&(p, n, w)| (p..=p + n).contains(&page) && (w || !write))
+                    });
+                    let got = amd_request(&mem, table, source, a, write);
+                    let domain = devices.keys().position(|k| *k == source);
+                    prop_assert_eq!(got, want.then(|| (a, domain.unwrap() as u16 + 1)));
+                }
+            }
+        }
+    }
 
     /// Any devices and ranges, overlapping or not: each device reaches the
     /// pages it was given, at their own addresses, for what it was given

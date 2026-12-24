@@ -1,6 +1,7 @@
 //! AMD-Vi registers (AMD IOMMU specification 48882, section 3.4), and the
 //! structures in memory they point at.
 
+pub mod build;
 pub mod event;
 pub mod queue;
 pub mod table;
@@ -26,7 +27,7 @@ pub const STATUS: u64 = 0x2020;
 pub const REGISTER_BYTES: u64 = 16 << 10;
 
 /// What the control register can be told to turn on. As on Intel, there is
-/// no way to turn anything off.
+/// no way to turn translation off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Enable {
     /// IommuEn: look every request up in the device table.
@@ -47,6 +48,23 @@ impl Enable {
                 Enable::Commands => 1 << 12,
             }
     }
+}
+
+/// The control register with the event log off, the one thing that is ever
+/// turned off: a log that overflowed only starts again that way.
+pub fn event_log_off(control: u64) -> u64 {
+    control & !(1 << 2)
+}
+
+/// The control bits firmware asks software to set for a unit, from the
+/// flags of its IVHD block (section 5.2.2.1): how its own requests are to
+/// travel (HtTunEn, PassPW, ResPassPW, Isoc, Coherent).
+pub fn control_from_flags(flags: u8) -> u64 {
+    [(0, 1), (1, 8), (2, 9), (3, 11), (5, 10)]
+        .into_iter()
+        .filter(|(flag, _)| flags >> flag & 1 != 0)
+        .map(|(_, control)| 1 << control)
+        .sum()
 }
 
 /// What the status register says.

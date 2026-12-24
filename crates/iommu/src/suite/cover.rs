@@ -505,3 +505,49 @@ fn requesters_hand_worked() {
     // A device that already is the alias is listed once.
     assert_eq!(requesters(&m, 0x0200), [0x100, 0x200]);
 }
+
+/// 03:00.0 and what is beside it send requests as 01:00.0; an alias on
+/// another segment, or for IDs with no function, says nothing.
+#[test]
+fn amdvi_aliases() {
+    let f = machine();
+    let entry = |first, last, alias| Devices {
+        first,
+        last,
+        alias,
+        settings: 0,
+    };
+    let unit = |segment, devices| Ivhd {
+        kind: 0x11,
+        flags: 0,
+        device: 2,
+        capability: 0x40,
+        base: 0xfeb8_0000,
+        segment,
+        devices,
+        special: vec![],
+        acpi_devices: 0,
+    };
+    let ivrs = Ivrs {
+        units: vec![
+            unit(
+                0,
+                vec![
+                    entry(0, 0x2FF, None),
+                    entry(0x300, 0x3FF, Some(0x100)),
+                    entry(0x500, 0x500, Some(1)),
+                ],
+            ),
+            unit(1, vec![entry(0, 0xFFFF, Some(9))]),
+        ],
+        ..Ivrs::default()
+    };
+    let c = amdvi(
+        &ivrs,
+        &[Segment {
+            number: 0,
+            functions: &f,
+        }],
+    );
+    assert_eq!(c.aliases, [(src(0, 0x300), 0x100)]);
+}

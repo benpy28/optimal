@@ -192,6 +192,16 @@ fn amdvi_control_and_status_hand_worked() {
         assert_eq!(e.with(!0), !0);
         assert_eq!(e.with(1 << 40), 1 << 40 | e.with(0));
     }
+    assert_eq!(amdvi::event_log_off(!0), !4);
+    // IVHD flags: HtTunEn 0, PassPW 1, ResPassPW 2, Isoc 3, Coherent 5 are
+    // control bits 1, 8, 9, 11, 10. IotlbSup, PrefSup and PPRSup (4, 6, 7)
+    // say what the unit has, and set nothing.
+    let from = |f| amdvi::control_from_flags(f);
+    assert_eq!(
+        [0, 1, 2, 3, 5].map(|f| from(1 << f)),
+        [2, 0x100, 0x200, 0x800, 0x400]
+    );
+    assert_eq!((from(0xD0), from(0xFF)), (0, 0xF02));
     assert!(amdvi::Control::decode(Enable::Translation.with(0)).enabled);
     let on = |v| {
         let s = Status::decode(v);
@@ -227,6 +237,16 @@ fn amdvi_blocked_entry() {
     assert_eq!((field(dma, 11, 9), field(dma, 62, 61)), (0, 0));
     // Nothing else in the DMA half: no PPR, GV, I (52, 55, 96), domain 0.
     assert_eq!(rest(dma, &[(1, 0)]), 0);
+    // The one for DMA only differs by IV alone.
+    assert_eq!(
+        amdt::DMA_BLOCKED,
+        [
+            amdt::BLOCKED[0],
+            amdt::BLOCKED[1],
+            amdt::BLOCKED[2] - 1,
+            amdt::BLOCKED[3]
+        ]
+    );
     // IV (128) set, IntCtl (189:188) 0, no pass-through (184 to 186, 190,
     // 191), no table.
     assert_eq!(field(interrupts, 0, 0), 1);

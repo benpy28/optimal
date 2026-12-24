@@ -10,23 +10,29 @@ use crate::mm::frames::{self, phys_to_virt};
 /// Pages from the frame allocator, kept for good.
 pub struct Pages;
 
-/// Flush the cache line `virt` is in to memory, before anything after.
+/// Flush the cache line `virt` is in to memory. It is there before the next
+/// register write ([`super::Regs`] waits for it).
 pub fn flush(virt: u64) {
     // SAFETY: writes one cache line back; it changes no memory. Every
-    // x86-64 CPU has clflush, and `mfence` orders it before later writes.
+    // x86-64 CPU has clflush.
     unsafe {
         core::arch::x86_64::_mm_clflush(virt as *const u8);
-        core::arch::x86_64::_mm_mfence();
     }
 }
 
 /// A zeroed page, in memory and not only in the cache.
 pub fn page() -> Option<u64> {
-    let phys = frames::alloc(0)?;
+    zeroed(0)
+}
+
+/// 2^order contiguous pages, aligned to their size.
+fn zeroed(order: usize) -> Option<u64> {
+    let phys = frames::alloc(order)?;
+    let bytes = PAGE_SIZE << order;
     let virt = phys_to_virt(phys);
-    // SAFETY: a frame just allocated, in the direct map, and nobody else's.
-    unsafe { (virt as *mut u8).write_bytes(0, PAGE_SIZE as usize) };
-    for line in (0..PAGE_SIZE).step_by(64) {
+    // SAFETY: frames just allocated, in the direct map, and nobody else's.
+    unsafe { (virt as *mut u8).write_bytes(0, bytes as usize) };
+    for line in (0..bytes).step_by(64) {
         flush(virt + line);
     }
     Some(phys)
@@ -35,6 +41,9 @@ pub fn page() -> Option<u64> {
 impl Memory for Pages {
     fn page(&mut self) -> Option<u64> {
         page()
+    }
+    fn large_page(&mut self) -> Option<u64> {
+        zeroed(9)
     }
     fn read(&self, phys: u64) -> u64 {
         // SAFETY: the trait's callers pass addresses inside pages from

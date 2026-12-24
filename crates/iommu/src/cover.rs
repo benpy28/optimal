@@ -58,6 +58,8 @@ pub struct Reserved {
 pub struct Cover {
     /// Every function, in the order given.
     pub functions: Vec<(Source, By)>,
+    /// AMD: functions whose requests carry another ID (IVRS aliases).
+    pub aliases: Vec<(Source, u16)>,
     pub ioapics: Vec<Interrupter>,
     pub hpets: Vec<Interrupter>,
     pub reserved: Vec<Reserved>,
@@ -251,6 +253,13 @@ pub fn amdvi(ivrs: &Ivrs, segments: &[Segment]) -> Cover {
             if let Some((i, _)) = on_segment().find(|(_, u)| u.device == source.id) {
                 c.functions.push((source, By::IsUnit(i)));
                 continue;
+            }
+            let entries = on_segment().flat_map(|(_, u)| &u.devices);
+            for alias in entries
+                .filter(|d| (d.first..=d.last).contains(&source.id))
+                .filter_map(|d| d.alias)
+            {
+                c.aliases.push((source, alias));
             }
             let mut by = on_segment().filter(|(_, u)| {
                 u.devices

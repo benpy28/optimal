@@ -13,7 +13,7 @@ use optimal_mm::PAGE_SIZE;
 use optimal_pci::header::{COMMAND_STATUS, command};
 use optimal_pci::scan::Function;
 
-use super::{Allowed, BLOCKING, Iommus, Kind, get, poll_faults};
+use super::{Allowed, BLOCKING, Fault, Iommus, Kind, get, poll_faults};
 use crate::ktest;
 use crate::mm::frames::{self, phys_to_virt};
 use crate::mm::paging;
@@ -158,23 +158,36 @@ ktest!(iommu_blocks_a_real_devices_dma, {
         // The device's buffer starts out as zeroes.
         assert_eq!(holds(secret), Some(0));
     } else {
-        use optimal_iommu::vtd::fault::{Access, Fault};
         assert_eq!(holds(secret), Some(0xA5));
-        let (n, last) = refusals();
-        let last = last.expect("no fault recorded");
-        // Behind a bridge to conventional PCI, the bridge's ID.
-        let ids = super::requesters(Source {
-            segment,
-            id: f.bdf.routing_id(),
-        });
-        assert!(ids.contains(&last.source), "{:#x}", last.source);
-        assert_eq!(last.address, secret);
-        // QEMU 8.2's unit fills a record's upper bits with ones in scalable
-        // mode (it sign-extends bit 31), so there the kind of access and
-        // the reason can't be checked.
-        let garbled = (last.reason, last.pasid) == (0xFF, Some(0xF_FFFF));
-        let access = |f: Option<Fault>, want| garbled || f.unwrap().access == want;
-        assert!(access(Some(last), Access::Write));
+        let garbled =
+            |f| matches!(f, Fault::Intel(f) if (f.reason, f.pasid) == (0xFF, Some(0xF_FFFF)));
+        // QEMU 8.2's AMD unit blocks without recording anything, so there
+        // only the blocking itself is checked.
+        let records = get().kind == Kind::Vtd;
+        let mut seen = 0;
+        // Since the last call, a write to (or read of) `page` was recorded.
+        let mut recorded = |page: u64, is_write: bool| {
+            let (n, last) = refusals();
+            let new = n > core::mem::replace(&mut seen, n);
+            assert!(new || !records, "nothing recorded for {page:#x}");
+            if !new {
+                return;
+            }
+            let last = last.unwrap();
+            let (source, address, write) = last.dma().expect("not a DMA fault");
+            // Behind a bridge to conventional PCI, the bridge's ID.
+            let ids = super::requesters(Source {
+                segment,
+                id: f.bdf.routing_id(),
+            });
+            assert!(ids.contains(&source), "{source:#x}");
+            assert_eq!(address, page);
+            // QEMU 8.2's Intel unit fills a record's upper bits with ones in
+            // scalable mode (it sign-extends bit 31), so there the kind of
+            // access can't be checked.
+            assert!(write == is_write || garbled(last));
+        };
+        recorded(secret, true);
 
         // It can't write the page it may only read. (Tried first: once
         // QEMU has the page cached it blocks the write but records nothing.)
@@ -182,25 +195,34 @@ ktest!(iommu_blocks_a_real_devices_dma, {
         fill(g.read_only, 0x3C);
         edu.write_ram(g.read_only);
         assert_eq!(holds(g.read_only), Some(0x3C));
-        let (after, last) = refusals();
-        assert!(after > n && access(last, Access::Write));
-        assert_eq!(last.unwrap().address, g.read_only);
+        recorded(g.read_only, true);
         // It can read that page, and write the other one.
+        let before = refusals().0;
         fill(g.both, 0);
         edu.read_ram(g.read_only);
         edu.write_ram(g.both);
         assert_eq!(holds(g.both), Some(0x3C));
-        assert_eq!(refusals().0, after);
+        assert_eq!(refusals().0, before);
         // It can't read anything else: its buffer keeps what it had.
         edu.read_ram(secret);
-        let (more, last) = refusals();
-        assert!(more > after && access(last, Access::Read));
-        assert_eq!(last.unwrap().address, secret);
+        recorded(secret, false);
         fill(g.both, 0);
         edu.write_ram(g.both);
         assert_ne!(holds(g.both), Some(0xA5));
         assert!(unit.unwrap().lock().live.on());
     }
     pci.set_command(segment, f.bdf, off);
+
+    // A second one was given nothing at all, as most devices are.
+    if let Some((segment, f)) = devices().nth(1) {
+        let edu = Edu::map(segment, f);
+        pci.set_command(segment, f.bdf, off | command::BUS_MASTER);
+        fill(secret, 0xA5);
+        edu.write_ram(secret);
+        let want = if unit.is_none() { 0 } else { 0xA5 };
+        assert_eq!(holds(secret), Some(want));
+        poll_faults();
+        pci.set_command(segment, f.bdf, off);
+    }
     frames::free(secret, 0).unwrap();
 });

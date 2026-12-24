@@ -13,7 +13,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use optimal_iommu::mem;
 use optimal_iommu::ring::Commands;
 use optimal_iommu::vtd::build::Tables;
 use optimal_iommu::vtd::fault::{self, Fault};
@@ -23,11 +22,8 @@ use optimal_iommu::vtd::{self, Command};
 use optimal_mm::PAGE_SIZE;
 
 use super::memory::{Pages, flush};
-use super::{Allowed, Regs, State, Unit};
+use super::{Allowed, Regs, State, Unit, until};
 use crate::mm::frames::phys_to_virt;
-
-/// How long a unit gets for anything it is told to do.
-const PATIENCE_NS: u64 = 100_000_000;
 
 /// A unit that is on.
 pub struct Live {
@@ -46,19 +42,6 @@ struct Queue {
     ring: Commands,
     /// The value the last wait asked for.
     waits: u32,
-}
-
-fn until(mut done: impl FnMut() -> bool) -> bool {
-    let end = crate::clock::now_ns() + PATIENCE_NS;
-    loop {
-        if done() {
-            return true;
-        }
-        if crate::clock::now_ns() > end {
-            return false;
-        }
-        core::hint::spin_loop();
-    }
 }
 
 fn command(regs: Regs, c: Command) -> Result<(), String> {
@@ -89,17 +72,7 @@ pub fn turn_on(unit: &Unit, allowed: &mut [Allowed]) -> Result<Live, String> {
     const NO_MEMORY: &str = "no memory for its tables";
     let mut pages = Pages;
     let mut tables = Tables::new(&mut pages, &caps).ok_or(NO_MEMORY)?;
-    let wanted: Vec<_> = allowed
-        .iter()
-        .map(|a| (&a.requesters[..], &a.ranges[..]))
-        .collect();
-    for (id, ranges) in mem::by_requester(&wanted) {
-        if let Err(why) = tables.allow(&mut pages, id, &ranges) {
-            for a in allowed.iter_mut().filter(|a| a.requesters.contains(&id)) {
-                a.refused = Some(why);
-            }
-        }
-    }
+    super::allow_all(allowed, |id, ranges| tables.allow(&mut pages, id, ranges));
     let root = tables.root_register().ok_or("root table out of reach")?;
     let width = match tables.mode() {
         Mode::Legacy => Width::Narrow,
