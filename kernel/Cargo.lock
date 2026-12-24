@@ -29,12 +29,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "optimal-iommu"
+version = "0.0.1"
+dependencies = [
+ "optimal-acpi",
+ "optimal-pci",
+]
+
+[[package]]
 name = "optimal-kernel"
 version = "0.0.1"
 dependencies = [
  "limine",
  "optimal-acpi",
  "optimal-apic",
+ "optimal-iommu",
  "optimal-mm",
  "optimal-pci",
  "optimal-time",
