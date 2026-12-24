@@ -80,7 +80,7 @@ impl Pci {
     /// mechanism cannot reach it).
     #[cfg_attr(
         not(feature = "ktest"),
-        expect(dead_code, reason = "first user outside tests is the IOMMU (1c4b)")
+        expect(dead_code, reason = "first user outside tests is DMA blocking (1c4b2)")
     )]
     pub fn read(&self, segment: u16, bdf: Bdf, offset: u16) -> u32 {
         match self.mechanism {
@@ -98,10 +98,6 @@ impl Pci {
 static PCI: Once<Pci> = Once::new();
 
 /// The result of [`init`]. Panics before it.
-#[cfg_attr(
-    not(feature = "ktest"),
-    expect(dead_code, reason = "first user outside tests is the IOMMU (1c4b)")
-)]
 pub fn get() -> &'static Pci {
     PCI.get().expect("PCI read before init")
 }

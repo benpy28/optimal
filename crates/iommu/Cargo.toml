@@ -1,0 +1,16 @@
+[package]
+name = "optimal-iommu"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "IOMMU logic for the Optimal kernel: which remapping unit covers which device, I/O APIC and HPET, and what each unit's registers say it can do. Pure, safe Rust with no hardware access, written from the Intel VT-d specification 4.1 and the AMD IOMMU specification (48882), and tested on the host."
+
+[dependencies]
+# The DMAR and IVRS tables.
+optimal-acpi = { path = "../acpi" }
+# The enumerated functions that scopes are matched to.
+optimal-pci = { path = "../pci" }
+
+[dev-dependencies]
+# Property-based testing (MIT OR Apache-2.0).
+proptest = { version = "1", default-features = false, features = ["std"] }
