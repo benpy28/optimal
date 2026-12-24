@@ -3179,7 +3179,11 @@ impl<D: BlockDevice> Filesystem<D> {
     // ---- keys ----
 
     /// Adds (or replaces) key slot `slot` so `new_pass` also unlocks the
-    /// volume. Takes effect at the next commit, which this performs.
+    /// volume. Takes effect at once, in a commit to every superblock slot.
+    ///
+    /// Replacing a passphrase retires the old one: see
+    /// [`remove_keyslot`](Self::remove_keyslot) for what that means and
+    /// for errors.
     pub fn set_passphrase(
         &mut self,
         slot: usize,
@@ -3195,11 +3199,19 @@ impl<D: BlockDevice> Filesystem<D> {
             return Err(Error::Invalid("key slot"));
         }
         let master = self.header.unlock(current)?;
+        let before = self.header.keyslots;
         self.header.set_keyslot(slot, new_pass, &master, rng)?;
-        self.commit_forced()
+        self.commit_keyslots(before, before[slot].used)
     }
 
     /// Removes key slot `slot`. Refuses to remove the last one.
+    ///
+    /// `Ok` means no superblock copy opens with its passphrase any more.
+    /// [`Error::DeviceFailing`] can also mean the change took effect but a
+    /// superblock slot that no longer takes writes may still hold the old
+    /// key slot. The volume key itself does not change, so this does not
+    /// lock out someone who copied the volume, or its superblock, before
+    /// and knows the old passphrase.
     pub fn remove_keyslot(&mut self, slot: usize) -> Result<()> {
         self.check_writable()?;
         if slot >= KEYSLOTS || !self.header.keyslots[slot].used {
@@ -3208,7 +3220,32 @@ impl<D: BlockDevice> Filesystem<D> {
         if self.header.keyslots.iter().filter(|k| k.used).count() == 1 {
             return Err(Error::Invalid("cannot remove the last key slot"));
         }
+        let before = self.header.keyslots;
         self.header.keyslots[slot] = KeySlot::default();
-        self.commit_forced()
+        self.commit_keyslots(before, true)
+    }
+
+    /// Commits changed key slots to every superblock slot. If nothing was
+    /// committed they go back to `before`. With `retires` (an old key slot
+    /// must not survive), slots that failed earlier are tried again, and
+    /// one that still fails is an error.
+    fn commit_keyslots(&mut self, before: [KeySlot; KEYSLOTS], retires: bool) -> Result<()> {
+        let from = self.body.generation;
+        for _ in 0..COMMIT_ATTEMPTS {
+            self.rewrite_all_slots = true;
+            if retires {
+                self.slots.dead = 0;
+            }
+            if let Err(e) = self.commit_forced() {
+                if self.body.generation == from {
+                    self.header.keyslots = before;
+                }
+                return Err(e);
+            }
+            if !self.rewrite_all_slots && (!retires || self.slots.dead == 0) {
+                return Ok(());
+            }
+        }
+        Err(Error::DeviceFailing)
     }
 }

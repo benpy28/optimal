@@ -192,6 +192,14 @@ mount plus a counter, so a nonce never repeats, even after a crash replays
 generation numbers. Superblock bodies are encrypted too; only the header
 (geometry, KDF parameters, wrapped keys) is in the clear.
 
+Changing or removing a passphrase commits to all four superblock slots
+before it returns, so no copy still opens with the old one. A slot that no
+longer takes writes may keep it, and the call then returns an error though
+the change holds elsewhere. The master key stays the same: whoever copied
+the volume or a superblock earlier and knows the old passphrase can still
+open it, and so could someone reading old flash cells a drive has remapped.
+Only a new master key (re-encrypting the volume, not built) ends that.
+
 What an attacker with the disk can still see: the volume size, which blocks
 are in use and when they were written, and the KDF parameters. They cannot
 see names, sizes, contents, directory structure or counts.
@@ -552,6 +560,10 @@ the heaviest testing in the project:
   degraded and fsync commits; a commit refused for space never wrote its
   superblock); a state record shrinking the file (every shrink is a record
   replayed before it).
+- **Passphrase changes** (`src/key_tests.rs`): after one is replaced or
+  removed, each superblock copy is tried with the old passphrase on its
+  own; also with each write and flush of the call failing once, with each
+  slot dead for good, and with nothing written (the change is undone).
 - **Lying drives**: flushes are acknowledged but lost for 1 to 8 commits,
   then power is cut. Images are steered into the worst cases (every later
   superblock write landed; or only the newest pair landed and the other pair

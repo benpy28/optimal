@@ -1,0 +1,1 @@
+- OptimalFS: a replaced or removed passphrase now stops working at once. Changing key slots wrote only two of the four superblock slots, so the old passphrase still opened the other two until the next commit. The change now goes to all four before the call returns, a slot that cannot be overwritten is reported as an error, and a change that fails to commit is undone in memory.

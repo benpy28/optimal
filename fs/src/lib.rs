@@ -26,6 +26,8 @@ mod fs;
 pub mod fsck;
 mod io;
 #[cfg(test)]
+mod key_tests;
+#[cfg(test)]
 mod op_undo_tests;
 mod ptr;
 mod rangeset;
