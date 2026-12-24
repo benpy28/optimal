@@ -3,7 +3,9 @@
 //!
 //! The units of a segment share one device table with an entry for each of
 //! the 65,536 IDs, because an entry left out or not valid would let DMA
-//! through. Interrupt messages still pass: remapping them is step 1c4b3.
+//! through. Interrupts are blocked by the same entries, but for sources with
+//! an interrupt table: the I/O APICs from the start, other devices once
+//! they are given an interrupt ([`Live::set_interrupt`], step 1c4b3).
 //!
 //! A unit the firmware left on stays on while it is taken over. The table's
 //! address can't change then, so the kernel keeps the firmware's table and
@@ -22,12 +24,16 @@ use alloc::vec::Vec;
 use optimal_iommu::amdvi::build::Tables;
 use optimal_iommu::amdvi::event::Event;
 use optimal_iommu::amdvi::queue::{self, Command};
+use optimal_iommu::amdvi::remap as entries;
 use optimal_iommu::amdvi::table;
 use optimal_iommu::amdvi::{self, Control, Enable, Status};
+use optimal_iommu::interrupt::Deliver;
+use optimal_iommu::mem::Memory;
 use optimal_iommu::ring::{self, Commands, Log};
 use optimal_mm::PAGE_SIZE;
 
 use super::memory::{self, Pages};
+use super::remap::{self, IoApic};
 use super::{Allowed, Regs, State, Unit, until};
 use crate::arch::cpu;
 use crate::bootinfo::BootInfo;
@@ -50,26 +56,64 @@ pub struct Live {
     waits: u64,
     events: u64,
     log: Log,
+    /// The device table in use, mapped.
+    table: Mapped,
+    /// Interrupts are blocked but for what [`Live::set_interrupt`] let
+    /// through.
+    interrupts: bool,
 }
 
 /// Build a segment's device table: the value for its units' base register.
-pub fn tables(allowed: &mut [Allowed]) -> Result<u64, String> {
+/// Interrupts of all but `ioapics` are blocked, or with `None` they pass.
+pub fn tables(allowed: &mut [Allowed], ioapics: Option<&[&IoApic]>) -> Result<u64, String> {
+    const NO_MEMORY: &str = "no memory for its device table";
     let mut pages = Pages;
-    let mut tables = Tables::new(&mut pages).ok_or("no memory for its device table")?;
+    let mut tables = Tables::new(&mut pages, ioapics.is_some()).ok_or(NO_MEMORY)?;
+    for io in ioapics.unwrap_or_default() {
+        let used = || io.pins.iter().filter_map(remap::interrupt);
+        let nmi = used().any(|i| i.deliver == Deliver::Nmi);
+        let table = tables
+            .remap(&mut pages, io.source.id, nmi)
+            .ok_or(NO_MEMORY)?;
+        for (vector, entry) in used().filter_map(entries::entry) {
+            entries::set(&mut pages, table, vector, entry);
+        }
+    }
     super::allow_all(allowed, |id, ranges| tables.allow(&mut pages, id, ranges));
     tables
         .base_register()
         .ok_or_else(|| "device table out of reach".into())
 }
 
-/// A device table the firmware left in use.
-struct Inherited {
+/// A device table: the kernel's, or one the firmware left in use.
+#[derive(Clone, Copy)]
+struct Mapped {
     virt: u64,
     entries: u64,
 }
 
-/// The table of a unit that is on, if the kernel can rewrite it.
-fn inherited(info: &BootInfo, regs: Regs) -> Result<Inherited, String> {
+impl Mapped {
+    fn at(&self, id: u64, half: u64) -> u64 {
+        assert!(id < self.entries);
+        self.virt + id * table::ENTRY_BYTES + half * 16
+    }
+    fn half(&self, id: u64, half: u64) -> [u64; 2] {
+        // SAFETY: half an entry of a table that is mapped for good.
+        unsafe { (self.at(id, half) as *const [u64; 2]).read_volatile() }
+    }
+    /// Change half an entry the unit may be reading.
+    fn put(&self, id: u64, half: u64, value: [u64; 2]) {
+        let at = self.at(id, half);
+        // SAFETY: as in `half`, and the table's memory is nobody else's.
+        // The callers checked for the instruction.
+        unsafe { cpu::store128(at as *mut [u64; 2], value) };
+        memory::flush(at);
+    }
+}
+
+/// The table of a unit that is on, if the kernel can rewrite it, with an
+/// entry for each of `ioapics`.
+fn inherited(info: &BootInfo, regs: Regs, ioapics: &[&IoApic]) -> Result<Mapped, String> {
     if Control::decode(regs.read64(amdvi::CONTROL)).unknown {
         return Err(
             "the unit uses features the kernel does not know, maybe a table in parts".into(),
@@ -79,25 +123,30 @@ fn inherited(info: &BootInfo, regs: Regs) -> Result<Inherited, String> {
         return Err("the CPU can't write half an entry at once".into());
     }
     let (phys, entries) = table::read_base_register(regs.read64(amdvi::DEVICE_TABLE));
+    // The unit refuses IDs beyond the table, their interrupts too.
+    if ioapics.iter().any(|io| u64::from(io.source.id) >= entries) {
+        return Err("it is too short for an I/O APIC's ID".into());
+    }
     #[cfg(feature = "ktest")]
     if super::dirt::kept_table() == Some(phys) {
         let virt = phys_to_virt(phys);
-        return Ok(Inherited { virt, entries });
+        return Ok(Mapped { virt, entries });
     }
     // Refuses anything the memory map does not say is reserved.
     let pages = entries * table::ENTRY_BYTES / PAGE_SIZE;
     match paging::map_mmio(info, phys, pages) {
-        Ok(virt) => Ok(Inherited { virt, entries }),
+        Ok(virt) => Ok(Mapped { virt, entries }),
         Err(e) => Err(format!("{e:?}")),
     }
 }
 
 /// Turn a unit on, with the device table `table` ([`tables`]), or with that
-/// table's contents if it is on already.
+/// table's contents if it is on already. `ioapics` as for that.
 pub fn turn_on(
     info: &BootInfo,
     unit: &Unit,
     table: u64,
+    ioapics: Option<&[&IoApic]>,
     warnings: &mut Vec<String>,
 ) -> Result<Live, String> {
     let Some((regs, State::AmdVi { flags, .. })) = &unit.state else {
@@ -106,7 +155,7 @@ pub fn turn_on(
     let regs = *regs;
     let control = regs.read64(amdvi::CONTROL);
     let old = if Control::decode(control).enabled {
-        inherited(info, regs)
+        inherited(info, regs, ioapics.unwrap_or_default())
             .map_err(|e| {
                 warnings.push(format!(
                     "firmware left the unit at {:#x} on, and its device table can't be kept ({e}); it was off for a moment",
@@ -116,6 +165,10 @@ pub fn turn_on(
             .ok()
     } else {
         None
+    };
+    let own = Mapped {
+        virt: phys_to_virt(table::read_base_register(table).0),
+        entries: table::ENTRIES,
     };
     const NO_MEMORY: &str = "no memory for its queues";
     let ring = |phys| queue::base_register(phys, ORDER).ok_or("queue out of reach");
@@ -128,6 +181,8 @@ pub fn turn_on(
         waits: 0,
         events: memory::page().ok_or(NO_MEMORY)?,
         log: Log::new(PAGE_SIZE, queue::ENTRY_BYTES).ok_or(NO_MEMORY)?,
+        table: old.unwrap_or(own),
+        interrupts: ioapics.is_some(),
     };
     // Both queues off while their registers change, should firmware have
     // left one on.
@@ -174,7 +229,7 @@ pub fn turn_on(
         live.forget_all()?;
     }
     if let Some(old) = old {
-        let beyond = live.rewrite(&old, table)?;
+        let beyond = live.rewrite(&old, &own)?;
         if beyond > 0 {
             warnings.push(format!(
                 "the device table firmware left has {} entries; {beyond} IDs beyond them stay blocked",
@@ -187,41 +242,38 @@ pub fn turn_on(
 
 impl Live {
     /// Give the entries of the table in use the contents of `new`. Returns
-    /// how many IDs `new` gives memory that the old table has no entry for:
+    /// how many IDs `new` lets something through for that the old table has no entry for:
     /// the unit refuses those everything.
     ///
     /// The unit may read an entry half by half while it changes, and an
-    /// entry that is not valid would let DMA through. So the first half, a
-    /// whole translation in itself, blocks before the interrupt half is
-    /// written, and only then gets its new value, with the unit told to
-    /// forget the entry in between (design/drivers.md, "Multi-word
-    /// entries"). The few IDs with memory go first, to be without it for as
-    /// short as possible.
-    fn rewrite(&mut self, old: &Inherited, new: u64) -> Result<usize, String> {
-        let first = |id: u64| {
-            let at = phys_to_virt(table::read_base_register(new).0 + id * table::ENTRY_BYTES);
-            // SAFETY: an entry of the kernel's own full table.
-            unsafe { (at as *const [u64; 2]).read_volatile() }
+    /// entry that is not valid would let DMA through. So both halves, each
+    /// whole in itself, first block, and then the interrupt half and the
+    /// DMA half get their new values, with the unit told to forget the entry
+    /// in between (design/drivers.md, "Multi-word entries"). The few IDs
+    /// with something to let through go first, to be without it for as short
+    /// as possible.
+    fn rewrite(&mut self, old: &Mapped, new: &Mapped) -> Result<usize, String> {
+        let blocked = if self.interrupts {
+            table::BLOCKED
+        } else {
+            table::DMA_BLOCKED
         };
-        let put = |id: u64, half: u64, value: [u64; 2]| {
-            let at = old.virt + id * table::ENTRY_BYTES + half * 16;
-            // SAFETY: half an entry of the table `inherited` mapped, whose
-            // memory is nobody else's; it checked for the instruction.
-            unsafe { cpu::store128(at as *mut [u64; 2], value) };
-            memory::flush(at);
-        };
-        let [a, b, c, d] = table::DMA_BLOCKED;
+        let [a, b, c, d] = blocked;
         let (given, beyond): (Vec<u64>, Vec<u64>) = (0..table::ENTRIES)
-            .filter(|id| first(*id) != [a, b])
+            .filter(|id| (new.half(*id, 0), new.half(*id, 1)) != ([a, b], [c, d]))
             .partition(|id| *id < old.entries);
         let rest: Vec<u64> = (0..old.entries).filter(|id| !given.contains(id)).collect();
         for ids in [&given, &rest] {
-            ids.iter().for_each(|id| put(*id, 0, [a, b]));
+            for id in ids {
+                old.put(*id, 0, [a, b]);
+                old.put(*id, 1, [c, d]);
+            }
             self.forget_entries(ids)?;
-            ids.iter().for_each(|id| put(*id, 1, [c, d]));
-            self.forget_entries(ids)?;
-            ids.iter().for_each(|id| put(*id, 0, first(*id)));
-            self.forget_entries(ids)?;
+            for half in [1, 0] {
+                ids.iter()
+                    .for_each(|id| old.put(*id, half, new.half(*id, half)));
+                self.forget_entries(ids)?;
+            }
         }
         // And every translation the firmware's tables led to.
         self.forget_all()?;
@@ -236,12 +288,54 @@ impl Live {
         self.wait()
     }
 
+    /// Are interrupts blocked but for what the kernel let through?
+    pub fn remaps(&self) -> bool {
+        self.interrupts
+    }
+
+    /// Let a source raise `vector`, by the interrupt table entry `entry`, or
+    /// no longer, under each of the `ids` its messages may carry. An ID gets
+    /// a table when it is first given an interrupt.
+    pub fn set_interrupt(
+        &mut self,
+        ids: &[u16],
+        vector: u8,
+        entry: Option<u32>,
+    ) -> Result<(), String> {
+        for id in ids {
+            let row = u64::from(*id);
+            if row >= self.table.entries {
+                return Err(format!("the device table has no entry for ID {id:#x}"));
+            }
+            let table = match (entries::table_of(self.table.half(row, 1)), entry) {
+                (Some(t), _) => t,
+                (None, None) => continue,
+                (None, Some(_)) => {
+                    if !cpu::has_cmpxchg16b() {
+                        return Err("the CPU can't write half an entry at once".into());
+                    }
+                    let t = Pages.page().ok_or("no memory for an interrupt table")?;
+                    let half = entries::device_half(t, false).ok_or("table out of reach")?;
+                    // The other half stays as it is, so this one write is
+                    // the whole change.
+                    self.table.put(row, 1, half);
+                    self.submit(Command::DeviceEntry(*id))?;
+                    t
+                }
+            };
+            entries::set(&mut Pages, table, vector, entry.unwrap_or(0));
+            self.submit(Command::Interrupts(*id))?;
+        }
+        self.wait()
+    }
+
     /// Forget every cached entry and translation, one by one: there is a
     /// command for all of it, but not every unit has it, and the bit that
     /// says so is unconfirmed ([`amdvi::Features`]).
     fn forget_all(&mut self) -> Result<(), String> {
         for id in 0..=u16::MAX {
             self.submit(Command::DeviceEntry(id))?;
+            self.submit(Command::Interrupts(id))?;
         }
         for domain in 0..=u16::MAX {
             self.submit(Command::Domain(domain))?;

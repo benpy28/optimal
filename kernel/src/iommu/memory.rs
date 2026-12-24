@@ -26,7 +26,7 @@ pub fn page() -> Option<u64> {
 }
 
 /// 2^order contiguous pages, aligned to their size.
-fn zeroed(order: usize) -> Option<u64> {
+pub fn zeroed(order: usize) -> Option<u64> {
     let phys = frames::alloc(order)?;
     let bytes = PAGE_SIZE << order;
     let virt = phys_to_virt(phys);

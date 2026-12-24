@@ -120,6 +120,21 @@ impl Pci {
     }
 }
 
+#[cfg(feature = "ktest")]
+impl Pci {
+    /// Tests: write any configuration dword of a device the test drives.
+    /// Only where ECAM reaches it; elsewhere nothing happens.
+    pub fn write(&self, segment: u16, bdf: Bdf, offset: u16, value: u32) {
+        let s = self.segments.iter().find(|s| s.number == segment);
+        if let Some(a) = s.and_then(|s| ecam_address(&s.windows, bdf, offset)) {
+            // SAFETY: an aligned dword of the function's configuration
+            // space, mapped uncached; the tests write the MSI capability of
+            // a device nothing else uses.
+            unsafe { core::ptr::write_volatile(a as *mut u32, value) }
+        }
+    }
+}
+
 static PCI: Once<Pci> = Once::new();
 
 /// The result of [`init`]. Panics before it.

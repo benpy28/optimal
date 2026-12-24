@@ -4,6 +4,8 @@
 //!
 //! - `iommudirt=legacy` or `scalable` (Intel): on, in that mode, with its
 //!   queue in use. QEMU's edu device reaches all RAM, nothing else does.
+//! - `iommudirt=remap` (Intel): as `legacy`, with interrupt remapping on
+//!   too, and a table that blocks everything.
 //! - `iommudirt=table` (AMD): on, and the same in its device table, which
 //!   counts as reserved memory.
 //! - `iommudirt=small` (AMD): on, with a table for bus 0 only whose entries
@@ -56,16 +58,20 @@ pub fn apply(info: &BootInfo, word: &str) {
     let mut warnings = Vec::new();
     let w = &mut warnings;
     match word {
-        "legacy" | "scalable" => {
+        "legacy" | "scalable" | "remap" => {
             let t = acpi.table(b"DMAR").expect("iommudirt: no DMAR");
             let d = &Units::parse(&t.bytes).unwrap().drhds[0];
             let unit: Unit = super::vtd_unit(info, d.segment, d.base, d.len, w);
             let mut edu = edu_everywhere(info);
             let mode = match word {
-                "legacy" => Mode::Legacy,
-                _ => Mode::Scalable,
+                "scalable" => Mode::Scalable,
+                _ => Mode::Legacy,
             };
-            intel::turn_on_in(&unit, core::slice::from_mut(&mut edu), Some(mode)).unwrap();
+            let mut live =
+                intel::turn_on_in(&unit, core::slice::from_mut(&mut edu), Some(mode)).unwrap();
+            if word == "remap" {
+                live.remap(Some(&[]), super::remap::x2apic()).unwrap();
+            }
             assert_eq!(edu.refused, None);
         }
         "table" | "small" | "lost" | "parts" => {
@@ -75,7 +81,7 @@ pub fn apply(info: &BootInfo, word: &str) {
             let table = match word {
                 "table" | "parts" => {
                     let mut edu = [edu_everywhere(info)];
-                    let base = amd::tables(&mut edu).unwrap();
+                    let base = amd::tables(&mut edu, Some(&[])).unwrap();
                     amdvi::table::read_base_register(base).0
                 }
                 // All zeroes: V is clear in every entry.
@@ -89,7 +95,7 @@ pub fn apply(info: &BootInfo, word: &str) {
                 // 256 entries of 32 bytes are 2 pages, written as 1.
                 base = base & !0x1FF | 1;
             }
-            amd::turn_on(info, &unit, base, w).unwrap();
+            amd::turn_on(info, &unit, base, Some(&[]), w).unwrap();
             if word == "parts" {
                 let regs = unit.state.unwrap().0;
                 let on = regs.read64(amdvi::CONTROL) | 1 << 34;

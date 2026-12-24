@@ -3,17 +3,22 @@
 //!
 //! It copies up to 4 KiB between RAM and a buffer of its own. Before the
 //! units are turned on it is given two pages: one it may write, one it may
-//! only read. Everything else must be blocked.
+//! only read. Everything else must be blocked. It can also raise an
+//! interrupt by MSI, with whatever message it is told to send.
 
 use alloc::vec::Vec;
 
+use optimal_apic::msi::{self, Message};
 use optimal_iommu::cover::{By, Source};
 use optimal_iommu::mem::Range;
 use optimal_mm::PAGE_SIZE;
+use optimal_pci::caps;
 use optimal_pci::header::{COMMAND_STATUS, command};
 use optimal_pci::scan::Function;
 
-use super::{Allowed, BLOCKING, Fault, Iommus, Kind, get, poll_faults};
+use super::{Allowed, BLOCKING, Fault, Iommus, Kind, Sender, get, poll_faults};
+use crate::arch::idt::InterruptFrame;
+use crate::irq::{self, level};
 use crate::ktest;
 use crate::mm::frames::{self, phys_to_virt};
 use crate::mm::paging;
@@ -264,4 +269,165 @@ ktest!(iommu_blocks_a_real_devices_dma, {
         pci.set_command(segment, f.bdf, off);
     }
     frames::free(secret, 0).unwrap();
+});
+
+/// One edu device with its bus mastering on, which messages need too.
+struct Sends {
+    edu: Edu,
+    segment: u16,
+    f: &'static Function,
+    /// Its MSI capability.
+    cap: u16,
+    /// Its command register as it was.
+    off: u16,
+}
+
+impl Sends {
+    fn new(segment: u16, f: &'static Function) -> Sends {
+        let pci = crate::pci::get();
+        let found = caps::walk(|at| pci.read(segment, f.bdf, at), 0x34);
+        // MSI is capability 5.
+        let cap = found.caps.iter().find(|c| c.id == 5).expect("no MSI");
+        let off = pci.read(segment, f.bdf, COMMAND_STATUS) as u16;
+        pci.set_command(segment, f.bdf, off | command::BUS_MASTER);
+        Sends {
+            edu: Edu::map(segment, f),
+            segment,
+            f,
+            cap: cap.offset,
+            off,
+        }
+    }
+    fn sender(&self) -> Sender {
+        Sender::Function(Source {
+            segment: self.segment,
+            id: self.f.bdf.routing_id(),
+        })
+    }
+    /// Raise its interrupt with message `m`, and say whether `vector` came.
+    /// One that has not after 20 ms never does: QEMU delivers it before the
+    /// register write that raises it is done.
+    fn send(&self, m: Message, vector: u8) -> bool {
+        let pci = crate::pci::get();
+        let write = |at, v| pci.write(self.segment, self.f.bdf, self.cap + at, v);
+        let control = pci.read(self.segment, self.f.bdf, self.cap);
+        assert_ne!(control & 1 << 23, 0, "edu's messages have 64-bit addresses");
+        write(4, m.address);
+        write(8, 0);
+        write(12, m.data);
+        write(0, control | 1 << 16);
+        let before = irq::count(vector);
+        let register = |at: u64, v: u32| {
+            // SAFETY: the device's interrupt registers, mapped: 60h raises,
+            // 64h acknowledges.
+            unsafe { ((self.edu.regs + at) as *mut u32).write_volatile(v) }
+        };
+        register(0x60, 1);
+        let end = crate::clock::now_ns() + 20_000_000;
+        while irq::count(vector) == before && crate::clock::now_ns() < end {
+            core::hint::spin_loop();
+        }
+        register(0x64, 1);
+        write(0, control & !(1 << 16));
+        match irq::count(vector) - before {
+            0 => false,
+            1 => true,
+            n => panic!("{n} interrupts"),
+        }
+    }
+}
+
+impl Drop for Sends {
+    fn drop(&mut self) {
+        crate::pci::get().set_command(self.segment, self.f.bdf, self.off);
+    }
+}
+
+fn ignore(_: &mut InterruptFrame) {}
+
+// A real device sending messages the kernel did not give it. With no unit
+// on every one arrives, which shows that the test can tell; with one on,
+// only its own does, and only as long as it has it.
+ktest!(iommu_blocks_a_real_devices_forged_interrupts, {
+    let (Some((segment, f)), Some(c)) = (devices().next(), irq::controllers()) else {
+        return;
+    };
+    const OWN: u8 = 0x90;
+    const OTHER: u8 = 0x91;
+    let first = Sends::new(segment, f);
+    let second = devices().nth(1).map(|(s, f)| Sends::new(s, f));
+    let unit = match get().kind {
+        Kind::None => None,
+        _ => BLOCKING.get().unwrap().units[0].as_ref(),
+    };
+    let blocking = BLOCKING.get().unwrap().remapping() == 1;
+    // QEMU's units all can.
+    assert_eq!(blocking, unit.is_some());
+    // A message that is blocked is recorded, on Intel, with this reason and
+    // sender.
+    let blocked = |by: &Sends, m: Message, vector: u8, reason: u8| {
+        poll_faults();
+        let before = unit.map(|u| u.lock().faults);
+        assert_eq!(by.send(m, vector), !blocking, "{m:x?}");
+        if get().kind != Kind::Vtd {
+            return;
+        }
+        poll_faults();
+        let u = unit.unwrap().lock();
+        assert_eq!(Some(u.faults), before.map(|n| n + 1), "{m:x?}");
+        let Some(Fault::Intel(f)) = u.last else {
+            panic!("not a fault")
+        };
+        assert!(f.interrupt);
+        assert_eq!(f.reason, reason, "{m:x?}");
+        let ids = by.sender().ids();
+        assert!(ids.contains(&f.source), "{:#x}", f.source);
+    };
+    let claim = || level::claim_msi(OWN, first.sender(), ignore).unwrap();
+
+    let own = claim();
+    assert!(first.send(own.message, OWN));
+    // A message in the plain format, for a vector it was not given. QEMU's
+    // Intel unit lets these through whatever its status register says (seen
+    // on 8.2; CFIS reads 0, which `iommu_registers_read_back` checks), so
+    // there only entries can be tested.
+    let forged = msi::fixed_edge(c.lapic_id, OTHER).unwrap();
+    if get().kind != Kind::Vtd {
+        blocked(&first, forged, OTHER, 0);
+    }
+    // An NMI, which would stop the kernel.
+    if get().kind == Kind::AmdVi {
+        let nmi = Message {
+            data: 4 << msi::DELIVERY_SHIFT,
+            ..forged
+        };
+        blocked(&first, nmi, 2, 0);
+    }
+    // On Intel, entries no one has: a free one, the last of the table, and
+    // the first past it.
+    if get().kind == Kind::Vtd {
+        for (index, reason) in [(0x800, 0x22), (0xFFF, 0x22), (0x1000, 0x21)] {
+            blocked(&first, msi::remappable(index), OTHER, reason);
+        }
+        // And one of the I/O APIC's.
+        let pin = super::pin_index(0, 1).unwrap();
+        let vector = optimal_apic::vectors::isa(1);
+        blocked(&first, msi::remappable(pin), vector, 0x26);
+    }
+    // Another device's message, sent by one that was given none.
+    if let Some(second) = &second {
+        blocked(second, own.message, OWN, 0x26);
+        // And with one of its own, the first one's still.
+        let theirs = level::claim_msi(OTHER, second.sender(), ignore).unwrap();
+        blocked(second, own.message, OWN, 0x26);
+        blocked(&first, theirs.message, OTHER, 0x26);
+        theirs.release();
+    }
+    // Its own again, until it is taken back; then anew.
+    assert!(first.send(own.message, OWN));
+    own.release();
+    blocked(&first, own.message, OWN, 0x22);
+    let own = claim();
+    assert!(first.send(own.message, OWN));
+    own.release();
 });
