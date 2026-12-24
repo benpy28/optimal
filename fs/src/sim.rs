@@ -133,23 +133,37 @@ pub struct CrashDevice {
     /// Blocks of `guard` that writes were issued to, in order, each with
     /// the `sb_writes` count when it was issued.
     pub guard_hits: Vec<(u64, u64)>,
-    /// Superblock write groups so far: runs of consecutive writes to the
-    /// superblock slots (each commit makes one; one that hits
-    /// `fail_write_at` or a bad block is not counted), so a test can tell which
-    /// commit's transaction a write belonged to.
+    /// Commits that landed so far, so a test can tell which commit's
+    /// transaction a write belonged to: runs of writes to the superblock
+    /// slots in which a flush worked before any write failed. (A failure
+    /// after that flush costs the commit a copy, no more.)
     pub sb_writes: u64,
-    last_write_sb: bool,
+    sb_run: SbRun,
     rng: Rng,
 }
 
+/// Where a run of consecutive superblock writes stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SbRun {
+    /// The last write was not to a superblock slot.
+    None,
+    /// Written, not flushed yet.
+    Written,
+    /// Flushed: a commit.
+    Landed,
+    /// A write failed before any flush worked: no commit.
+    Failed,
+}
+
 impl CrashDevice {
-    /// A write failed. If it was to a superblock slot, its commit did not
-    /// land, so its group does not count.
-    fn uncount_sb(&mut self, sb: bool) {
-        if sb {
-            self.sb_writes -= 1;
-            self.last_write_sb = false;
-        }
+    /// Follows the run of superblock writes: one was issued, and `ok` or
+    /// not.
+    fn note_sb_write(&mut self, ok: bool) {
+        self.sb_run = match (self.sb_run, ok) {
+            (SbRun::Landed, _) => SbRun::Landed,
+            (SbRun::Failed, _) | (_, false) => SbRun::Failed,
+            (SbRun::None | SbRun::Written, true) => SbRun::Written,
+        };
     }
 
     pub fn new(blocks: u64, seed: u64) -> Self {
@@ -169,7 +183,7 @@ impl CrashDevice {
             guard: BTreeSet::new(),
             guard_hits: Vec::new(),
             sb_writes: 0,
-            last_write_sb: false,
+            sb_run: SbRun::None,
             rng: Rng::new(seed),
         }
     }
@@ -345,9 +359,9 @@ impl BlockDevice for CrashDevice {
             t.push((block, n));
         }
         let sb = block < 2 || block + n > self.blocks - 2;
-        let first_sb = sb && !self.last_write_sb;
-        self.sb_writes += first_sb as u64;
-        self.last_write_sb = sb;
+        if !sb {
+            self.sb_run = SbRun::None;
+        }
         let at = self.sb_writes;
         self.guard_hits
             .extend(self.guard.range(block..block + n).map(|&b| (b, at)));
@@ -355,7 +369,9 @@ impl BlockDevice for CrashDevice {
             if self.faults.fail_write_persists {
                 self.faults.bad_blocks.extend(block..block + n);
             }
-            self.uncount_sb(sb);
+            if sb {
+                self.note_sb_write(false);
+            }
             return Err(IoError::Failed);
         }
         if self.faults.all_writes_fail
@@ -366,7 +382,9 @@ impl BlockDevice for CrashDevice {
                 .next()
                 .is_some()
         {
-            self.uncount_sb(sb);
+            if sb {
+                self.note_sb_write(false);
+            }
             if self.faults.failed_writes_tear {
                 for i in 0..n {
                     let src = i as usize * BLOCK_SIZE;
@@ -389,6 +407,9 @@ impl BlockDevice for CrashDevice {
                     .or_default()
                     .push(buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].to_vec());
             }
+            if sb {
+                self.note_sb_write(false);
+            }
             return Err(IoError::Failed);
         }
         for i in 0..n {
@@ -397,6 +418,9 @@ impl BlockDevice for CrashDevice {
                 .entry(block + i)
                 .or_default()
                 .push(src.to_vec());
+        }
+        if sb {
+            self.note_sb_write(true);
         }
         Ok(())
     }
@@ -412,6 +436,10 @@ impl BlockDevice for CrashDevice {
                 self.volatile.clear();
             }
             return Err(IoError::Failed);
+        }
+        if self.sb_run == SbRun::Written {
+            self.sb_run = SbRun::Landed;
+            self.sb_writes += 1;
         }
         if self.lying_flush {
             return Ok(());
