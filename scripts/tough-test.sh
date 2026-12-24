@@ -845,6 +845,15 @@ has_uefi && scenario "microcode-amd-uefi" "boot:^microcode: AMD 00830f10, revisi
 # A blob cut short inside AMD's part: the Intel updates before it still count.
 scenario "microcode-cut-short" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x28 \(nothing newer\); 1 warnings\$ && ^microcode: warning: the module makes no sense from offset 0x[0-9a-f]+ on; only the 4 updates before it are used\$" build/optimal-ktest-microcode-cut.iso bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2800000000"
 scenario "microcode-two-modules" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x21 \(no module\); 1 warnings\$ && ^microcode: warning: more than one microcode module; no microcode loaded\$" build/optimal-ktest-microcode-twice.iso bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2100000000"
+# The vendors' real files, as shipped: Intel's last update for a Nehalem
+# desktop, and AMD's for an EPYC Rome, are found among all of them and tried.
+# (Not a Haswell: its real update is for platform bits 1, 4 and 5, and QEMU
+# is always bit 0.)
+UC_REAL=build/optimal-ktest-microcode-vendor.iso
+UC_NEHALEM="Nehalem,vendor=GenuineIntel,family=6,model=30,stepping=5,-hypervisor"
+scenario "microcode-vendor-intel" "boot:^microcode: Intel 000106e5 platform 0x01, revision 0x7 \(update failed\); 1 warnings\$ && $(uc_not_taken 0xa)" "$UC_REAL" bios q35 512M 2 40 tcg -- -cpu "$UC_NEHALEM,ucode-rev=0x700000000"
+scenario "microcode-vendor-amd" "boot:^microcode: AMD 00830f10, revision 0x8301034 \(update failed\); 1 warnings\$ && $(uc_not_taken 0x830107c)" "$UC_REAL" bios q35 128M 1 40 tcg -- -cpu "$UC_AMD,ucode-rev=0x8301034"
+has_uefi && scenario "microcode-vendor-current-uefi" "boot:^microcode: Intel 000106e5 platform 0x01, revision 0xa \(nothing newer\); 0 warnings\$" "$UC_REAL" uefi q35 128M 2 40 tcg -- -cpu "$UC_NEHALEM,ucode-rev=0xa00000000"
 # The same under KVM, whose MSR handling is its own.
 if [ "$KVM" = yes ]; then
     scenario "microcode-intel-not-taken-kvm" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x21 \(update failed\); 1 warnings\$ && $(uc_not_taken 0x28)" "$UC_ISO" bios q35 512M 2 30 kvm -- -cpu "host,-invtsc,-tsc-deadline,vendor=GenuineIntel,family=6,model=60,stepping=3,-hypervisor,ucode-rev=0x2100000000"

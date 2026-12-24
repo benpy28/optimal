@@ -72,6 +72,59 @@ fn every_intel_file_serves_the_processor_it_is_named_for() {
     assert_eq!(served, all.len() - 1);
 }
 
+/// The blob the image carries: readable to the end, nothing for the Xeons
+/// scripts/fetch-microcode.sh leaves out, and for every other 64-bit
+/// CPU with a file of its own at least as good as that file.
+#[test]
+#[ignore = "needs the vendors' files (scripts/fetch-microcode.sh)"]
+fn the_image_blob_serves_every_cpu_it_should() {
+    let blob = std::fs::read(dir().join("microcode.bin")).unwrap();
+    let mut updates = 0;
+    let mut bytes_in = 0;
+    let mut cpus = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, bytes) in files("intel") {
+        let p: Vec<u32> = name
+            .split('-')
+            .map(|x| u32::from_str_radix(x, 16).unwrap())
+            .collect();
+        let (f, m, s) = (p[0], p[1], p[2]);
+        let xeon = [0x6A, 0x6C, 0x8F, 0xCF, 0xAD, 0xAE, 0xAF, 0xDD].contains(&m);
+        if f == 6 && m < 0xF {
+            continue;
+        }
+        if !(f == 6 && xeon) && seen.insert(bytes.clone()) {
+            bytes_in += bytes.len();
+            updates += walk(&bytes).count();
+        }
+        let base = f.min(0xF);
+        let signature = (f - base) << 20 | (m >> 4) << 16 | base << 8 | (m & 0xF) << 4 | s;
+        for b in 0..8 {
+            let cpu = Cpu::Intel {
+                signature,
+                platform: 1 << b,
+            };
+            let own = select(&bytes, cpu, 0).best.map(|c| c.revision);
+            let got = select(&blob, cpu, 0);
+            assert_eq!((got.damaged, got.unreadable), (0, None), "{name}");
+            let got = got.best.map(|c| c.revision);
+            if f == 6 && xeon {
+                assert_eq!(got, None, "{name} is left out");
+                continue;
+            }
+            assert!(got >= own, "{name}: {got:x?} is older than {own:x?}");
+            cpus += u32::from(got.is_some());
+        }
+    }
+    for (_, bytes) in files("amd") {
+        bytes_in += bytes.len();
+        updates += walk(&bytes).count();
+    }
+    assert!(cpus > 100);
+    assert_eq!(walk(&blob).count(), updates);
+    assert_eq!(blob.len(), bytes_in);
+}
+
 /// Every patch AMD's README lists is found for the processor it names,
 /// with the same level and the same minimum base, and nothing else is.
 #[test]
