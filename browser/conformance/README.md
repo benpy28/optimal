@@ -158,12 +158,14 @@ matching every element through one `MatchSession` in reverse and in
 rotated order (caches filled from elsewhere first) must agree too. The
 scaling test also times matching: linear on wide trees for 12 hostile
 selectors, and linear on one run of up to 320,000 siblings and one chain of
-up to 320,000 ancestors for 14 selectors that make each element look at all
+up to 320,000 ancestors for 20 selectors that make each element look at all
 of its earlier siblings or ancestors unless earlier answers are reused
-(`~`, `:nth-*()` with and without `of S`, `:*-of-type`, descendant chains),
-in tree order and in reverse. Without the caches the first of them does not
-finish in 5 minutes. `:has()` over a deep chain is still pinned at
-quadratic: it has no cache yet. 
+(`~`, `:nth-*()` with and without `of S`, `:*-of-type`, descendant chains,
+and `:has()` with descendant and sibling combinators), in tree order and in
+reverse. Without the caches the first of them does not finish in 5 minutes.
+A second random test aims at `:has()`, with relative selectors of up to four
+compound selectors.
+
 `:lang()` compares canonical extlang forms (RFC 5646 4.5), with data from the
 IANA Language Subtag Registry of 2026-11-30 (Unicode CLDR's copy, pinned).
 `crates/selectors/tests/lang.rs` checks the generated tables and the code

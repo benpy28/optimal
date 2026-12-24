@@ -519,7 +519,9 @@ fn sibling_runs_and_ancestor_chains_take_linear_steps() {
 
 /// `:has()` with as many compound selectors as there are siblings to match
 /// them: the search goes one level deeper for each, on the heap, so a
-/// small stack is enough; and the longest match is found.
+/// small stack is enough; and the longest match is found. (Only the first
+/// `p` can start a match. If each could, the cost would be the selector's
+/// length times the number of siblings, as for any combinator.)
 #[test]
 fn long_relative_selectors_fit_a_small_stack() {
     use common::tree::{El, HTML, Tree};
@@ -534,7 +536,7 @@ fn long_relative_selectors_fit_a_small_stack() {
             t.append(r, e);
         }
         for (units, expect) in [(n, true), (n + 1, false)] {
-            let s = format!("html:has(> p{})", " + p".repeat(units - 1));
+            let s = format!("html:has(> p:first-child{})", " + p".repeat(units - 1));
             let list = parse_selector(&s, &Namespaces::new()).unwrap();
             assert_eq!(
                 matches(&list, &El::new(&t, r), &MatchContext::new()),
