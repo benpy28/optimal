@@ -761,8 +761,8 @@ the file system track is done.
    ([BENCHMARKS.md](BENCHMARKS.md)). Tree-node read-around for cold scans is
    done (see Data structures). Open: numbers on a drive whose flushes cost
    something, a scrub that reads copy 1 first, a large-fsync workload,
-   one-block batches for a lone fsync of less than a block of changes, and a metadata dirty limit so
-   the `syncfs` bound covers metadata.
+   one-block batches for a lone fsync of less than a block of changes, and
+   a metadata dirty limit so the `syncfs` bound covers metadata.
 2. In-place data for large fsyncs if those benchmarks call for it.
 3. Kani proofs for the space map, chunk table and tree invariants. Done
    (K1): the space map's geometry (`levels_for` is the smallest cover; the
