@@ -166,7 +166,7 @@ def monitor(path, command):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(usage="%(prog)s [options] iso [-- extra QEMU arguments]")
     ap.add_argument("iso")
     ap.add_argument("--ovmf", help="boot with this UEFI firmware")
     ap.add_argument("--bits", default="8,8,8", help="bits of red, green and blue")
@@ -176,8 +176,12 @@ def main():
     ap.add_argument("--headless", action="store_true", help="the kernel must find no screen")
     ap.add_argument("--timeout", type=float, default=90)
     ap.add_argument("--save", help="keep the picture here (PPM)")
-    ap.add_argument("qemu", nargs="*")
-    a = ap.parse_args()
+    # Split by hand: argparse before Python 3.13 refuses arguments after a "--"
+    # that options come before.
+    args = sys.argv[1:]
+    cut = args.index("--") if "--" in args else len(args)
+    a = ap.parse_args(args[:cut])
+    a.qemu = args[cut + 1 :]
 
     with tempfile.TemporaryDirectory() as tmp:
         serial, mon, ppm = (os.path.join(tmp, n) for n in ("serial", "monitor", "ppm"))
