@@ -49,6 +49,20 @@ for c in ("info status", "info registers", "screendump " + log + ".ppm"):
 PY
 }
 
+# monitor_send <monitor socket> <command>: what QEMU answers is not read; the
+# log shows whether it worked.
+monitor_send() {
+    python3 - "$1" "$2" <<'PY'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.settimeout(5)
+s.recv(4096)  # The prompt: QEMU listens now.
+s.sendall(sys.argv[2].encode() + b"\n")
+time.sleep(0.3)
+PY
+}
+
 # Optional knobs, set by the caller before run_qemu (all default to empty):
 #   QEMU_EXTRA=(...)   extra QEMU arguments (CPU model, NUMA layout, ...)
 #   QEMU_ACCEL=(...)   replaces the accelerator, e.g. (-accel tcg) for a slow CPU
@@ -58,7 +72,10 @@ PY
 #                      QEMU's peak resident memory on the host went over N MiB
 #                      (for big guests backed lazily: the guest must not make
 #                      the host back memory it never needed)
+#   QEMU_SEND=("<pattern>=><command>" ...)  QEMU monitor commands, in order,
+#                      each sent once the log has a line matching its pattern
 QEMU_EXTRA=()
+QEMU_SEND=()
 QEMU_WRAP=()
 QEMU_ACCEL=("${ACCEL[@]}")
 OVMF_SECBOOT=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd
@@ -108,12 +125,19 @@ run_qemu() {
         -monitor "unix:$log.mon,server,nowait" -d guest_errors,cpu_reset \
         "${QEMU_EXTRA[@]}" >"$log.qemu" 2>&1 &
     local qemu=$!
-    local waited=0 done=no
+    local waited=0 done=no sent=0 send
     while kill -0 "$qemu" 2>/dev/null && [ "$waited" -lt $((timeout * 10)) ]; do
         if clean_log "$log" | grep -qaE "$DONE_PATTERN"; then
             sleep 0.5 # let the rest of the report land
             done=yes
             break
+        fi
+        if [ "$sent" -lt "${#QEMU_SEND[@]}" ]; then
+            send="${QEMU_SEND[$sent]}"
+            if clean_log "$log" | grep -qaE -- "${send%%=>*}"; then
+                monitor_send "$log.mon" "${send#*=>}"
+                sent=$((sent + 1))
+            fi
         fi
         sleep 0.1
         waited=$((waited + 1))

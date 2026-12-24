@@ -6,3 +6,4 @@ mod header;
 mod model;
 mod quiesce;
 mod scan;
+mod slot;

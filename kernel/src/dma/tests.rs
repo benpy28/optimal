@@ -4,6 +4,8 @@
 use optimal_iommu::cover::By;
 use optimal_pci::header::{COMMAND_STATUS, command};
 
+use super::buffer::Device;
+use super::ports::refused;
 use super::{Keep, get};
 use crate::ktest;
 
@@ -86,4 +88,19 @@ ktest!(pci_command_writes_change_only_what_they_say, {
         assert_eq!(pci.read(segment, f.bdf, COMMAND_STATUS) as u16, off);
     }
     assert!(toggled >= 1);
+});
+
+// Below a closed port nothing gets bus mastering, and neither does the port.
+ktest!(dma_closed_ports_stay_closed, {
+    let pci = crate::pci::get();
+    for (segment, f) in pci.functions() {
+        if refused(segment, f.bdf).is_none() {
+            continue;
+        }
+        assert!(Device::claim(segment, f, 64).is_err());
+        for (s, above) in pci.functions() {
+            let on = pci.read(s, above.bdf, COMMAND_STATUS) as u16 & command::BUS_MASTER != 0;
+            assert!(s != segment || !above.leads_to(f.bdf.bus()) || !on);
+        }
+    }
 });

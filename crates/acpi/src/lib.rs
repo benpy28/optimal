@@ -23,6 +23,7 @@
 extern crate alloc;
 
 pub mod dmar;
+pub mod external;
 pub mod fadt;
 pub mod hpet;
 pub mod ivrs;

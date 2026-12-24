@@ -444,7 +444,7 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   4 MiB that holds nothing else, by physical address.
   Values are copied in and out of a buffer, never borrowed, because the
   device may change them at any time. Not built yet: `DescRing`, streaming
-  maps, pools smaller than a page, and the claim rules for hotplug ports.
+  maps and pools smaller than a page.
 - **ACS and groups, as built (1c).** Before the IOMMUs are set up, and also
   with none, the kernel turns on the five ACS fields named below on every
   function that has them, turns off Egress Control and Direct Translated
@@ -479,6 +479,35 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   domain in the first two cases and not in the third. QEMU's switch ports
   have no ACS and QEMU doesn't enforce it, so that ports with it on really
   redirect is for the 4a FPGA test.
+- **Hotplug ports with no unit, as built (1c).** For every Hot-Plug Capable
+  port with a slot that no unit covers, the kernel clears the slot's
+  Presence Detect Changed and Data Link Layer State Changed bits at boot and
+  checks that what the scan found is still there. The port then remembers a
+  change by itself. The kernel looks at the bits before and after a claim
+  turns bus mastering on, and whenever the idle loop wakes; a port with
+  either set gets its BME cleared and is closed until the next boot, and
+  claims below it are refused. Not built: the port's hotplug interrupt. So
+  between a swap and the next look, a new device below a port that a claim
+  has turned on is not held back; the interrupt comes with hotplug itself.
+  A link that drops and comes back by itself also closes the port, which is
+  the safe way round. When the kernel resets a device below a port, it will
+  have to clear the bits itself.
+  External ports: `ExternalFacingPort` and `usb4-host-interface` are
+  properties in the AML, and only an interpreter can tell which port has
+  one. Until there is one, the kernel searches the DSDT and SSDTs for the
+  names. If neither is there, no port is marked in those tables; if one is,
+  or there are no ACPI tables, every hotplug-capable port counts as
+  external, also one with an internal device, and nothing below them may do
+  DMA. That is stricter than the rule below and ends when AML is
+  interpreted. What it can't see: a name the AML puts together from parts,
+  tables the AML loads, and a Thunderbolt port that the firmware doesn't
+  mark, which is treated like any other hotplug port.
+  Tested on QEMU with no IOMMU: a device that was there at boot does DMA, is
+  pulled out while claimed, and is refused when it is put back; one put into
+  an empty port is refused; with a table that names an external port, a
+  device there at boot is refused below a hotplug port and works below one
+  without hotplug. QEMU doesn't enforce a bridge's BME, so the tests read
+  the bit; that a port with it clear stops DMA is for the 4a FPGA test.
 - **Multi-word entries.** VT-d context entries are 128 bits (legacy) or 256
   bits (scalable), PASID entries 512 bits and AMD-Vi device table entries
   256 bits, and the IOMMU doesn't read

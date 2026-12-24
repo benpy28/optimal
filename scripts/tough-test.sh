@@ -154,6 +154,7 @@ scenario() {
     QEMU_EXTRA=()
     QEMU_ACCEL=("${ACCEL[@]}")
     QEMU_WRAP=()
+    QEMU_SEND=()
 }
 
 has_uefi() { [ -n "$OVMF" ]; }
@@ -769,6 +770,19 @@ scenario "dma-attack-amd-behind-bridge" "$(amd 10 "$EDU_ON")$EDU_PASS" "$ISO" bi
 # IOMMU, and two behind one bridge to conventional PCI, which share an ID
 # and so a domain.
 scenario "dma-driver-root-port" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 40 kvm -- -device pcie-root-port,id=rp,chassis=9,slot=9 -device edu,dma_mask=0xffffffffffffffff,bus=rp
+# Hotplug ports with no IOMMU (kernel/src/dma/ports.rs): a device that was
+# there at boot works, is pulled out and put back, and one is put in an empty
+# port; both ports end up closed. QEMU hands slots to the kernel only with
+# its ACPI hotplug off.
+EDU_DEVICE=edu,dma_mask=0xffffffffffffffff
+QEMU_SEND=('^hotplug: now pull$=>device_del e' "^hotplug: now put back\$=>device_add $EDU_DEVICE,id=e,bus=rp"
+    "^hotplug: now fill\$=>device_add $EDU_DEVICE,id=f,bus=rq" '^hotplug: now empty it$=>device_del f')
+scenario "dma-hotplug-swap" "boot:^iommu: none .*; 0 warnings\$ && ^dma: 2 hotplug ports without an IOMMU, 0 closed; && ^dma: port 0000:00:03\.0 closed: its slot changed since boot; && ^dma: port 0000:00:04\.0 closed: its slot changed since boot; && ^hotplug: passed\$" build/optimal-ktest-hotplug.iso bios q35 512M 2 40 kvm -- -global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-root-port,id=rq,chassis=8,slot=8 -device "$EDU_DEVICE,id=e,bus=rp"
+QEMU_SEND=()
+# Where the firmware's AML names an external port, every hotplug port counts
+# as one: a device there at boot is refused too, and one below a port with no
+# hotplug isn't.
+scenario "dma-hotplug-external" "boot:^iommu: none .*; 0 warnings\$ && ^dma: port 0000:00:03\.0 closed: it may lead out of the case; no DMA && ^dma: 1 hotplug ports without an IOMMU, 1 closed;$EDU_PASS && ^KTEST PASS .*dma_closed_ports_stay_closed\$" "$ISO" bios q35 512M 2 40 kvm -- -acpitable "file=$AQ/ssdt-external.bin" -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-root-port,id=rq,chassis=8,slot=8,hotplug=off -device "$EDU_DEVICE,bus=rp" -device "$EDU_DEVICE,bus=rq"
 BRIDGED=(-device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2 -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=3)
 scenario "dma-driver-intel-one-bridge" "$(intel 10 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off "${BRIDGED[@]}"
 # Devices that can reach each other without passing the unit share a domain

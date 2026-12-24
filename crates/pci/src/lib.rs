@@ -29,6 +29,7 @@ pub mod caps;
 pub mod header;
 pub mod quiesce;
 pub mod scan;
+pub mod slot;
 
 #[cfg(test)]
 mod suite;

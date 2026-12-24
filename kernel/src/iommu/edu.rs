@@ -32,11 +32,14 @@ struct Given {
 }
 static GIVEN: Once<Given> = Once::new();
 
-/// Every edu device (vendor 1234h, device 11E8h).
+/// Every edu device (vendor 1234h, device 11E8h) that is still there and may do
+/// DMA.
 fn devices() -> impl Iterator<Item = (u16, &'static Function)> {
-    crate::pci::get()
-        .functions()
-        .filter(|(_, f)| (f.id.vendor, f.id.device) == (0x1234, 0x11E8))
+    crate::pci::get().functions().filter(|(s, f)| {
+        (f.id.vendor, f.id.device) == (0x1234, 0x11E8)
+            && crate::pci::get().is_still(*s, f)
+            && crate::dma::ports::refused(*s, f.bdf).is_none()
+    })
 }
 
 /// The first edu device's two pages.

@@ -481,6 +481,7 @@ fn requesters_hand_worked() {
     let port = |mut f: Function, port_type| {
         f.express = Some(Express {
             port_type,
+            offset: 0x40,
             ari_forwarding: false,
         });
         f
@@ -516,6 +517,7 @@ fn sender_hand_worked() {
     let port = |mut f: Function, port_type| {
         f.express = Some(Express {
             port_type,
+            offset: 0x40,
             ari_forwarding: false,
         });
         f

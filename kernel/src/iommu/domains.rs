@@ -132,17 +132,24 @@ fn on_unit<T>(n: usize, f: impl FnOnce(&mut Live) -> Result<T, String>) -> Resul
     f(&mut unit.ok_or("the unit is not on")?.lock().live)
 }
 
-/// Put a device that has no memory yet in its group's domain. `None` if no
-/// unit stands between it and memory.
-pub fn enter(source: Source) -> Result<Option<Place>, String> {
+/// The unit that is on and stands between a device and memory, if one does.
+pub fn unit_of(source: Source) -> Result<Option<usize>, String> {
     let on = |n: usize| {
         let units = BLOCKING.get().map(|b| &b.units);
         units.is_some_and(|u| u.get(n).is_some_and(|u| u.is_some()))
     };
-    let unit = match get().cover.functions.iter().find(|f| f.0 == source) {
-        Some((_, By::Unit(n))) if on(*n) => *n,
-        Some((_, By::IsUnit(_))) => return Err("it is an IOMMU".into()),
-        _ => return Ok(None),
+    match get().cover.functions.iter().find(|f| f.0 == source) {
+        Some((_, By::Unit(n))) if on(*n) => Ok(Some(*n)),
+        Some((_, By::IsUnit(_))) => Err("it is an IOMMU".into()),
+        _ => Ok(None),
+    }
+}
+
+/// Put a device that has no memory yet in its group's domain. `None` if no
+/// unit stands between it and memory.
+pub fn enter(source: Source) -> Result<Option<Place>, String> {
+    let Some(unit) = unit_of(source)? else {
+        return Ok(None);
     };
     let ids = requesters(source);
     let group = group(source);

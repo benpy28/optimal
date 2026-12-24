@@ -8,9 +8,10 @@
 //! first 256 bytes of each function. Every bus a segment's configuration
 //! space reaches is scanned (`optimal_pci::scan`).
 //!
-//! Enumeration only reads. Two registers are written here: the command
-//! register, by [`Pci::set_command`], for `crate::dma`, and the ACS control
-//! register, by [`acs::init`].
+//! Enumeration only reads. Three registers are written here: the command
+//! register, by [`Pci::set_command`], for `crate::dma`, the ACS control
+//! register, by [`acs::init`], and a port's slot status, by
+//! [`Pci::clear_slot_changes`].
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -22,6 +23,7 @@ use optimal_pci::addr::{self, Bdf};
 use optimal_pci::caps::WalkError;
 use optimal_pci::header;
 use optimal_pci::scan::{self, Scan, Space, Warning};
+use optimal_pci::slot;
 
 use crate::arch::port;
 use crate::bootinfo::BootInfo;
@@ -119,6 +121,46 @@ impl Pci {
             _ => {}
         }
         self.read(segment, bdf, at) as u16
+    }
+
+    /// Is the function the scan found still what answers there?
+    pub fn is_still(&self, segment: u16, f: &scan::Function) -> bool {
+        self.read(segment, f.bdf, header::ID)
+            == u32::from(f.id.device) << 16 | u32::from(f.id.vendor)
+    }
+
+    /// Make a port forget the changes in its slot (`optimal_pci::slot`);
+    /// `at` is the dword of its slot control and status registers. Only the
+    /// status half is written: writing the other is an order to the slot's
+    /// hotplug controller.
+    pub fn clear_slot_changes(&self, segment: u16, bdf: Bdf, at: u16) {
+        match self.mechanism {
+            Mechanism::Ecam => {
+                if let Some(s) = self.segments.iter().find(|s| s.number == segment)
+                    && let Some(a) = ecam_address(&s.windows, bdf, at)
+                {
+                    // SAFETY: `a + 2` is this port's slot status register,
+                    // mapped uncached and writable; a 1 clears the bit it is
+                    // written to, and nothing else happens.
+                    unsafe { core::ptr::write_volatile((a + 2) as *mut u16, slot::CHANGED) }
+                }
+            }
+            Mechanism::Legacy if segment == 0 => {
+                let Ok(a) = addr::legacy_address(bdf, at) else {
+                    return;
+                };
+                let _g = LEGACY.lock();
+                // SAFETY: as in `legacy_read`; the upper half of the data
+                // port is the slot status register, as above.
+                unsafe {
+                    port::outl(CONFIG_ADDRESS, a);
+                    port::outw(CONFIG_DATA + 2, slot::CHANGED);
+                }
+            }
+            _ => {}
+        }
+        // A read of the port, so that the write has reached it.
+        self.read(segment, bdf, at);
     }
 }
 

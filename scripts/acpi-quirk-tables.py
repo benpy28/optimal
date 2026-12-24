@@ -13,6 +13,8 @@ Usage: acpi-quirk-tables.py <output directory>
                    revision 0, which must be listed and otherwise ignored.
   ssdt-<n>.bin     40 small SSDTs: a long root table.
   dmar-x2apic-opt-out.bin  a DMAR whose only flag is X2APIC_OPT_OUT.
+  ssdt-external.bin  an SSDT that names the property of ports that lead out of
+                   the case: Name (XPRT, "ExternalFacingPort").
   ssdt-big.bin     a 65535-byte SSDT (the most QEMU allows): 16 pages (on SeaBIOS
                    every page goes through the kernel's read window).
 """
@@ -49,6 +51,9 @@ def main() -> None:
     # An AML DefinitionBlock with an empty body: valid, does nothing.
     for i in range(40):
         write(f"ssdt-{i}.bin", table(b"SSDT", b"", rev=2))
+    # NameOp, the name, StringPrefix, the string and its 0.
+    external = b"\x08XPRT\x0dExternalFacingPort\0"
+    write("ssdt-external.bin", table(b"SSDT", external, rev=2))
     # 65535 bytes in all, filled with AML Noop (0xa3) opcodes.
     write("ssdt-big.bin", table(b"SSDT", b"\xa3" * (65535 - 36), rev=2))
     # DMAR with no remapping units: width 39 bits (stored 38), flags

@@ -269,7 +269,7 @@ proptest! {
         let mut rng = Rng(seed.rotate_left(17) | 1);
         for f in &mut functions {
             if f.bridge.is_none() && rng.chance(70) {
-                f.express = Some(Express { port_type: port_type::ENDPOINT, ari_forwarding: false });
+                f.express = Some(Express { offset: 0x40, port_type: port_type::ENDPOINT, ari_forwarding: false });
             }
             if f.express.is_some() && rng.chance(80) {
                 let supported = if rng.chance(70) { ALL } else { rng.below(0x80) as u16 };
