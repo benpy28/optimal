@@ -561,8 +561,9 @@ requirements; this is how the loader meets them.
   layout `protocol::BootSlot`): the booted slot (none, A, B, recovery-1
   or recovery-2), the reason (good, trial, fallback, resume, both failed,
   version exhausted, write failed, newer, unusable), the version of the state now in the
-  variables (so user space writes the next one) and the slot's tries
-  left. The boot disk's GPT GUID is not repeated: the executable file
+  variables (so user space writes the next one), the slot's tries left
+  and, since revision 1 of the response, which copy of the loader is
+  running (other, A, B or fallback; see "Loader updates"). The boot disk's GPT GUID is not repeated: the executable file
   response already carries it, and the slots share the kernel's ESP. The
   BIOS stage and single-config volumes answer "none".
 - **Floor without an authority** (item 2: no TPM counter or floor
@@ -609,6 +610,21 @@ requirements; this is how the loader meets them.
     the loader still counts. Picking safe mode then writes the state again
     with the try given back. If that write fails, the try stays used and
     the loader says so. Flags and the floor are never touched.
+- **Loader updates (the loader's part).** The loader has two copies of its
+  own, `\EFI\optimal\loader-a\optimal-boot.efi` and
+  `\EFI\optimal\loader-b\optimal-boot.efi`, each with a `Boot####` entry,
+  and a third at the firmware's fallback path `\EFI\BOOT\BOOTX64.EFI`. An
+  update is written over the copy that is not running and started once
+  through `BootNext`. The firmware deletes `BootNext` before it starts the
+  entry (UEFI 2.10, 3.1.2), so a new loader that hangs is followed by the
+  old one from `BootOrder` on the next boot, and one the firmware cannot
+  load is followed by the old one on the same boot. `BootOrder` changes
+  only after user space has marked the new copy good.
+  - The loader's part is to know which copy it is, from the directory in
+    its own loaded-image path, and to tell the kernel, so user space can
+    tell a trial that worked from one that fell back. It never writes
+    `BootNext`, `BootOrder` or a `Boot####` entry.
+  - All copies read the same slots and the same loader state.
 - **Not trusted for security:** a forged state can only pick between
   signed, above-floor slots and the recovery image.
 - **Tests:** host tests work the record layout and every decision by hand,
@@ -637,7 +653,14 @@ requirements; this is how the loader meets them.
   instead, the tries, the refusal when nothing is left, and (with a swtpm)
   PCR 8 and 9 against a host replay of the image that booted. Three cases
   cover the safe-mode entry: offered, picked with real key presses through
-  QEMU's monitor, and not shown for a good slot. Twenty-four mutants must each be caught by a case.
+  QEMU's monitor, and not shown for a good slot. Four cases cover the
+  loader copies, with the boot entries and `BootNext` set by
+  `scripts/bootstate.py loaders`: a trial of copy B runs once and the next
+  boot is copy A, a copy B that hangs after `ExitBootServices` (the
+  injector's `hang`) is followed by copy A, a copy B cut short is refused
+  by the firmware and copy A runs on the same boot, and with both copies
+  gone the fallback copy boots. Twenty-six mutants must each be caught by a
+  case.
 
 **Not done yet:**
 
@@ -648,12 +671,13 @@ requirements; this is how the loader meets them.
   (F13, Phase 12).
 - Falling back from a kernel whose files match but that the handoff refuses
   (a malformed ELF, or no room for it): the loader stops with an error.
-- **Loader updates** with their own trial: two loader directories
-  (`\EFI\optimal\loader-a`, `loader-b`), two `Boot####` entries and
-  `\EFI\BOOT\BOOTX64.EFI` as the fallback. A new loader is first started
-  through `BootNext`; `BootOrder` changes only after user space marks it
-  good. Test: a loader that hangs after `ExitBootServices` is back on the
-  old loader on the next boot.
+- Loader updates, user space's part: writing the new copy, its `Boot####`
+  entry and `BootNext`, using the loader tries counter in the state, and
+  changing `BootOrder` once the new loader is marked good (boot.md,
+  "The system image"; stand-in at Phase 4b, update client at Phase 7).
+- A boot test of a new loader that stops with its own error during its
+  trial. It returns to the firmware after a key press or 30 s, and the
+  firmware should go on to `BootOrder`, so to the old copy.
 
 ### 4. PIN entry page
 

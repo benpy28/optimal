@@ -64,13 +64,22 @@
 #                  and Enter keys: the try is given back
 #   safe-not-due   A good: no menu
 #
+# Loader updates: loader-a is first in BootOrder and loader-b, the update,
+# is tried through BootNext. The slot is good and must stay as it was.
+#   loader-trial   the new loader works: it runs once, then loader-a again,
+#                  because BootOrder has not changed
+#   loader-hang    the new loader hangs after ExitBootServices: the next
+#                  boot is back on loader-a
+#   loader-torn    loader-b is cut short: loader-a runs in the same boot
+#   loader-lost    neither loader directory is there: the fallback runs
+#
 # Then the mutants: one-line breaks the cases must catch.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
 CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 VARS_TEMPLATE=${OVMF_VARS_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.fd}
-ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new newer-slot newer-spent newer-torn newer-recovery newer-both newer-refused newer-variable bad-config bad-kernel bad-trial bad-slots bad-recovery below-floor bad-all bad-measured safe-offered safe-chosen safe-not-due"
+ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new newer-slot newer-spent newer-torn newer-recovery newer-both newer-refused newer-variable bad-config bad-kernel bad-trial bad-slots bad-recovery below-floor bad-all bad-measured safe-offered safe-chosen safe-not-due loader-trial loader-hang loader-torn loader-lost"
 cases="${*:-$ALL mutants}"
 SIGN=target/release/optimal-boot-sign
 ST="python3 -I scripts/bootstate.py"
@@ -161,6 +170,27 @@ for k in keys:
     time.sleep(0.5)
 s.close()
 PY
+}
+# loaders: this case's image has both loader copies, A first and B next.
+loaders() {
+    local esp="$W/case.img@@1M"
+    mcopy -o -i "$esp" ::EFI/BOOT/BOOTX64.EFI "$W/loader.efi"
+    mmd -i "$esp" ::EFI/optimal/loader-a ::EFI/optimal/loader-b
+    mcopy -i "$esp" "$W/loader.efi" ::EFI/optimal/loader-a/optimal-boot.efi
+    mcopy -i "$esp" "$W/loader.efi" ::EFI/optimal/loader-b/optimal-boot.efi
+    set_state 1 9 A 3 3 g -
+    $ST loaders "$W/vars.fd" "$W/vars.fd" A B
+}
+# ran <log name> <copy>: that loader copy ran, told the kernel so, booted
+# slot A and changed no state; BootOrder is still A alone, BootNext is used.
+ran() {
+    local vars
+    vars=$($ST boot-vars "$W/vars.fd")
+    grep -aqx "OPTIMAL-CONFORMANCE: loader copy $2" "$D/$1.log" \
+        || { echo "  $(grep -a 'loader copy' "$D/$1.log"), wanted $2"; return 1; }
+    [ "$vars" = "order A next -" ] || { echo "  boot variables: $vars"; return 1; }
+    expect "$1" "A (marked good;" slot-a "A reason good state version 9 tries left 3" \
+        && state_is "OptimalBootState1 9 A 3 3 g -|OptimalBootState2 missing"
 }
 # tear <directory name>: its config no longer matches its signature.
 tear() {
@@ -387,6 +417,27 @@ one() {
             SAFE_ENTRY=1 newer slot-a 3; set_state 1 9 A 3 3 g - && boot safe-not-due \
                 && expect safe-not-due "A (marked good;" slot-a "A reason good state version 9 tries left 3" \
                 && ! grep -aq "any key stops" "$D/safe-not-due.log" ;;
+        loader-trial)
+            loaders && boot loader-trial && ran loader-trial B \
+                && boot loader-trial-2 && ran loader-trial-2 A ;;
+        loader-hang)
+            loaders || return 1
+            printf 'hang\n' > "$W/QUIRKS.TXT"
+            mcopy -o -i "$W/case.img@@1M" "$QUIRK_EFI" ::EFI/optimal/loader-b/optimal-boot.efi
+            mcopy -i "$W/case.img@@1M" "$W/loader.efi" ::EFI/BOOT/NEXT.EFI
+            mcopy -i "$W/case.img@@1M" "$W/QUIRKS.TXT" ::EFI/BOOT/QUIRKS.TXT
+            ! boot loader-hang >/dev/null \
+                && grep -aq "^OPTIMAL-QUIRK: hanging after ExitBootServices" "$D/loader-hang.log" \
+                && boot loader-hang-2 && ran loader-hang-2 A ;;
+        loader-torn)
+            loaders && head -c 60000 "$W/loader.efi" > "$W/torn.efi" \
+                && mcopy -o -i "$W/case.img@@1M" "$W/torn.efi" ::EFI/optimal/loader-b/optimal-boot.efi \
+                && boot loader-torn && ran loader-torn A ;;
+        loader-lost)
+            loaders && mdeltree -i "$W/case.img@@1M" ::EFI/optimal/loader-a ::EFI/optimal/loader-b \
+                && boot loader-lost \
+                && grep -aqx "OPTIMAL-CONFORMANCE: loader copy fallback" "$D/loader-lost.log" \
+                && expect loader-lost "A (marked good;" slot-a "A reason good state version 9 tries left 3" ;;
         *) echo "unknown case $1"; return 2 ;;
     esac
 }
@@ -437,11 +488,13 @@ if [[ " $cases " == *" mutants "* ]]; then
       "safe-same-var#$L#s/let to = d\.next\.other\(\)/let to = d.next/#safe-chosen"
       "safe-never-offered#$C#s/before\.tries\[i\] < MAX_TRIES/false/#safe-offered"
       "safe-always-offered#loader/src/boot.rs#s/chosen\.after_failure\(\)/true/#safe-not-due"
+      "loader-copy-not-told#loader/src/boot.rs#s/boot_slot\.loader_copy = loader_copy;/let _ = \&mut boot_slot;/#loader-trial"
+      "loader-copies-swapped#core/src/devpath.rs#s/loader-a\" => lp::LOADER_COPY_A/loader-a\" => lp::LOADER_COPY_B/#loader-trial"
       "first-wins#$C#s/\(Some\(a\), Some\(b\)\) if b\.version > a\.version => \(b, Var::First\),//#newer-second"
     )
     backup=$(mktemp -d)
-    cp "$L" "$C" loader/src/boot.rs "$backup/"
-    restore() { cp "$backup/slots.rs" "$L"; cp "$backup/bootstate.rs" "$C"; cp "$backup/boot.rs" loader/src/boot.rs; }
+    cp "$L" "$C" loader/src/boot.rs core/src/devpath.rs "$backup/"
+    restore() { cp "$backup/slots.rs" "$L"; cp "$backup/bootstate.rs" "$C"; cp "$backup/boot.rs" loader/src/boot.rs; cp "$backup/devpath.rs" core/src/devpath.rs; }
     trap 'restore; rm -rf "$backup"' EXIT
     booted=()
     rm -rf "$D"/mutant-*

@@ -1724,13 +1724,13 @@ fn entropy(t: &mut T, c: &Ctx) {
 /// compares with the loader's own Slot line on each boot.
 fn boot_slot(t: &mut T, c: &Ctx) {
     let r = if c.ours {
-        c.need(t, "boot-slot", &req::BOOT_SLOT, 5)
+        c.need(t, "boot-slot", &req::BOOT_SLOT, 6)
     } else {
         c.want(
             t,
             "boot-slot",
             &req::BOOT_SLOT,
-            5,
+            6,
             "an Optimal Boot request",
         )
     };
@@ -1768,19 +1768,29 @@ fn boot_slot(t: &mut T, c: &Ctx) {
     println!(
         "OPTIMAL-CONFORMANCE: boot slot {slot_name} reason {reason_name} state version {version} tries left {tries}"
     );
+    let copy = rd64(r + 40);
+    let copy_name = match copy {
+        lp::LOADER_COPY_OTHER => "other",
+        lp::LOADER_COPY_A => "A",
+        lp::LOADER_COPY_B => "B",
+        lp::LOADER_COPY_FALLBACK => "fallback",
+        _ => "?",
+    };
+    println!("OPTIMAL-CONFORMANCE: loader copy {copy_name}");
     let none = slot == lp::BOOT_SLOT_NONE;
     let counted = slot == lp::BOOT_SLOT_A || slot == lp::BOOT_SLOT_B;
     check!(
         t,
         "boot-slot",
-        rev == 0
+        rev == 1
+            && copy_name != "?"
             && slot_name != "?"
             && reason_name != "?"
             && none == (reason == lp::BOOT_REASON_NONE)
             && (!none || version == 0)
             && (counted || tries == 0)
             && tries <= 3,
-        "revision {rev}, slot {slot}, reason {reason}, state version {version}, tries left {tries}: out of range or inconsistent"
+        "revision {rev}, slot {slot}, reason {reason}, state version {version}, tries left {tries}, loader copy {copy}: out of range or inconsistent"
     );
 }
 

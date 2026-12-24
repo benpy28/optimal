@@ -2,7 +2,7 @@
 
 use crate::console::{self, Hex, boot_services, runtime_services, system_table};
 use crate::efi::{self, ucs2};
-use crate::fs::Volume;
+use crate::fs::{self, Volume};
 use crate::memory::{self, PAGE, Pages};
 use crate::slots::{self, Chosen, Place};
 use crate::tpm::{self, Tpm};
@@ -645,6 +645,16 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
     );
 
     // ---- The signed config ----
+    let loader_copy = fs::loader_copy(image);
+    println!(
+        "Loader: {}",
+        match loader_copy {
+            lp::LOADER_COPY_A => "copy A",
+            lp::LOADER_COPY_B => "copy B",
+            lp::LOADER_COPY_FALLBACK => "the fallback copy in EFI/BOOT",
+            _ => "not one of the installed copies",
+        }
+    );
     let vol = match Volume::open(image) {
         Ok(v) => v,
         Err(e) => fail!("{}", e.describe()),
@@ -776,7 +786,8 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
     if entry.is_safe() {
         chosen.safe_mode();
     }
-    let boot_slot = chosen.booted(dir_index);
+    let mut boot_slot = chosen.booted(dir_index);
+    boot_slot.loader_copy = loader_copy;
     let kref = entry.kernel();
 
     // ---- Measurements, only of the image that boots ----

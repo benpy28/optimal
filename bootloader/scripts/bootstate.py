@@ -20,17 +20,23 @@ tests check the loader against a second implementation of the layout.
       "OPTFLR01", the floor as a little-endian u64, CRC-32C of those 16
       bytes. Attributes default to 0x3 (non-volatile, boot services only);
       "damaged" flips a bit of the CRC
+  bootstate.py loaders <vars.fd> <out.fd> <order, e.g. A or AB> <next: A|B|->
+      a boot entry for each loader copy (Boot0A0A and Boot0A0B, on the
+      partition build-images.sh makes), BootOrder and, unless -, BootNext
+  bootstate.py boot-vars <vars.fd>
+      prints which copies BootOrder starts with, and BootNext
 """
 import struct
 import sys
 
-from virt.firmware.efi import efivar, guids, ucs16
+from virt.firmware.efi import devpath, efivar, guids, ucs16
 from virt.firmware.varstore import autodetect
 
 GUID = "3cca6d73-d5eb-4d0b-bcf8-d3a3ab403d90"
 NAMES = {"1": "OptimalBootState1", "2": "OptimalBootState2"}
 ATTRS = 0x7  # non-volatile, boot services, runtime
 LEN = 256
+LOADERS = {"A": 0x0A0A, "B": 0x0A0B}
 
 
 def crc32c(data):
@@ -115,6 +121,36 @@ def main():
         if len(sys.argv) > 6 and sys.argv[6] == "damaged":
             data[19] ^= 1
         store_var(src, dst, None, bytes(data), name="OptimalBootFloor", attr=attr)
+    elif cmd == "loaders":
+        src, dst, order, nxt = sys.argv[2:]
+        store = autodetect.open_varstore(src)
+        vl = store.get_varlist()
+        for c in "AB":
+            hd = devpath.DevicePathElem()
+            # build-images.sh: partition 1, from sector 2048. Firmware finds
+            # the partition by its GUID; the size is not compared.
+            hd.set_gpt(1, 2048, 2048, "0b0071a1-0000-4000-8000-0000000aa27a")
+            path = devpath.DevicePath.filepath("\\EFI\\optimal\\loader-%s\\optimal-boot.efi" % c.lower())
+            path.insert(0, hd)
+            vl.set_boot_entry(LOADERS[c], "Optimal loader " + c, path)
+        for c in order:
+            vl.append_boot_order(LOADERS[c])
+        if nxt != "-":
+            vl.set_boot_next(LOADERS[nxt])
+        store.write_varstore(dst, vl)
+    elif cmd == "boot-vars":
+        vl = autodetect.open_varstore(sys.argv[2]).get_varlist()
+        names = {v: k for k, v in LOADERS.items()}
+        order = vl.get("BootOrder")
+        ids = [n for (n,) in struct.iter_unpack("<H", bytes(order.data))] if order else []
+        lead = ""
+        for n in ids:
+            if n not in names:
+                break
+            lead += names[n]
+        nxt = vl.get("BootNext")
+        print("order", lead or "-", "next",
+              names.get(struct.unpack("<H", bytes(nxt.data))[0], "?") if nxt else "-")
     else:
         sys.exit(__doc__)
 

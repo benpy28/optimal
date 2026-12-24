@@ -869,7 +869,14 @@ pub fn finish<F: Firmware>(fw: &mut F, input: Input) -> Result<Infallible, Strin
         let b = boot_slot;
         let p = put_words(
             &mut arena,
-            &[b.revision, b.slot, b.reason, b.state_version, b.tries_left],
+            &[
+                b.revision,
+                b.slot,
+                b.reason,
+                b.state_version,
+                b.tries_left,
+                b.loader_copy,
+            ],
         );
         respond(Feature::OptimalBootSlot, p);
     }

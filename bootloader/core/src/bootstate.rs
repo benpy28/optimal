@@ -424,11 +424,11 @@ pub fn booted(
         Target::Recovery => (lp::BOOT_SLOT_RECOVERY_2, 0),
     };
     lp::BootSlot {
-        revision: 0,
         slot,
         reason,
         state_version: now.version,
         tries_left,
+        ..lp::BootSlot::NONE
     }
 }
 
@@ -835,11 +835,11 @@ mod tests {
     #[test]
     fn booted_hand_worked() {
         let bs = |slot, reason, state_version, tries_left| lp::BootSlot {
-            revision: 0,
             slot,
             reason,
             state_version,
             tries_left,
+            ..lp::BootSlot::NONE
         };
         // B on trial, A good, version 4: one try used, version 5 written.
         let old = st(Slot::B, [3, 3], [true, false], [false, false]);

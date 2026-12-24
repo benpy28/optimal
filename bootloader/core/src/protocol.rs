@@ -189,10 +189,10 @@ pub const KERNEL_BASE_MIN: u64 = 0xffff_ffff_8000_0000;
 
 // ---- Optimal Boot's boot slot response (DESIGN.md item 3) ----
 //
-// Response revision 0, five u64 words: revision, slot, reason, state
-// version, tries left. The boot disk's GPT GUID is not repeated here: the
-// executable file response carries it (`File::gpt_disk_uuid`), and the
-// slots live on the same ESP as the kernel.
+// Response revision 1, six u64 words: revision, slot, reason, state
+// version, tries left, loader copy (added in revision 1). The boot disk's
+// GPT GUID is not repeated here: the executable file response carries it
+// (`File::gpt_disk_uuid`), and the slots live on the same ESP as the kernel.
 
 /// No boot counting: a single-config volume, or the BIOS stage.
 pub const BOOT_SLOT_NONE: u64 = 0;
@@ -227,6 +227,15 @@ pub const BOOT_REASON_NEWER: u64 = 8;
 /// missing or damaged, or it is below the floor. Another image booted.
 pub const BOOT_REASON_UNUSABLE: u64 = 9;
 
+/// The loader ran from somewhere else: a CD, another path, or the BIOS stage.
+pub const LOADER_COPY_OTHER: u64 = 0;
+/// The loader in `\EFI\optimal\loader-a`.
+pub const LOADER_COPY_A: u64 = 1;
+/// The loader in `\EFI\optimal\loader-b`.
+pub const LOADER_COPY_B: u64 = 2;
+/// The fallback, `\EFI\BOOT\BOOTX64.EFI`.
+pub const LOADER_COPY_FALLBACK: u64 = 3;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootSlot {
@@ -239,15 +248,19 @@ pub struct BootSlot {
     /// The booted slot's tries left after this boot; 0 for recovery and
     /// with no boot counting.
     pub tries_left: u64,
+    /// Which copy of the loader ran (LOADER_COPY_*), so user space marks
+    /// the copy it is trying good only after a boot that used it.
+    pub loader_copy: u64,
 }
 
 impl BootSlot {
     pub const NONE: BootSlot = BootSlot {
-        revision: 0,
+        revision: 1,
         slot: BOOT_SLOT_NONE,
         reason: BOOT_REASON_NONE,
         state_version: 0,
         tries_left: 0,
+        loader_copy: LOADER_COPY_OTHER,
     };
 }
 
@@ -399,7 +412,8 @@ mod tests {
         assert_eq!(size_of::<VideoMode>(), 40);
         assert_eq!(size_of::<RequestHeader>(), 48);
         assert_eq!(offset_of!(BootSlot, tries_left), 32);
-        assert_eq!(size_of::<BootSlot>(), 40);
+        assert_eq!(offset_of!(BootSlot, loader_copy), 40);
+        assert_eq!(size_of::<BootSlot>(), 48);
     }
 
     #[test]
