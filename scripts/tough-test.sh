@@ -169,6 +169,9 @@ boot_ok() {
     else
         rest="${expect#boot:}"
     fi
+    if [[ "$rest" != *"microcode:"* ]]; then
+        rest="$rest && ^microcode: .*; 0 warnings\$"
+    fi
     if [[ "$rest" != *"interrupts:"* ]]; then
         rest="$rest && ^interrupts: on; 0 warnings\$"
     fi
@@ -187,14 +190,12 @@ boot_ok() {
     if [[ "$rest" != *"pci:"* ]]; then
         rest="$rest && ^pci: (ecam, |legacy ports ).*; 0 warnings\$"
     fi
-    if [[ "$rest" != *"microcode:"* ]]; then
-        rest="$rest && ^microcode: .*; 0 warnings\$"
-    fi
     while :; do
         re="${rest%% && *}"
         if ! grep -qE -- "$re" "$log"; then
             echo "EXPECTED a line matching: $re"
-            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|time|timer|refine|watchdog|tscfake|pci|microcode|OPTIMAL-QUIRK)" "$log"
+            grep "^microcode" "$log"
+            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|time|timer|refine|watchdog|tscfake|pci|OPTIMAL-QUIRK)" "$log"
             return 1
         fi
         [ "$re" = "$rest" ] && return 0

@@ -47,7 +47,8 @@ for fw in "${firmwares[@]}"; do
             ok=yes
         fi
         check "$name" "$log" "$ok"
-        grep -E "^(timer?|refine|watchdog|eoi|level|pci|microcode):" "$log" 2>/dev/null | sed 's/^/    /'
+        grep "^microcode:" "$log" 2>/dev/null | sed 's/^/    /'
+        grep -E "^(timer?|refine|watchdog|eoi|level|pci):" "$log" 2>/dev/null | sed 's/^/    /'
         grep "KTEST PASS" "$log" 2>/dev/null | sed 's/^/    /'
 
         # Crash tests: the report must name the right fault and the kernel must halt.
