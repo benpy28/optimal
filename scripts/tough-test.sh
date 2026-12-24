@@ -83,6 +83,11 @@ scenario() {
         skipped=$((skipped + 1))
         return 0
     fi
+    if [ -n "$QEMU_HOSTILE" ] && [ ! -x build/qemu-10.2/qemu ]; then
+        echo "SKIP: $name (scripts/fetch-qemu.sh not run)"
+        skipped=$((skipped + 1))
+        return 0
+    fi
     QEMU_EXTRA=("$@")
     if [ "$accel" = tcg ] || [ "$KVM" = no ]; then
         QEMU_ACCEL=(-accel "tcg,thread=multi")
@@ -154,6 +159,7 @@ scenario() {
     QEMU_EXTRA=()
     QEMU_ACCEL=("${ACCEL[@]}")
     QEMU_WRAP=()
+    QEMU_SEND=()
 }
 
 has_uefi() { [ -n "$OVMF" ]; }
@@ -769,8 +775,65 @@ scenario "dma-attack-amd-behind-bridge" "$(amd 10 "$EDU_ON")$EDU_PASS" "$ISO" bi
 # IOMMU, and two behind one bridge to conventional PCI, which share an ID
 # and so a domain.
 scenario "dma-driver-root-port" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 40 kvm -- -device pcie-root-port,id=rp,chassis=9,slot=9 -device edu,dma_mask=0xffffffffffffffff,bus=rp
+# Hotplug ports with no IOMMU (kernel/src/dma/ports.rs): a device that was
+# there at boot works, is pulled out and put back, and one is put in an empty
+# port; both ports end up closed. QEMU hands slots to the kernel only with
+# its ACPI hotplug off.
+EDU_DEVICE=edu,dma_mask=0xffffffffffffffff
+QEMU_SEND=('^hotplug: now pull$=>device_del e' "^hotplug: now put back\$=>device_add $EDU_DEVICE,id=e,bus=rp"
+    "^hotplug: now fill\$=>device_add $EDU_DEVICE,id=f,bus=rq" '^hotplug: now empty it$=>device_del f')
+scenario "dma-hotplug-swap" "boot:^iommu: none .*; 0 warnings\$ && ^dma: 2 hotplug ports without an IOMMU, 0 closed; && ^dma: port 0000:00:03\.0 closed: its slot changed since boot; && ^dma: port 0000:00:04\.0 closed: its slot changed since boot; && ^hotplug: passed\$" build/optimal-ktest-hotplug.iso bios q35 512M 2 40 kvm -- -global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-root-port,id=rq,chassis=8,slot=8 -device "$EDU_DEVICE,id=e,bus=rp"
+QEMU_SEND=()
+# Where the firmware's AML names an external port, every hotplug port counts
+# as one: a device there at boot is refused too, and one below a port with no
+# hotplug isn't.
+scenario "dma-hotplug-external" "boot:^iommu: none .*; 0 warnings\$ && ^dma: port 0000:00:03\.0 closed: it may lead out of the case; no DMA && ^dma: 1 hotplug ports without an IOMMU, 1 closed;$EDU_PASS && ^KTEST PASS .*dma_closed_ports_stay_closed\$" "$ISO" bios q35 512M 2 40 kvm -- -acpitable "file=$AQ/ssdt-external.bin" -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-root-port,id=rq,chassis=8,slot=8,hotplug=off -device "$EDU_DEVICE,bus=rp" -device "$EDU_DEVICE,bus=rq"
 BRIDGED=(-device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2 -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=3)
 scenario "dma-driver-intel-one-bridge" "$(intel 10 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off "${BRIDGED[@]}"
+# Devices that can reach each other without passing the unit share a domain
+# (optimal_pci::acs): below a switch whose root port has no ACS, and the
+# functions of one device. Devices below two root ports each have their own.
+# (QEMU's switch ports have no ACS; with it: the crate's tests.)
+SPLIT_SWITCH=(-device x3130-upstream,id=up,bus=rp
+    -device xio3130-downstream,id=dn1,bus=up,chassis=2,slot=1
+    -device xio3130-downstream,id=dn2,bus=up,chassis=3,slot=2
+    -device edu,dma_mask=0xffffffffffffffff,bus=dn1 -device edu,dma_mask=0xffffffffffffffff,bus=dn2)
+CHIPSET='0000:00:1f\.0 0000:00:1f\.2 0000:00:1f\.3'
+# acs <functions> <ports with ACS, of all> <groups> <the devices' group>
+acs() { echo "$(intel "$1" "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS && ^pci: not kept apart: $CHIPSET\$ && ^pci: access control on $2 root and switch ports; $3 groups not kept apart; 0 warnings\$${4:+ && ^pci: not kept apart: $4\$} && ^KTEST PASS .*pci_access_control_stays_on\$"; }
+scenario "acs-switch-off" "$(acs 12 '0 of 3' 2 '0000:00:03\.0 0000:01:00\.0 0000:02:00\.0 0000:02:01\.0 0000:03:00\.0 0000:04:00\.0')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9,disable-acs=on "${SPLIT_SWITCH[@]}"
+scenario "acs-switch" "$(acs 12 '1 of 3' 2 '0000:02:00\.0 0000:02:01\.0 0000:03:00\.0 0000:04:00\.0')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 "${SPLIT_SWITCH[@]}"
+scenario "acs-functions" "$(acs 9 '1 of 1' 2 '0000:01:00\.0 0000:01:00\.1')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device edu,dma_mask=0xffffffffffffffff,bus=rp,addr=0.0,multifunction=on -device edu,dma_mask=0xffffffffffffffff,bus=rp,addr=0.1
+scenario "acs-ports" "$(acs 10 '1 of 2' 1)" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-root-port,id=rq,chassis=8,slot=8,disable-acs=on -device edu,dma_mask=0xffffffffffffffff,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=rq
+# A device that causes faults as fast as it can (kernel/src/iommu/storm.rs):
+# stopped at the 101st, no longer recorded, and the unit not listened to
+# while it floods, in both Intel modes and on AMD.
+STORM="^iommu 0: 00:08\\.0 caused [0-9]+ faults, more than 100 in a second; blocked and not recorded since [0-9]+ ms; stopped 0000:00:08\\.0\$ && ^iommu 0: more than 1000 faults in a second; looking every millisecond\$ && ^iommu 0: under 1000 faults in a second again\$ && ^faultstorm: passed\$"
+STORM_EDU=(-device "$EDU_DEVICE,addr=8")
+scenario "iommu-storm-intel" "$(intel 7 "$VTD_PLAIN" "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off "${STORM_EDU[@]}"
+scenario "iommu-storm-intel-scalable" "$(intel 7 "$VTD_SCALABLE" "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off,x-scalable-mode=on,aw-bits=48,caching-mode=on "${STORM_EDU[@]}"
+scenario "iommu-storm-amd" "$(amd 7 "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device amd-iommu,intremap=on "${STORM_EDU[@]}"
+# A device that does DMA wherever it likes (scripts/hostile-device.py, on
+# QEMU 10.2; kernel/src/iommu/hostile.rs): with no IOMMU, all it tries goes
+# through. With one, nothing outside its buffers does, on the root bus and
+# behind a root port, nor a message that is not its own, and it is stopped
+# when it does not give up. QEMU 10.2's AMD unit applies its tables to
+# nothing without dma-remap=on. It takes a device behind a port for 00:00.0,
+# so there that device is given no buffers.
+HOSTILE=build/optimal-ktest-hostile.iso
+HOSTILE_UNIT="$REMAPS && ^iommu: blocking DMA with 1 of 1 units; 0 devices reach memory reserved for them; 0 warnings\$ && ^hostile: passed\$ && ^iommu 0: [0-9a-f:.]+ caused [0-9]+ faults, more than 100 in a second"
+HOSTILE_AMD="$HOSTILE_UNIT && ^dma: 0000:[0-9a-f:.]+ left on: it is an IOMMU\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings\$"
+PORT=(-device pcie-root-port,id=rp,chassis=9,slot=9)
+VTD_VFIO=intel-iommu,intremap=on,eim=off,caching-mode=on
+QEMU_HOSTILE='"addr":"8"'
+scenario "hostile-no-iommu" "boot:^iommu: none .*; 0 warnings\$ && ^hostile: with no IOMMU, all of it went through\$" "$HOSTILE" bios q35 512M 2 40 kvm
+scenario "hostile-intel" "boot:$HOSTILE_UNIT; .* stopped 0000:00:08\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO"
+scenario "hostile-intel-scalable" "boot:$HOSTILE_UNIT; .* stopped 0000:00:08\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO,x-scalable-mode=on,aw-bits=48"
+scenario "hostile-amd" "boot:$HOSTILE_AMD && ^iommu 0: .*; stopped 0000:00:08\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device amd-iommu,intremap=on,dma-remap=on
+QEMU_HOSTILE='"bus":"rp"'
+scenario "hostile-intel-root-port" "boot:$HOSTILE_UNIT; .* stopped 0000:01:00\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO" "${PORT[@]}"
+scenario "hostile-amd-root-port" "boot:$HOSTILE_AMD" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device amd-iommu,intremap=on,dma-remap=on "${PORT[@]}"
+QEMU_HOSTILE=""
 # Units that firmware left on (iommudirt=, kernel/src/iommu/dirt.rs): the
 # device writes RAM through the firmware's tables, and after the kernel took
 # the unit over, which stays on throughout, it can't write the same page

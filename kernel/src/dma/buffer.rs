@@ -11,6 +11,8 @@
 //! mastering is on. Its buffers then come from a region of their own that
 //! holds nothing else, so a device that still writes to a buffer that was
 //! given back hits other devices' buffers at worst, and not the kernel.
+//! Below a hotplug port only what was there at boot gets that far
+//! ([`ports`]).
 //!
 //! Before Phase 2 there are no threads, so claims do not race.
 
@@ -26,6 +28,7 @@ use optimal_pci::addr::Bdf;
 use optimal_pci::header::{COMMAND_STATUS, command};
 use optimal_pci::scan::Function;
 
+use super::ports;
 use crate::iommu::domains::{self, Place};
 use crate::mm::frames::{self, phys_to_virt};
 use crate::sync::IrqSpinLock;
@@ -49,7 +52,7 @@ pub struct Device {
 }
 
 /// The bridges above a device, from the CPU down.
-fn above(segment: u16, bdf: Bdf) -> impl Iterator<Item = Bdf> {
+pub fn above(segment: u16, bdf: Bdf) -> impl Iterator<Item = Bdf> {
     // In scan order a bridge comes before what is below it.
     crate::pci::get()
         .functions()
@@ -58,7 +61,7 @@ fn above(segment: u16, bdf: Bdf) -> impl Iterator<Item = Bdf> {
 }
 
 /// Turn a function's bus mastering on or off; true if it now is that way.
-fn bus_mastering(segment: u16, bdf: Bdf, on: bool) -> bool {
+pub fn bus_mastering(segment: u16, bdf: Bdf, on: bool) -> bool {
     let pci = crate::pci::get();
     let is_on = |c: u16| c != u16::MAX && c & command::BUS_MASTER != 0;
     let now = pci.read(segment, bdf, COMMAND_STATUS) as u16;
@@ -105,10 +108,24 @@ impl Device {
             place,
             limit: 1u64.checked_shl(bits).unwrap_or(u64::MAX),
         };
+        let closed = || match place {
+            None => ports::refused(segment, f.bdf),
+            Some(_) => None,
+        };
+        if let Some(why) = closed() {
+            return Err(ports::refusal(why));
+        }
+        if !crate::pci::get().is_still(segment, f) {
+            return Err("it is gone, or another device is in its place".into());
+        }
         for bdf in above(segment, f.bdf).chain([f.bdf]) {
             if !bus_mastering(segment, bdf, true) {
                 return Err(format!("no bus mastering for {bdf:?}"));
             }
+        }
+        // Unless it was swapped just now.
+        if let Some(why) = closed() {
+            return Err(ports::refusal(why));
         }
         Ok(device)
     }

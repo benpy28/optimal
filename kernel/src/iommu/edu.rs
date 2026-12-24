@@ -17,7 +17,7 @@ use optimal_pci::caps;
 use optimal_pci::header::{COMMAND_STATUS, command};
 use optimal_pci::scan::Function;
 
-use super::{Allowed, BLOCKING, Fault, Iommus, Kind, Sender, get, poll_faults};
+use super::{Allowed, BLOCKING, Fault, Iommus, Kind, Live, Sender, get, poll_faults};
 use crate::arch::idt::InterruptFrame;
 use crate::dma::buffer::{Buffer, Device};
 use crate::irq::{self, level};
@@ -33,10 +33,19 @@ struct Given {
 static GIVEN: Once<Given> = Once::new();
 
 /// Every edu device (vendor 1234h, device 11E8h).
+fn all() -> impl Iterator<Item = (u16, &'static Function)> {
+    let functions = crate::pci::get().functions();
+    functions.filter(|(_, f)| (f.id.vendor, f.id.device) == (0x1234, 0x11E8))
+}
+
+/// Those that are still there and may do DMA, and were not stopped for a
+/// fault storm.
 fn devices() -> impl Iterator<Item = (u16, &'static Function)> {
-    crate::pci::get()
-        .functions()
-        .filter(|(_, f)| (f.id.vendor, f.id.device) == (0x1234, 0x11E8))
+    all().filter(|(s, f)| {
+        crate::pci::get().is_still(*s, f)
+            && crate::dma::ports::refused(*s, f.bdf).is_none()
+            && !super::storm::silenced(0, f.bdf.routing_id())
+    })
 }
 
 /// The first edu device's two pages.
@@ -87,8 +96,9 @@ const HPET: u8 = 0xFF;
 
 /// The first edu device as the firmware's table would list it if it were
 /// the HPET with that number. QEMU's tables never list its real one.
+/// (Asked with a unit locked, so not `devices`, which looks into one.)
 pub fn as_hpet() -> Option<Interrupter> {
-    let (segment, f) = devices().next()?;
+    let (segment, f) = all().next()?;
     let id = f.bdf.routing_id();
     let source = Source { segment, id };
     let covered = get().cover.functions.iter().find(|f| f.0 == source)?;
@@ -718,13 +728,11 @@ ktest!(dma_driver_reaches_nothing_it_gave_back, {
         pci.set_command(segment, f.bdf, off | command::BUS_MASTER);
         edu.write_ram(iova);
         // Unless a device that carries the same ID still needs it.
-        let group = super::domains::group(of(segment, f));
-        let shared = BLOCKING
-            .get()
-            .unwrap()
-            .allowed
-            .iter()
-            .any(|a| a.group == group);
+        let ids = super::requesters(of(segment, f));
+        let shared =
+            BLOCKING.get().unwrap().allowed.iter().any(|a| {
+                a.source.segment == segment && a.requesters.iter().any(|id| ids.contains(id))
+            });
         assert_eq!(word(phys + 20) != 0, shared);
         pci.set_command(segment, f.bdf, off);
     }
@@ -754,3 +762,91 @@ ktest!(dma_driver_addresses_fit_the_device, {
     let d = Device::claim(segment, f, 12).unwrap();
     assert!(d.buffer::<u8>(1, true).is_err());
 });
+
+/// `faultstorm=1` on a test image's command line: the edu device causes
+/// faults as fast as it can. Runs before the other tests, which then find
+/// no device that may do DMA.
+///
+/// Its transfers take 100 ms each, so the storm is one of forged
+/// interrupts. An AMD unit in QEMU 8.2 records nothing, so there the faults
+/// are put in its log by hand.
+pub fn storm() {
+    let (segment, f) = devices().next().expect("no edu device");
+    let id = f.bdf.routing_id();
+    let unit = BLOCKING.get().unwrap().units[0].as_ref().unwrap();
+    let pci = crate::pci::get();
+    let told = || irq::count(optimal_apic::vectors::IOMMU_FAULT);
+    let intel = get().kind == Kind::Vtd;
+    let sends = Sends::new(segment, f);
+    // An entry of the interrupt table no one has.
+    sends.message(msi::remappable(0x800));
+    let fault = || {
+        if intel {
+            sends.register(0x60, 1);
+            sends.register(0x64, 1);
+        } else {
+            let mut u = unit.lock();
+            let Live::Amd(live) = &mut u.live else {
+                panic!("not an AMD unit");
+            };
+            live.forge([2 << 60 | 1 << 53 | u64::from(id), 0x1000], false);
+        }
+        poll_faults();
+    };
+    let faults = || unit.lock().faults;
+    let silenced = || super::storm::silenced(0, id);
+
+    let before = (faults(), told());
+    (0..100).for_each(|_| fault());
+    assert_eq!(faults(), before.0 + 100);
+    // One interrupt for each look.
+    assert_eq!(told() - before.1, if intel { 100 } else { 0 });
+    assert!(!silenced() && is_bus_master(segment, f.bdf));
+    let more = (0..200).find(|_| {
+        fault();
+        silenced()
+    });
+    // At the 101st, if all came in one second.
+    crate::println!("faultstorm: stopped after {} more", more.unwrap() + 1);
+    assert!(!is_bus_master(segment, f.bdf));
+    assert!(Device::claim(segment, f, 64).is_err());
+
+    // Should it go on although its bus mastering is off (which edu doesn't,
+    // so it is put on again), its DMA is refused without a record.
+    let off = pci.read(segment, f.bdf, COMMAND_STATUS) as u16;
+    pci.set_command(segment, f.bdf, off | command::BUS_MASTER);
+    let before = faults();
+    for page in [GIVEN.get().unwrap().both, frames::alloc(0).unwrap()] {
+        fill(page, 0xA5);
+        sends.edu.write_ram(page);
+        assert_eq!(holds(page), Some(0xA5));
+    }
+    poll_faults();
+    assert_eq!(faults(), before);
+
+    // Refused interrupts are still recorded on Intel, and flood the unit.
+    // Then it tells no more, until it has been calm for a second.
+    let flooded = || unit.lock().flooded;
+    let end = crate::clock::now_ns() + 10_000_000_000;
+    while !flooded() {
+        assert!(crate::clock::now_ns() < end, "never flooded");
+        fault();
+    }
+    let before = told();
+    (0..10).for_each(|_| fault());
+    assert_eq!(told(), before);
+    let from = crate::clock::now_ns();
+    while flooded() {
+        assert!(crate::clock::now_ns() < end + 5_000_000_000, "never calm");
+        poll_faults();
+    }
+    assert!(crate::clock::now_ns() - from >= 900_000_000);
+    // One that came while it was not listened to may be told now.
+    assert!(told() - before <= u64::from(intel));
+    let before = told();
+    fault();
+    assert_eq!(told(), before + u64::from(intel));
+    drop(sends);
+    pci.set_command(segment, f.bdf, off);
+    crate::println!("faultstorm: passed");
+}

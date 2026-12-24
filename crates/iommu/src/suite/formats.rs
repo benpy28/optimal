@@ -255,23 +255,20 @@ fn amdvi_device_table_hand_worked() {
 /// Field by field, in the specification's numbering of the 256 bits.
 #[test]
 fn amdvi_blocked_entry() {
-    let dma = [amdt::BLOCKED[0], amdt::BLOCKED[1]];
-    let interrupts = [amdt::BLOCKED[2], amdt::BLOCKED[3]];
-    // V and TV set, paging mode (11:9) 0, IR and IW (61, 62) clear.
+    let empty = 0x000F_FFFF_FFFF_F000;
+    let dma = amdt::blocked(empty).unwrap();
+    let interrupts = amdt::INTERRUPTS_BLOCKED;
+    // V and TV set, paging mode (11:9) 4, the table, IR and IW (61, 62)
+    // clear.
     assert_eq!((field(dma, 0, 0), field(dma, 1, 1)), (1, 1));
-    assert_eq!((field(dma, 11, 9), field(dma, 62, 61)), (0, 0));
+    assert_eq!((field(dma, 11, 9), field(dma, 62, 61)), (4, 0));
+    assert_eq!(field(dma, 51, 12) << 12, empty);
     // Nothing else in the DMA half: no PPR, GV, I (52, 55, 96), domain 0.
-    assert_eq!(rest(dma, &[(1, 0)]), 0);
-    // The one for DMA only differs by IV alone.
-    assert_eq!(
-        amdt::DMA_BLOCKED,
-        [
-            amdt::BLOCKED[0],
-            amdt::BLOCKED[1],
-            amdt::BLOCKED[2] - 1,
-            amdt::BLOCKED[3]
-        ]
-    );
+    assert_eq!(rest(dma, &[(1, 0), (11, 9), (51, 12)]), 0);
+    // Not a page.
+    assert_eq!(amdt::blocked(0x1008), None);
+    // Interrupts that pass differ by IV alone.
+    assert_eq!(amdt::INTERRUPTS_PASS, [0, 0]);
     // IV (128) set, IntCtl (189:188) 0, no pass-through (184 to 186, 190,
     // 191), no table.
     assert_eq!(field(interrupts, 0, 0), 1);
@@ -492,4 +489,13 @@ proptest! {
             prop_assert_eq!(field(w, 127, 66) << 2, status);
         }
     }
+}
+
+#[test]
+fn amdvi_silent_entry() {
+    use crate::amdvi::table::{DMA_SILENT, INTERRUPTS_SILENT};
+    // SA, bit 98, is bit 34 of the second word.
+    assert_eq!(DMA_SILENT, 0x4_0000_0000);
+    // IG, bit 133: bit 5 of the third word.
+    assert_eq!(INTERRUPTS_SILENT, 0x20);
 }

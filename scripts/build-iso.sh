@@ -115,6 +115,13 @@ make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-cut.iso" 
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-twice.iso" "" "$BUILD/microcode-test/good.bin" "$BUILD/microcode-test/good.bin"
 # And the vendors' real files, as the shipped image has them.
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-vendor.iso" "" "$VENDOR_UCODE/microcode.bin"
+# A device pulled out of a hotplug port and others put in
+# (kernel/src/dma/swap.rs).
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-hotplug.iso" "hotplug=1"
+# A device that causes faults as fast as it can (kernel/src/iommu/storm.rs).
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-faultstorm.iso" "faultstorm=1"
+# A device that attacks memory (kernel/src/iommu/hostile.rs).
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-hostile.iso" "hostile=1"
 # The normal kernel, writing its clock on the serial port once a second for
 # scripts/drift-test.py: 10 minutes for a measurement, 1 to see it work.
 make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-drift.iso" "drift=600"

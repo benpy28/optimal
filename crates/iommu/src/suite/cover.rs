@@ -31,6 +31,7 @@ fn function(bus: u8, dev: u8, func: u8, below: Option<(u8, u8)>) -> Function {
             subordinate,
         }),
         express: None,
+        acs: None,
     }
 }
 
@@ -480,6 +481,7 @@ fn requesters_hand_worked() {
     let port = |mut f: Function, port_type| {
         f.express = Some(Express {
             port_type,
+            offset: 0x40,
             ari_forwarding: false,
         });
         f
@@ -515,6 +517,7 @@ fn sender_hand_worked() {
     let port = |mut f: Function, port_type| {
         f.express = Some(Express {
             port_type,
+            offset: 0x40,
             ari_forwarding: false,
         });
         f

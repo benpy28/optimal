@@ -2,10 +2,10 @@
 //! IOMMU, from Phase 1"): what each device reaches, and under which
 //! addresses.
 //!
-//! Devices whose requests can carry the same ID can't be told apart, so
-//! they are one group and share one domain. (Devices that can reach each
-//! other below a port without ACS will join a group too, once the kernel
-//! reads that.) A group gets its domain when its first device is put in it,
+//! Devices whose requests can carry the same ID can't be told apart, and
+//! those that can reach each other without passing the unit
+//! (`crate::pci::acs`) can't be kept apart. Either way they are one group
+//! and share one domain. A group gets its domain when its first device is put in it,
 //! and keeps it for good: the tables are never freed, and a buffer that a
 //! driver leaks stays its own.
 //!
@@ -23,6 +23,7 @@ use optimal_iommu::domain::Domain;
 use optimal_iommu::mem::{self, Range};
 use optimal_iommu::space::Space;
 use optimal_mm::PAGE_SIZE;
+use optimal_pci::addr::Bdf;
 
 use super::memory::Pages;
 use super::{Allowed, BLOCKING, Live, get, requesters};
@@ -49,14 +50,20 @@ pub struct Place(usize);
 
 /// Every ID in the group of the function `of`.
 pub fn group(of: Source) -> Vec<u16> {
-    let all: Vec<Vec<u16>> = crate::pci::get()
+    let ids = |b: &Bdf| {
+        requesters(Source {
+            segment: of.segment,
+            id: b.routing_id(),
+        })
+    };
+    let mut all: Vec<Vec<u16>> = crate::pci::get()
         .functions()
         .filter(|(segment, _)| *segment == of.segment)
-        .map(|(segment, f)| {
-            let id = f.bdf.routing_id();
-            requesters(Source { segment, id })
-        })
+        .map(|(_, f)| ids(&f.bdf))
         .collect();
+    let joined = &crate::pci::acs::get().joined;
+    let here = joined.iter().filter(|(s, _)| *s == of.segment);
+    all.extend(here.map(|(_, set)| set.iter().flat_map(ids).collect()));
     mem::group(&all, &requesters(of))
 }
 
@@ -125,19 +132,29 @@ fn on_unit<T>(n: usize, f: impl FnOnce(&mut Live) -> Result<T, String>) -> Resul
     f(&mut unit.ok_or("the unit is not on")?.lock().live)
 }
 
-/// Put a device that has no memory yet in its group's domain. `None` if no
-/// unit stands between it and memory.
-pub fn enter(source: Source) -> Result<Option<Place>, String> {
+/// The unit that is on and stands between a device and memory, if one does.
+pub fn unit_of(source: Source) -> Result<Option<usize>, String> {
     let on = |n: usize| {
         let units = BLOCKING.get().map(|b| &b.units);
         units.is_some_and(|u| u.get(n).is_some_and(|u| u.is_some()))
     };
-    let unit = match get().cover.functions.iter().find(|f| f.0 == source) {
-        Some((_, By::Unit(n))) if on(*n) => *n,
-        Some((_, By::IsUnit(_))) => return Err("it is an IOMMU".into()),
-        _ => return Ok(None),
+    match get().cover.functions.iter().find(|f| f.0 == source) {
+        Some((_, By::Unit(n))) if on(*n) => Ok(Some(*n)),
+        Some((_, By::IsUnit(_))) => Err("it is an IOMMU".into()),
+        _ => Ok(None),
+    }
+}
+
+/// Put a device that has no memory yet in its group's domain. `None` if no
+/// unit stands between it and memory.
+pub fn enter(source: Source) -> Result<Option<Place>, String> {
+    let Some(unit) = unit_of(source)? else {
+        return Ok(None);
     };
     let ids = requesters(source);
+    if ids.iter().any(|id| super::storm::silenced(unit, *id)) {
+        return Err("it was stopped for causing too many faults".into());
+    }
     let group = group(source);
     let mut all = DOMAINS.lock();
     let known = |s: &Shared| s.segment == source.segment && s.group == group;

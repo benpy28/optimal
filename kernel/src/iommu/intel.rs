@@ -11,6 +11,7 @@
 //! (that can't change while it is on), and then told to forget everything.
 //! Interrupt remapping it left on gets the kernel's table the same way.
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -40,6 +41,8 @@ pub struct Live {
     queue: Queue,
     /// Interrupts go through this.
     interrupts: Option<Table>,
+    /// Sources whose faults it no longer records.
+    silent: BTreeSet<u16>,
 }
 
 /// The interrupt table: 4,096 entries, 64 KiB. That is every pin of dozens
@@ -139,6 +142,7 @@ pub fn turn_on_in(
         tables,
         queue,
         interrupts: None,
+        silent: BTreeSet::new(),
     };
     live.take_faults(|_| {});
     command(regs, Command::EnableTranslation)?;
@@ -368,6 +372,29 @@ impl Live {
         vtd::Status::decode(self.regs.read32(vtd::GLOBAL_STATUS)).translation
     }
 
+    /// Forget who is in which domain. All of it: this is rare, and what a
+    /// unit tags the entries it cached with depends on its mode.
+    fn forget_sources(&mut self) -> Result<(), String> {
+        self.flush_writes()?;
+        self.queue
+            .submit(self.regs, Invalidate::Contexts(Scope::All))?;
+        if self.tables.mode() == Mode::Scalable {
+            self.queue
+                .submit(self.regs, Invalidate::Pasids(Scope::All))?;
+        }
+        self.queue
+            .submit(self.regs, Invalidate::Translations(Scope::All))?;
+        self.queue.wait(self.regs)
+    }
+
+    /// Block a source for good, and record no more of its DMA faults.
+    pub fn silence(&mut self, source: u16) -> Result<(), String> {
+        self.silent.insert(source);
+        let done = self.tables.silence(&mut Pages, source);
+        done.map_err(|e| format!("its faults are still recorded: {e:?}"))?;
+        self.forget_sources()
+    }
+
     /// Hand every recorded fault to `f` and free its record. True if the
     /// unit lost some because all its records were in use.
     pub fn take_faults(&mut self, mut f: impl FnMut(Fault)) -> bool {
@@ -415,24 +442,12 @@ impl Live {
 
     /// Block a source again.
     pub fn detach(&mut self, source: u16) -> Result<(), String> {
+        if self.silent.contains(&source) {
+            return Ok(());
+        }
         let done = self.tables.detach(&mut Pages, source);
         done.map_err(|e| format!("can't be blocked: {e:?}"))?;
         self.forget_sources()
-    }
-
-    /// Forget who is in which domain. All of it: this is rare, and what a
-    /// unit tags the entries it cached with depends on its mode.
-    fn forget_sources(&mut self) -> Result<(), String> {
-        self.flush_writes()?;
-        self.queue
-            .submit(self.regs, Invalidate::Contexts(Scope::All))?;
-        if self.tables.mode() == Mode::Scalable {
-            self.queue
-                .submit(self.regs, Invalidate::Pasids(Scope::All))?;
-        }
-        self.queue
-            .submit(self.regs, Invalidate::Translations(Scope::All))?;
-        self.queue.wait(self.regs)
     }
 
     /// Forget a domain's translations, and wait for the requests using them.

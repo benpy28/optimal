@@ -26,6 +26,7 @@ pub mod interrupt;
 pub mod mem;
 pub mod ring;
 pub mod space;
+pub mod storm;
 pub mod vtd;
 
 /// `phys` as the 4 KiB aligned address field (bits 51:12) every root

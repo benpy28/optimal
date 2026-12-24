@@ -121,6 +121,10 @@ impl Dev {
         let now = h.counter();
         let d = hpet::deadline(now, self.ticks, self.config);
         h.write(hpet::timer_comparator(self.n), d);
+        // A comparator that may not interrupt still sets its status bit when
+        // it matches (2.3.8), as it can on the old deadline above, and would
+        // assert the line for that as soon as it may (QEMU 10.2 does).
+        ack(h, self.n);
         h.write(hpet::timer_config(self.n), on);
         ARMED.store(now, Ordering::SeqCst);
         d

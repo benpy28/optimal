@@ -119,6 +119,11 @@ jobs:
           STRICT: "1"
         run: ./scripts/fetch-firmware.sh
 
+      - name: Fetch the QEMU the hostile-device tests run on
+        env:
+          STRICT: "1"
+        run: ./scripts/fetch-qemu.sh
+
       - name: Tough conditions
         run: ./scripts/tough-test.sh
 

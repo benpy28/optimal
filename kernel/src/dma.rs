@@ -41,6 +41,13 @@ use crate::sync::Once;
     expect(dead_code, reason = "first used outside tests by drivers")
 )]
 pub mod buffer;
+#[cfg_attr(
+    not(feature = "ktest"),
+    expect(dead_code, reason = "claims ask it, and drivers make those")
+)]
+pub mod ports;
+#[cfg(feature = "ktest")]
+pub mod swap;
 #[cfg(feature = "ktest")]
 mod tests;
 

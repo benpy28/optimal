@@ -326,9 +326,10 @@ fn segment_with_a_bus_gap() {
     );
     // 11 buses x 32 device IDs and 1 on bus 9 (below a root port); for each bridge class, header type, bus
     // numbers, status, the pointer register, the capability, then the
-    // PCI Express capability and Device Control 2 again to read them; and
+    // PCI Express capability and Device Control 2 again to read them, and the
+    // first extended capability; and
     // class, header type and status for the endpoint.
-    assert_eq!(g.0.reads, 11 * 32 + 1 + 2 * 8 + 3);
+    assert_eq!(g.0.reads, 11 * 32 + 1 + 2 * 9 + 3);
 }
 
 #[test]

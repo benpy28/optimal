@@ -9,6 +9,7 @@ mod regs;
 mod remap;
 mod ring;
 mod space;
+mod storm;
 
 use proptest::test_runner::Config;
 

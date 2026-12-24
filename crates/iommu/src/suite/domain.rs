@@ -43,8 +43,9 @@ impl Unit {
             Unit::Vtd(t) => t.detach(mem, source).unwrap(),
             Unit::AmdVi(t) => {
                 let entry = (t.base_register().unwrap() & !0xFFF) + 32 * u64::from(source);
-                mem.write(entry, amdvi::table::DMA_BLOCKED[0]);
-                mem.write(entry + 8, 0);
+                let [low, high] = t.blocked();
+                mem.write(entry, low);
+                mem.write(entry + 8, high);
             }
         }
     }

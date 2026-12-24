@@ -428,8 +428,8 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   claimed device or a firmware-run one needs, and blocks the device's
   requester IDs. Devices firmware still runs can't be claimed. Functions
   that share a requester ID, directly or through others, are one group and
-  one domain; ports without ACS don't join groups yet, because the kernel
-  doesn't read ACS yet. A group's domain and its page tables are kept for
+  one domain, and so are functions that can reach each other without
+  passing the unit (next item). A group's domain and its page tables are kept for
   good, so a buffer a driver leaks stays mapped to memory no one reuses.
   Addresses given to devices are first-fit pages from 1 MiB to 4 GiB,
   only where the machine has RAM and outside the group's firmware
@@ -444,7 +444,98 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   4 MiB that holds nothing else, by physical address.
   Values are copied in and out of a buffer, never borrowed, because the
   device may change them at any time. Not built yet: `DescRing`, streaming
-  maps, pools smaller than a page, and the claim rules for hotplug ports.
+  maps and pools smaller than a page.
+- **ACS and groups, as built (1c).** Before the IOMMUs are set up, and also
+  with none, the kernel turns on the five ACS fields named below on every
+  function that has them, turns off Egress Control and Direct Translated
+  P2P, leaves newer fields as they were, and reads the register back: only
+  a field that stuck counts, and one that didn't is a warning. Then the
+  crate's `acs::joined` works out who can still reach whom:
+  - below a root or switch port without Source Validation and Upstream
+    Forwarding on, and below every bridge to conventional PCI: the bridge
+    and everything under it;
+  - beside a switch port without Source Validation, both redirects and
+    forwarding on: everything on the switch's inner bus and under it;
+  - functions of one device, unless each has ACS with every redirect it
+    supports on. A function with ACS and no redirect fields says it passes
+    nothing to its peers, because the ACS specification requires the fields
+    of those that do. Root ports that are functions of one device follow
+    the same rule and also need Source Validation. A bus below a port with
+    ARI forwarding on holds one device.
+
+  So the functions of a chipset device without ACS (QEMU's 1f.0, 1f.2 and
+  1f.3) are one group. The boot log lists each group of two or more
+  devices, and how many ports have ACS.
+  What this does not know: whether a root complex passes requests between
+  root ports without ACS that are different devices, or between a root port
+  and an integrated device. They count as apart, as the group rule below
+  says, but nothing read from the machine shows that they are. The ACS-quirk
+  table is not built, so ports that isolate only through vendor registers
+  count as not isolating, which makes groups larger, never smaller. Over
+  the legacy configuration ports ACS can't be reached, and counts as absent.
+  Tested on random trees against a second implementation that follows each
+  request up from its device, and on QEMU with two edu devices as functions
+  of one device, below a switch, and below two root ports: they share a
+  domain in the first two cases and not in the third. QEMU's switch ports
+  have no ACS and QEMU doesn't enforce it, so that ports with it on really
+  redirect is for the 4a FPGA test.
+- **Hotplug ports with no unit, as built (1c).** For every Hot-Plug Capable
+  port with a slot that no unit covers, the kernel clears the slot's
+  Presence Detect Changed and Data Link Layer State Changed bits at boot and
+  checks that what the scan found is still there. The port then remembers a
+  change by itself. The kernel looks at the bits before and after a claim
+  turns bus mastering on, and whenever the idle loop wakes; a port with
+  either set gets its BME cleared and is closed until the next boot, and
+  claims below it are refused. Not built: the port's hotplug interrupt. So
+  between a swap and the next look, a new device below a port that a claim
+  has turned on is not held back; the interrupt comes with hotplug itself.
+  A link that drops and comes back by itself also closes the port, which is
+  the safe way round. When the kernel resets a device below a port, it will
+  have to clear the bits itself.
+  External ports: `ExternalFacingPort` and `usb4-host-interface` are
+  properties in the AML, and only an interpreter can tell which port has
+  one. Until there is one, the kernel searches the DSDT and SSDTs for the
+  names. If neither is there, no port is marked in those tables; if one is,
+  or there are no ACPI tables, every hotplug-capable port counts as
+  external, also one with an internal device, and nothing below them may do
+  DMA. That is stricter than the rule below and ends when AML is
+  interpreted. What it can't see: a name the AML puts together from parts,
+  tables the AML loads, and a Thunderbolt port that the firmware doesn't
+  mark, which is treated like any other hotplug port.
+  Tested on QEMU with no IOMMU: a device that was there at boot does DMA, is
+  pulled out while claimed, and is refused when it is put back; one put into
+  an empty port is refused; with a table that names an external port, a
+  device there at boot is refused below a hotplug port and works below one
+  without hotplug. QEMU doesn't enforce a bridge's BME, so the tests read
+  the bit; that a port with it clear stops DMA is for the 4a FPGA test.
+- **Fault storms, as built (1c).** The limits are those of the rule below:
+  the 101st fault of one requester ID in a second, and the 1,001st of a
+  unit. A second starts with the first fault counted in it, so up to 200
+  can pass around the end of one. Up to 1,024 IDs are counted at a time;
+  past that only the unit's limit holds.
+  A storming ID is blocked in the unit whatever it was given, its faults are
+  no longer recorded, bus mastering goes off on every function that can
+  carry it, and claims of those are refused until the next boot. On Intel
+  the context entry gets FPD=1 and stays not present. The specification's
+  first edition says the field counts whether or not the entry is present,
+  so no empty table is needed; whether later editions still say so could not
+  be read, and QEMU 8.2 does it in both modes. On AMD the entry gets SA=1,
+  and IG=1 for its interrupts. Not built: FPD in Intel's interrupt entries.
+  A device that is stopped sends no messages, and one that ignores its BME
+  meets the unit's limit.
+  Intel units raise an interrupt for faults. Its handler masks it and wakes
+  the idle loop, which reads the records and unmasks it, so there is one
+  interrupt for each look. A flooded unit stays masked and is looked at
+  every 1 ms until a second has passed under the limit. Not built: AMD's
+  event log interrupt. An AMD unit's log, 256 entries, is read when the CPU
+  wakes, at least once a second; past 256 faults between two looks it
+  overflows, which is counted. There is no Settings page yet; the log names
+  the first 8 storming IDs of each unit, with their time and fault count.
+  Tested on QEMU with an edu device that forges interrupts: it is stopped at
+  the 101st, its DMA is then refused without a record, and the unit is
+  flooded and calms down, on Intel in both modes. QEMU's AMD unit records
+  nothing, so there the test writes the log itself, and SA and IG have not
+  been seen to work.
 - **Multi-word entries.** VT-d context entries are 128 bits (legacy) or 256
   bits (scalable), PASID entries 512 bits and AMD-Vi device table entries
   256 bits, and the IOMMU doesn't read
@@ -457,7 +548,7 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   written contract; target 3b at 1c and the `core-io` estimate; every other
   IOMMU entry is a `PAtomicU64`, and the models call the shim abstractly);
   the low half first becomes the blocking form
-  (V=1, TV=1, Mode=0, IR=IW=0) and the upper half IV=1, IntCtl=00b, then
+  (V=1, TV=1, Mode=4 with an empty table, IR=IW=0) and the upper half IV=1, IntCtl=00b, then
   INVALIDATE_DEVTAB_ENTRY and COMPLETION_WAIT; then the final upper half,
   then the final low half, each followed by the same invalidation. Every
   live device table entry rewrite (inherited-table takeover, domain
@@ -492,7 +583,9 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   domain with nothing mapped; only `DmaBuffer`s and streaming maps appear in
   it. Requester IDs with no device assigned are blocked too, not left open:
   on AMD-Vi all 65,536 device table entries of every segment are written
-  with V=1, TV=1, Mode=0 with IR=IW=0 (every access refused) and IV=1 with
+  with V=1, TV=1, IR=IW=0 and Mode=4 leading to an empty table (every
+  access refused, by either alone: Mode=0 would do by the specification, but
+  QEMU 10.2.1 let a vfio-user device through with it) and IV=1 with
   interrupts blocked (IntCtl=00b), because an entry with V=0 passes DMA
   untranslated and IV=0 passes interrupts unremapped; on Intel, where a
   not-present root or context entry blocks and faults every request, unused
@@ -591,9 +684,9 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   further fault reporting for it (Fault Processing Disable in its context
   and interrupt remapping entries on Intel, SA in its device table entry on
   AMD) and stops its driver (below), which clears BME and empties its
-  mappings. An unassigned requester ID past the same limit gets a present
+  mappings. An unassigned requester ID past the same limit gets an
   entry that still blocks everything with reporting off (on Intel a context
-  entry pointing at an empty table with FPD=1; on AMD SA=1 added to its
+  entry that is not present, with FPD=1; on AMD SA=1 added to its
   blocking entry). A global cap covers a spoofer cycling through many IDs:
   past 1,000 fault events in one second on one IOMMU unit, the core masks
   that unit's fault interrupt (FECTL.IM on Intel, EventIntEn in the AMD
@@ -671,6 +764,17 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   a device that ignores its own BME, forge another device's requester ID,
   send PASID prefixes or enforce ACS Source Validation, so those tests are
   in the 4a hardware gate.
+- **Hostile device, as built (1c).** `scripts/hostile-device.py` is written
+  from QEMU's vfio-user document and not on libvfio-user, whose DMA calls
+  take only addresses QEMU mapped. It runs on Ubuntu 26.04's build of QEMU
+  10.2.1 (`scripts/fetch-qemu.sh`), on the root bus and behind a root port;
+  the attacks are in `kernel/src/iommu/hostile.rs`. QEMU's limits: a message
+  written by hand carries no requester ID, so on Intel only entries no one
+  has are tried that way, the rest through the MSI capability; the AMD unit
+  applies its tables only with `dma-remap=on`, records no page address and
+  no refused message, still records a source with SA=1, and takes a device
+  behind a port for 00:00.0, so there it gets no domain. Not built yet: DMA
+  from firmware through `ExitBootServices` and IOMMU bring-up.
 - **Hardware test and audit (Phase 4a gate):** from a PCILeech-class FPGA
   board in a D1 reference machine with firmware pre-boot protection: the
   1c attacks, a device that ignores its own BME, requester-ID spoofing

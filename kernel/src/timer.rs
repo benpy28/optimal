@@ -920,10 +920,6 @@ pub fn set_hook(f: Option<fn(u64)>) {
 
 /// Run the hook once the clock reaches `deadline_ns` (never before),
 /// replacing any earlier deadline. A deadline already past fires at once.
-#[cfg_attr(
-    not(feature = "ktest"),
-    expect(dead_code, reason = "first user outside tests is the scheduler")
-)]
 pub fn arm_at(deadline_ns: u64) {
     let mut a = ARMED.lock();
     a.deadline = Some(deadline_ns);
