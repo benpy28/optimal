@@ -348,18 +348,20 @@ pub unsafe fn store128(at: *mut [u64; 2], value: [u64; 2]) {
         let done: u8;
         // SAFETY: the caller's; it writes only `at`, and only `value`. RBX
         // can't be an operand (LLVM keeps it), so it is swapped in and back.
+        // The others are named, as the compiler may well pick RBX for a
+        // plain `reg`: for `at`, that would store to the wrong place.
         unsafe {
             asm!(
-                "xchg {b}, rbx",
-                "lock cmpxchg16b [{at}]",
-                "mov rbx, {b}",
-                "setz {done}",
-                at = in(reg) at,
-                b = inout(reg) value[0] => _,
+                "xchg rsi, rbx",
+                "lock cmpxchg16b [rdi]",
+                "mov rbx, rsi",
+                "setz r8b",
+                in("rdi") at,
+                inout("rsi") value[0] => _,
                 in("rcx") value[1],
                 inout("rax") low,
                 inout("rdx") high,
-                done = out(reg_byte) done,
+                out("r8b") done,
                 options(nostack)
             )
         };
