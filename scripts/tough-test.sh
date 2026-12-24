@@ -755,7 +755,7 @@ scenario "dma-usb-kept-pc" "boot:^acpi: .*; 0 warnings\$ && ^dma: 0000:00:05.0 $
 # OVMF leaves the 7 bridges of the PCI topology above on.
 has_uefi && scenario "dma-bridges-off-uefi" "boot:^dma: bus mastering off on 7 bridges, then 11 functions \(18 were on\); left on: 0 functions, 0 bridges above them, 0 exposed; 0 warnings\$" "$ISO" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
 has_uefi && scenario "dma-framebuffer-in-ram-uefi" "boot:^dma: .*; left on: 0 functions, 0 bridges above them, 0 exposed; framebuffer in RAM; 0 warnings\$" "$ISO" uefi q35 512M 2 30 kvm -- -vga none -device ramfb
-has_uefi && scenario "dma-display-kept-uefi" "boot:^dma: 0000:00:04.0 left on: a display controller, and the framebuffer is in RAM\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; framebuffer in RAM; 0 warnings\$" "$ISO" uefi q35 512M 2 30 kvm -- -vga none -device ramfb -device virtio-gpu-pci,addr=4
+has_uefi && scenario "dma-display-kept-uefi" "boot:^dma: 0000:00:04.0 left on: a display controller, and it reads the screen from RAM\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; framebuffer in RAM; 0 warnings\$" "$ISO" uefi q35 512M 2 30 kvm -- -vga none -device ramfb -device virtio-gpu-pci,addr=4
 
 # MCFG quirks from the firmware-quirk injector (step 1c4a2), on the same
 # topology. With the MCFG taken out of both root tables, q35 must fall back

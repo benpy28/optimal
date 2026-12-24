@@ -17,6 +17,8 @@
 //!   Whether it really is cannot be told from configuration space for
 //!   every kind, so every one with BME on is taken to be;
 //! - display controllers, if the framebuffer is in RAM: reading it is DMA.
+//!   Intel's integrated graphics always reads it from RAM, although the
+//!   framebuffer's address is in its BAR (`Function::scans_out_of_ram`).
 //!
 //! Each is named in the boot log, and so is every device that a kept
 //! bridge leaves with a way to memory.
@@ -122,7 +124,11 @@ pub fn init(info: &BootInfo) -> &'static Dma {
                 let running = command(f.bdf) & command::BUS_MASTER != 0;
                 if running && f.class.is_usb_host() {
                     Some(Keep::Usb)
-                } else if running && screen_in_ram && f.class.is_display() {
+                } else if running
+                    && info.framebuffer.is_some()
+                    && f.class.is_display()
+                    && (screen_in_ram || f.scans_out_of_ram())
+                {
                     Some(Keep::Display)
                 } else {
                     None
@@ -178,7 +184,7 @@ pub fn report(d: &Dma) {
             let why = match why {
                 Keep::Iommu => "it is an IOMMU",
                 Keep::Usb => "a USB controller firmware left running",
-                Keep::Display => "a display controller, and the framebuffer is in RAM",
+                Keep::Display => "a display controller, and it reads the screen from RAM",
             };
             crate::println!("dma: {} left on: {why}", name(b));
         }

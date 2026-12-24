@@ -43,7 +43,9 @@ ktest!(dma_keeps_only_what_it_must, {
             match why {
                 Keep::Iommu => units += 1,
                 Keep::Usb => assert!(f.class.is_usb_host()),
-                Keep::Display => assert!(d.screen_in_ram && f.class.is_display()),
+                Keep::Display => {
+                    assert!(f.class.is_display() && (d.screen_in_ram || f.scans_out_of_ram()))
+                }
             }
         }
         if s.plan.kept.is_empty() {

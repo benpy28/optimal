@@ -397,6 +397,8 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   in use: an address belongs to the nearest BAR at or below it if that
   BAR's base is aligned well enough to reach it. If it belongs to none, the
   framebuffer is in RAM and every display controller with BME on keeps it.
+  Intel integrated graphics keeps it always: its framebuffer has an address
+  in its BAR, but the memory behind it is RAM set aside by the firmware.
   Once the
   IOMMU is live, its domain maps only the framebuffer range, read-only, plus
   its RMRRs. Until then (and always on D2) this is a named exposure,
