@@ -97,6 +97,9 @@ pub struct Faults {
     /// from 0) in `[.0, .0 + .1)` fail: a transient read error. Two in a
     /// row defeat a metadata read's second copy.
     pub fail_reads: Option<(u64, u64)>,
+    /// Failed writes to `bad_blocks` leave each block torn on the media:
+    /// the first half new, the rest old.
+    pub failed_writes_tear: bool,
     /// Reads `fail_reads` picks return damaged data instead of an error
     /// (a flipped bit: a checksum failure, not an I/O error).
     pub fail_reads_corrupt: bool,
@@ -364,6 +367,15 @@ impl BlockDevice for CrashDevice {
                 .is_some()
         {
             self.uncount_sb(sb);
+            if self.faults.failed_writes_tear {
+                for i in 0..n {
+                    let src = i as usize * BLOCK_SIZE;
+                    let dst = (block + i) as usize * BLOCK_SIZE;
+                    self.volatile.remove(&(block + i));
+                    self.durable[dst..dst + BLOCK_SIZE / 2]
+                        .copy_from_slice(&buf[src..src + BLOCK_SIZE / 2]);
+                }
+            }
             return Err(IoError::Failed);
         }
         if self.faults.write_error_one_in > 0 && self.rng.chance(1, self.faults.write_error_one_in)

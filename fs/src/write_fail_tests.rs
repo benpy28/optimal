@@ -87,7 +87,7 @@ fn failed_superblock_write_numbers_above_it_and_writes_around_the_slot() {
         g + 2,
         "retry numbered above the failed commit"
     );
-    assert_eq!(fs.dead_slots, 1 << dead);
+    assert_eq!(fs.slots.dead, 1 << dead);
     // Later commits on this mount write two live slots each, never the dead one.
     for _ in 0..3 {
         fs.create(ROOT_INO, format!("c{}", fs.generation()).as_bytes(), 0o644)
@@ -128,12 +128,12 @@ fn failed_superblock_write_numbers_above_it_and_writes_around_the_slot() {
     assert_eq!(fs.read(ino, 0, &mut buf).unwrap(), 10_000);
     assert!(buf.iter().all(|&x| x == 7));
     // A new mount tries every slot again (the failure was transient).
-    assert_eq!(fs.dead_slots, 0);
+    assert_eq!(fs.slots.dead, 0);
     fs.create(ROOT_INO, b"after", 0o644).unwrap();
     fs.commit().unwrap();
     fs.create(ROOT_INO, b"after2", 0o644).unwrap();
     fs.commit().unwrap();
-    assert_eq!(fs.dead_slots, 0);
+    assert_eq!(fs.slots.dead, 0);
 }
 
 /// Blocks in the bad set are never reported as available, free or not:

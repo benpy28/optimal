@@ -62,7 +62,7 @@ jobs:
           cargo test --tests -- --test-threads 4
 
   # Kani proofs (#[cfg(kani)] modules in space.rs, chunk.rs, rangeset.rs, tree/node_ops.rs,
-  # cow_model.rs):
+  # cow_model.rs, slot_proofs.rs):
   # each property is checked for every input in its stated domain, not just
   # sampled. Kani brings its own pinned nightly; the crate itself still
   # builds on the toolchain in rust-toolchain.toml.

@@ -31,6 +31,8 @@ mod ptr;
 mod rangeset;
 mod recover;
 pub mod sim;
+#[cfg(kani)]
+mod slot_proofs;
 mod snapshot;
 mod space;
 mod superblock;
