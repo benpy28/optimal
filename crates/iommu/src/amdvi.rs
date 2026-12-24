@@ -1,11 +1,77 @@
-//! AMD-Vi registers (AMD IOMMU specification 48882, section 3.4).
+//! AMD-Vi registers (AMD IOMMU specification 48882, section 3.4), and the
+//! structures in memory they point at.
+
+pub mod event;
+pub mod queue;
+pub mod table;
+
+/// Device table base: see [`table::base_register`].
+pub const DEVICE_TABLE: u64 = 0x00;
+/// Command buffer and event log base: see [`queue::base_register`].
+pub const COMMAND_BUFFER: u64 = 0x08;
+pub const EVENT_LOG: u64 = 0x10;
 
 /// Control register.
 pub const CONTROL: u64 = 0x18;
 /// Extended feature register.
 pub const EXTENDED_FEATURES: u64 = 0x30;
+/// Heads and tails (byte offsets) of the command buffer and event log.
+pub const COMMAND_HEAD: u64 = 0x2000;
+pub const COMMAND_TAIL: u64 = 0x2008;
+pub const EVENT_HEAD: u64 = 0x2010;
+pub const EVENT_TAIL: u64 = 0x2018;
+/// Status register: see [`Status`].
+pub const STATUS: u64 = 0x2020;
 /// Bytes of registers every IOMMU has.
 pub const REGISTER_BYTES: u64 = 16 << 10;
+
+/// What the control register can be told to turn on. As on Intel, there is
+/// no way to turn anything off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Enable {
+    /// IommuEn: look every request up in the device table.
+    Translation,
+    /// EventLogEn: write the event log.
+    EventLog,
+    /// CmdBufEn: read commands from the command buffer.
+    Commands,
+}
+
+impl Enable {
+    /// The control register's value with this on as well.
+    pub fn with(self, control: u64) -> u64 {
+        control
+            | match self {
+                Enable::Translation => 1,
+                Enable::EventLog => 1 << 2,
+                Enable::Commands => 1 << 12,
+            }
+    }
+}
+
+/// What the status register says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// EventOverflow: the event log was full, and events were lost. The
+    /// log stops until this is cleared.
+    pub overflow: bool,
+    /// EventLogRun and CmdBufRun.
+    pub event_log_running: bool,
+    pub commands_running: bool,
+}
+
+impl Status {
+    /// Written back, clears [`Status::overflow`] and nothing else.
+    pub const CLEAR_OVERFLOW: u64 = 1;
+
+    pub fn decode(v: u64) -> Status {
+        Status {
+            overflow: v & Status::CLEAR_OVERFLOW != 0,
+            event_log_running: v & 1 << 3 != 0,
+            commands_running: v & 1 << 4 != 0,
+        }
+    }
+}
 
 /// The control register's enables that firmware may have left on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

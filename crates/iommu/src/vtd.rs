@@ -1,4 +1,9 @@
-//! VT-d registers (Intel VT-d specification 4.1, chapter 11).
+//! VT-d registers (Intel VT-d specification 4.1, chapter 11), and the
+//! structures in memory they point at.
+
+pub mod fault;
+pub mod queue;
+pub mod table;
 
 /// Version (32 bits).
 pub const VERSION: u64 = 0x00;
@@ -6,10 +11,25 @@ pub const VERSION: u64 = 0x00;
 pub const CAPABILITY: u64 = 0x08;
 /// Extended capabilities (64 bits).
 pub const EXTENDED_CAPABILITY: u64 = 0x10;
+/// Global command (32 bits, write only): see [`command`].
+pub const GLOBAL_COMMAND: u64 = 0x18;
 /// Global status (32 bits).
 pub const GLOBAL_STATUS: u64 = 0x1C;
+/// Root table address (64 bits): see [`table::root_register`].
+pub const ROOT_TABLE: u64 = 0x20;
+/// Fault status (32 bits): see [`fault::Status`].
+pub const FAULT_STATUS: u64 = 0x34;
+/// Fault event control (32 bits).
+pub const FAULT_CONTROL: u64 = 0x38;
+/// FECTL.IM: fault events raise no interrupt.
+pub const FAULT_INTERRUPT_MASKED: u32 = 1 << 31;
 /// Protected memory enable (32 bits), on units with [`Caps::pmr`].
 pub const PROTECTED_MEMORY: u64 = 0x64;
+/// Invalidation queue head and tail (64 bits, byte offsets) and address
+/// (64 bits, see [`queue::address_register`]).
+pub const QUEUE_HEAD: u64 = 0x80;
+pub const QUEUE_TAIL: u64 = 0x88;
+pub const QUEUE_ADDRESS: u64 = 0x90;
 
 fn bit(v: u64, n: u32) -> bool {
     v >> n & 1 != 0
@@ -106,6 +126,51 @@ impl Status {
             compatibility_interrupts: bit(23),
         }
     }
+}
+
+/// What the global command register can be told. Turning translation (or
+/// anything else) off is left out on purpose: the kernel never does it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// TE: translate DMA through the root table.
+    EnableTranslation,
+    /// SRTP: take the root table register's value.
+    SetRootTable,
+    /// WBF: flush the chipset's write buffer ([`Caps::write_buffer_flush`]).
+    FlushWriteBuffer,
+    /// QIE: read commands from the invalidation queue.
+    EnableQueue,
+}
+
+impl Command {
+    /// The bit, at the same place in the command and status registers.
+    fn bit(self) -> u32 {
+        match self {
+            Command::EnableTranslation => 1 << 31,
+            Command::SetRootTable => 1 << 30,
+            Command::FlushWriteBuffer => 1 << 27,
+            Command::EnableQueue => 1 << 26,
+        }
+    }
+    /// Does the global status register say it is done? The status bit
+    /// becomes 1 for everything but the write buffer flush, whose bit is 1
+    /// while it runs.
+    pub fn done(self, gsts: u32) -> bool {
+        (gsts & self.bit() != 0) != (self == Command::FlushWriteBuffer)
+    }
+}
+
+/// The bits of the global command register that keep something on: TE,
+/// EAFL, QIE, IRE, CFI. Every write has to repeat them.
+const KEEPS: u32 = 1 << 31 | 1 << 28 | 1 << 26 | 1 << 25 | 1 << 23;
+
+/// The value to write to the global command register for `c`, from the
+/// global status: what is on stays on, and exactly one thing changes. The
+/// one-shot bits (whose status reads 1 long after they are done) are not
+/// repeated. They are left out by naming the bits to keep, not with the
+/// specification's mask, which its revision 5.0 changed.
+pub fn command(gsts: u32, c: Command) -> u32 {
+    gsts & KEEPS | c.bit()
 }
 
 /// Are the protected memory regions on (PRS)?

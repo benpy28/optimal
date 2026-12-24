@@ -42,11 +42,11 @@ for fw in "${firmwares[@]}"; do
             grep -qE "^interrupts: on; 0 warnings$" "$log" && grep -qE "^time: reference hpet .*; 0 warnings$" "$log" &&
             grep -qE "^timer: lapic [0-9.]+ MHz .*; events (tsc-deadline|lapic one-shot); .*; 0 warnings$" "$log" &&
             grep -qE "^refine: .*; 0 warnings$" "$log" && grep -qE "^watchdog: .*; 0 warnings$" "$log" &&
-            grep -qE "^eoi: " "$log" && grep -qE "^pci: ecam, segment 0 buses 0-255 at 0x[0-9a-f]+; 6 functions, 0 bridges; 0 warnings$" "$log" && grep -qE "^iommu: none .*; 0 warnings$" "$log" && grep -qE "^level: hpet comparator [0-9]+ on GSI [0-9]+ .*: 26 interrupts, " "$log"; then
+            grep -qE "^eoi: " "$log" && grep -qE "^pci: ecam, segment 0 buses 0-255 at 0x[0-9a-f]+; 6 functions, 0 bridges; 0 warnings$" "$log" && grep -qE "^iommu: none .*; 0 warnings$" "$log" && grep -qE "^dma: bus mastering off on 0 bridges, then 6 functions .*; left on: 0 functions, 0 bridges above them, 0 exposed; 0 warnings$" "$log" && grep -qE "^level: hpet comparator [0-9]+ on GSI [0-9]+ .*: 26 interrupts, " "$log"; then
             ok=yes
         fi
         check "$name" "$log" "$ok"
-        grep -E "^(timer?|refine|watchdog|eoi|level|pci|iommu):" "$log" 2>/dev/null | sed 's/^/    /'
+        grep -E "^(timer?|refine|watchdog|eoi|level|pci|iommu|dma):" "$log" 2>/dev/null | sed 's/^/    /'
         grep "KTEST PASS" "$log" 2>/dev/null | sed 's/^/    /'
 
         # Crash tests: the report must name the right fault and the kernel must halt.

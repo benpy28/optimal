@@ -4,8 +4,8 @@
 //! (`optimal_iommu`).
 //!
 //! Nothing here writes a register yet: blocking DMA and remapping
-//! interrupts are the next steps. Until then no device is held back, and
-//! the boot line says so.
+//! interrupts are the next steps. Until then only `crate::dma` holds
+//! devices back, by their bridges, and the boot line says so.
 
 use alloc::format;
 use alloc::string::String;
@@ -94,10 +94,6 @@ pub struct Iommus {
 static IOMMUS: Once<Iommus> = Once::new();
 
 /// The result of [`init`]. Panics before it.
-#[cfg_attr(
-    not(feature = "ktest"),
-    expect(dead_code, reason = "first user outside tests is DMA blocking (1c4b2)")
-)]
 pub fn get() -> &'static Iommus {
     IOMMUS.get().expect("IOMMUs read before init")
 }

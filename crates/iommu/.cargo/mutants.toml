@@ -1,0 +1,15 @@
+# cargo-mutants settings for optimal-iommu.
+#
+# Excluded on purpose, with the reason:
+# - `replace | with ^` where a register value, table entry or command is put
+#   together (the functions below, and the constant KEEPS): each ORs fields
+#   that own disjoint bits (a checked 4 KiB aligned address in 51:12 or
+#   8-byte aligned one in 51:3, 16-bit IDs shifted to their places, single
+#   flags, an opcode), and on disjoint bits OR and XOR give the same value,
+#   so these mutants are equivalent. The layouts are pinned by hand-worked
+#   values and by cutting every field back out in src/suite/formats.rs.
+#   (vtd::command, whose fields can overlap, is not excluded.)
+exclude_re = [
+    "replace \\| with \\^ in (address_register|base_register|root_register|root_legacy|root_scalable|Invalidate::encode|Command::encode)",
+    "vtd\\.rs:\\d+:\\d+: replace \\| with \\^$",
+]

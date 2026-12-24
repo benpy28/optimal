@@ -109,12 +109,7 @@ fn walk(functions: &[Function], scope: &Scope) -> Option<Bdf> {
 /// mixes the two up, and naming a bridge and not what is below it makes no
 /// sense: what is below sends its requests through the bridge.
 fn at_or_below(f: &Function, named: &Function) -> bool {
-    f.bdf == named.bdf
-        || named.bridge.is_some_and(|b| {
-            // Below its own bus only: bus numbers firmware left at 0, or
-            // that lead back up, name nothing.
-            b.secondary > named.bdf.bus() && (b.secondary..=b.subordinate).contains(&f.bdf.bus())
-        })
+    f.bdf == named.bdf || named.leads_to(f.bdf.bus())
 }
 
 /// The functions `scopes` name.

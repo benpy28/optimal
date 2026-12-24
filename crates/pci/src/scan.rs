@@ -45,6 +45,17 @@ pub struct Function {
     pub express: Option<Express>,
 }
 
+impl Function {
+    /// Is `bus` below this function, by the range its bridge numbers
+    /// claim? Only for a range below its own bus: numbers firmware left at
+    /// 0, or that lead back up, lead nowhere.
+    pub fn leads_to(&self, bus: u8) -> bool {
+        self.bridge.is_some_and(|b| {
+            b.secondary > self.bdf.bus() && (b.secondary..=b.subordinate).contains(&bus)
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Warning {
     /// A bridge's bus numbers contradict where it is: primary is not its

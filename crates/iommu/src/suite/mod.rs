@@ -2,7 +2,9 @@
 //! comments), and random topologies against a plain reference model.
 
 mod cover;
+mod formats;
 mod regs;
+mod ring;
 
 use proptest::test_runner::Config;
 

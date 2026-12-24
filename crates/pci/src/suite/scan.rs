@@ -330,3 +330,21 @@ fn segment_with_a_bus_gap() {
     // class, header type and status for the endpoint.
     assert_eq!(g.0.reads, 11 * 32 + 1 + 2 * 8 + 3);
 }
+
+#[test]
+fn leads_to_hand_worked() {
+    let mut m = Model::new();
+    m.bridge(bdf(2, 0, 0), Kind::Conventional, 3, 5, false);
+    // Left at 0, and leading back to its own bus and above.
+    m.bridge(bdf(6, 0, 0), Kind::Conventional, 0, 0, false);
+    m.bridge(bdf(7, 0, 0), Kind::Conventional, 7, 9, false);
+    m.endpoint(bdf(8, 0, 0), 1, 1, 0, false);
+    let s = scan(&mut m);
+    let below = |n: usize| {
+        (0..=255)
+            .filter(|&b| s.functions[n].leads_to(b))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(below(0), [3, 4, 5]);
+    assert_eq!((below(1), below(2), below(3)), (vec![], vec![], vec![]));
+}

@@ -16,6 +16,7 @@ mod boot;
 mod bootinfo;
 mod clock;
 mod crashtest;
+mod dma;
 mod iommu;
 mod irq;
 #[cfg(feature = "ktest")]
@@ -108,6 +109,7 @@ extern "C" fn kmain_on_own_tables() -> ! {
     timer::report(timer::init(t));
     pci::report(pci::init(info));
     iommu::report(iommu::init(info));
+    dma::report(dma::init(info));
     // With a faked CPUID claim the clock runs wrong until the refinement
     // replaces it, so the tests start after it (crate::time::fake).
     #[cfg(feature = "ktest")]

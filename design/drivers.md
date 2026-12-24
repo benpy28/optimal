@@ -300,7 +300,10 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   USB host controller is taken over from the firmware (the xHCI/EHCI/OHCI
   ownership handshake, which ends the firmware's legacy keyboard emulation)
   only when the Optimal driver that runs it starts: the polled xHCI reader in
-  4a, the full host-controller drivers in Phase 6. Until then it and the
+  4a, the full host-controller drivers in Phase 6. Not every controller
+  says in configuration space whether the firmware still uses it, so every
+  UHCI, OHCI, EHCI or xHCI function whose BME the firmware left on counts
+  as firmware-owned. Until then it and the
   bridges on its path (AMD chipset USB sits behind the chipset's bridges,
   add-in cards behind a root port) keep BME, and it gets its own domain that
   maps only its RMRRs, so firmware legacy emulation keeps feeding the
@@ -389,7 +392,12 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   device scanning it out and the bridges on its path keep BME so the screen
   stays on; every function below a kept bridge is named in the exposure and
   counts in the EBS-gap window. A framebuffer in a device BAR needs no
-  exception. Once the
+  exception. The core tells the two apart from the BARs' bases alone,
+  because finding a BAR's size means moving it, which would blank a screen
+  in use: an address belongs to the nearest BAR at or below it if that
+  BAR's base is aligned well enough to reach it. If it belongs to none, the
+  framebuffer is in RAM and every display controller with BME on keeps it.
+  Once the
   IOMMU is live, its domain maps only the framebuffer range, read-only, plus
   its RMRRs. Until then (and always on D2) this is a named exposure,
   "firmware display DMA", in the boot log and on the scorecard.
