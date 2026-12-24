@@ -128,6 +128,9 @@ pub struct Entry {
     pub priority: Priority,
     /// Its value's CSS-wide keyword, if it is one.
     pub keyword: Option<Keyword>,
+    /// Whether its value has something to substitute (see
+    /// [`Classified::references`]).
+    pub references: bool,
     /// The rule it is in, for `revert-rule`: its [`crate::Block::id`], or
     /// [`ATTACHED_BLOCK`].
     pub block: u32,
@@ -169,7 +172,7 @@ struct Candidate {
 /// buckets. Adding sheets afterwards needs a new one.
 #[derive(Debug)]
 pub struct Cascade<'s, 'a> {
-    set: &'s StyleSet<'a>,
+    pub(crate) set: &'s StyleSet<'a>,
     ranks: Vec<u32>,
     ids: HashMap<Box<[u8]>, Vec<Candidate>>,
     classes: HashMap<Box<[u8]>, Vec<Candidate>>,
@@ -244,7 +247,7 @@ impl<'a> StyleSet<'a> {
 
 /// A pass over a document's elements: see [`Cascade::with_session`].
 pub struct Session<'c, 's, 'a, E> {
-    cascade: &'c Cascade<'s, 'a>,
+    pub(crate) cascade: &'c Cascade<'s, 'a>,
     matcher: MatchSession<'c, E>,
     /// Scratch space for a nested rule's chain of ancestor rules.
     chain: Vec<&'c SelectorList>,
@@ -380,6 +383,7 @@ impl<'c, 's: 'c, 'a, E: Element> Session<'c, 's, 'a, E> {
                                 order: decl.order,
                             },
                             keyword: decl.classified.keyword,
+                            references: decl.classified.references,
                             block: block.id,
                         },
                     );
@@ -401,6 +405,7 @@ impl<'c, 's: 'c, 'a, E: Element> Session<'c, 's, 'a, E> {
                             order: set.end_order() + i as u32,
                         },
                         keyword: cl.keyword,
+                        references: cl.references,
                         block: ATTACHED_BLOCK,
                     },
                 );

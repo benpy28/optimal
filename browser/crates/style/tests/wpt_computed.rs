@@ -25,16 +25,12 @@
 
 mod common;
 
+use common::computed::compute;
 use common::js::{js_string, scripts, serializations, strip_comments};
 use common::page::{page, select};
 use optimal_css::parse_component_values;
-use optimal_style::property::{LONGHANDS, LonghandId, Target, classify, target};
-use optimal_style::values::computed::{
-    ComputedStyle, Environment, FontMetrics, Input, compute_style, resolved_value,
-};
-use optimal_style::values::specified::Specified;
-use optimal_style::values::{serialize_specified, specified_value};
-use optimal_style::{Origin, Source, StyleAttribute, StyleSet, Value};
+use optimal_style::Origin;
+use optimal_style::property::{Target, classify, target};
 use optimal_wtf8::Wtf8;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -66,13 +62,9 @@ const DIRS: &[&str] = &[
     "css/css-text/parsing",
     "css/css-transforms/parsing",
     "css/css-ui/parsing",
+    "css/css-variables",
     "css/css-writing-modes/parsing",
 ];
-
-const ENV: Environment = Environment {
-    viewport: (800.0, 600.0),
-    metrics: FontMetrics::FALLBACK,
-};
 
 struct Case {
     property: String,
@@ -119,90 +111,13 @@ fn calls(html: &str) -> (Vec<Case>, usize) {
     (out, skipped)
 }
 
-/// The typed specified value of a declaration.
-fn declared(
-    set: &StyleSet<'_>,
-    attr: Option<&StyleAttribute<'_>>,
-    source: Source,
-    id: LonghandId,
-) -> Option<Specified> {
-    let t = Target::Longhand(id);
-    match source {
-        Source::Rule(d) => specified_value(t, set.values(&set.decls()[d as usize])),
-        Source::Attribute(a) => specified_value(t, attr?.values(a as usize)),
-    }
-}
-
 /// The computed value of `property` on `#target`, serialized, with the
 /// case's declaration added to its style attribute.
 fn computed(styles: &[String], tree: &common::tree::Tree, case: &Case) -> Option<String> {
-    let Some(Target::Longhand(id)) = target(&case.property.to_ascii_lowercase()) else {
-        return None;
-    };
-    let target_el = *select(tree, "#target").first()?;
-    let mut set = StyleSet::new();
-    for s in styles {
-        set.add_sheet(Wtf8::from_str(s), Origin::Author);
-    }
-    let attr_text: Vec<Option<String>> = (0..tree.nodes.len())
-        .map(|i| {
-            let own = tree.attr(i, "style").map(str::to_string);
-            if i == target_el {
-                Some(format!(
-                    "{};{}:{}",
-                    own.unwrap_or_default(),
-                    case.property,
-                    case.value
-                ))
-            } else {
-                own
-            }
-        })
-        .collect();
-    let attrs: Vec<Option<StyleAttribute<'_>>> = attr_text
-        .iter()
-        .map(|s| {
-            s.as_deref()
-                .map(|s| StyleAttribute::parse(Wtf8::from_str(s)))
-        })
-        .collect();
-    let cascade = set.prepare();
-    let computed: Vec<ComputedStyle> = cascade.with_session(false, |s| {
-        let mut specified = Vec::new();
-        let mut out: Vec<ComputedStyle> = Vec::new();
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..tree.nodes.len() {
-            let initial = optimal_style::Style::initial();
-            let parent = tree.nodes[i].parent;
-            let st = s.style(
-                &tree.el(i),
-                i as u32,
-                attrs[i].as_ref(),
-                parent.map_or(&initial, |p| &specified[p]),
-            );
-            let values: Vec<Option<Specified>> = (0..LONGHANDS.len())
-                .map(|l| match st.longhands[l] {
-                    Value::Declared { source, element } if element as usize == i => {
-                        declared(&set, attrs[i].as_ref(), source, l as LonghandId)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let input = |l: LonghandId| match (st.longhands[l as usize], &values[l as usize]) {
-                (_, Some(v)) => Input::Value(v),
-                (Value::Declared { .. }, None) => Input::Inherit,
-                (Value::Initial, _) => Input::Initial,
-            };
-            let c = compute_style(input, parent.map(|p| &out[p]), out.first(), &ENV);
-            out.push(c);
-            specified.push(st);
-        }
-        out
-    });
-    Some(serialize_specified(&resolved_value(
-        id,
-        &computed[target_el],
-    )))
+    let target = *select(tree, "#target").first()?;
+    let styles: Vec<_> = styles.iter().map(|s| (&**s, Origin::Author)).collect();
+    let declaration = format!("{}:{}", case.property, case.value);
+    compute(&styles, tree, &[(target, declaration)])[target].get(&case.property)
 }
 
 /// The reason given to a case whose declaration isn't valid here.

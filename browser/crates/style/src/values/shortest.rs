@@ -29,6 +29,7 @@ const RULES: &[(&str, Rule)] = &[
     ("bg-position", position),
     ("bg-size", bg_size),
     ("repeat-style", repeat_style),
+    ("'border-spacing'", border_spacing),
     ("radial-gradient-syntax", radial_gradient),
     ("linear-gradient-syntax", linear_gradient),
     ("font-family-name", font_family_name),
@@ -228,6 +229,14 @@ fn repeat_style(s: &Specified, g: &Compiled) -> Vec<String> {
         [a, b] if a == b => vec![a.clone()],
         _ => out,
     }
+}
+
+/// css2 #separated-borders: "If one length is specified, it gives both the
+/// horizontal and vertical spacing", so two equal lengths are one.
+fn border_spacing(s: &Specified, g: &Compiled) -> Vec<String> {
+    let mut out = items(s, g);
+    out.dedup();
+    out
 }
 
 /// A condition on a list's other children.

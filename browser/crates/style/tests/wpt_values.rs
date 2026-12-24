@@ -59,6 +59,7 @@ const DIRS: &[&str] = &[
     "css/css-text/parsing",
     "css/css-transforms/parsing",
     "css/css-ui/parsing",
+    "css/css-variables",
     "css/css-writing-modes/parsing",
 ];
 

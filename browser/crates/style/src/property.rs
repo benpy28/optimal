@@ -25,6 +25,8 @@
 
 use optimal_css::{Declaration, Kind, Parsed, Token, Validity, Values};
 
+use crate::substitution::syntax::is_custom_property_name;
+
 /// A longhand property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Longhand {
@@ -600,7 +602,9 @@ pub fn longhand(name: &str) -> Option<LonghandId> {
 /// [`crate::Decl::name`] holds it: lowercase unless custom.
 pub fn target(name: &str) -> Option<Target> {
     if name.starts_with("--") {
-        return Some(Target::Custom);
+        // `--` alone is reserved (css-variables-2
+        // #typedef-custom-property-name).
+        return is_custom_property_name(name).then_some(Target::Custom);
     }
     if name == "all" {
         return Some(Target::All);
@@ -670,44 +674,6 @@ impl Keyword {
     }
 }
 
-/// The arbitrary substitution functions (css-values-5 appendix A, with
-/// css-variables-2 for `var()`, css-env-1 for `env()` and css-mixins-1
-/// for dashed functions, which start with `--`). A value holding one is
-/// assumed valid at parse time; substitution is a later step.
-const SUBSTITUTION_FUNCTIONS: &[&str] = &[
-    "attr",
-    "env",
-    "ident",
-    "if",
-    "inherit",
-    "random-item",
-    "var",
-];
-
-fn has_substitution(values: Values<'_, '_>) -> bool {
-    // Iterative, so deeply nested values can't exhaust the stack.
-    let mut stack = vec![values];
-    while let Some(vs) = stack.pop() {
-        for v in vs {
-            match v.kind() {
-                Kind::Function(name, inner) => {
-                    if name.starts_with("--")
-                        || SUBSTITUTION_FUNCTIONS
-                            .iter()
-                            .any(|f| f.eq_ignore_ascii_case(name))
-                    {
-                        return true;
-                    }
-                    stack.push(inner);
-                }
-                Kind::Block(_, inner) => stack.push(inner),
-                Kind::Token(_) => {}
-            }
-        }
-    }
-    false
-}
-
 /// A declaration as the cascade reads it: what it sets, and the CSS-wide
 /// keyword its value is, if it is one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -716,6 +682,9 @@ pub struct Classified {
     pub target: Target,
     /// Its value's CSS-wide keyword.
     pub keyword: Option<Keyword>,
+    /// Whether its value holds an arbitrary substitution function or a
+    /// variable unit, so what it is depends on the element.
+    pub references: bool,
 }
 
 /// Whether a declaration of `name` (as [`crate::Decl::name`] holds it)
@@ -726,13 +695,17 @@ pub struct Classified {
 ///   #shorthand: "these keywords cannot be combined with other values in a
 ///   single declaration"), looked for at the top level of the value;
 /// - `all` with anything but a CSS-wide keyword (its grammar);
-/// - an empty value for anything but a custom property.
+/// - an empty value for anything but a custom property;
+/// - a custom property's value that isn't a `<declaration-value>?`
+///   (css-variables-2 #syntax), and any value that holds an arbitrary
+///   substitution function and isn't one;
+/// - a `var()` that doesn't match its argument grammar.
 ///
 /// A value that is one CSS-wide keyword (ASCII case-insensitive) is that
 /// keyword, for custom properties too (css-variables-2 2: the keywords
-/// trigger explicit defaulting). A value holding an arbitrary substitution
-/// function is assumed valid (css-values-5 #arbitrary-substitution). Each
-/// property's own grammar isn't checked yet: that comes with value parsing.
+/// trigger explicit defaulting). Any other value holding an arbitrary
+/// substitution function is assumed valid (css-values-5 #resolve-property)
+/// until it is replaced.
 pub fn classify(name: &str, values: Values<'_, '_>) -> Option<Classified> {
     let target = target(name)?;
     let mut vs = values;
@@ -743,26 +716,32 @@ pub fn classify(name: &str, values: Values<'_, '_>) -> Option<Classified> {
         return Some(Classified {
             target,
             keyword: Some(k),
+            references: false,
         });
     }
-    let value = Some(Classified {
+    let checked = crate::substitution::syntax::check(values);
+    let valid = if target == Target::Custom || checked.references {
+        checked.valid
+    } else {
+        matches_grammar(target, values)
+    };
+    valid.then_some(Classified {
         target,
         keyword: None,
-    });
-    if target == Target::Custom || has_substitution(values) {
-        return value;
-    }
-    if target == Target::All || values.is_empty() {
-        return None;
-    }
-    let mut all_values = values;
-    let combined = all_values
-        .any(|v| matches!(v.kind(), Kind::Token(Token::Ident(id)) if Keyword::parse(id).is_some()));
-    if combined || !crate::values::value_matches(target, values) {
-        None
-    } else {
-        value
-    }
+        references: checked.references,
+    })
+}
+
+/// Whether a value that isn't one CSS-wide keyword and holds nothing to
+/// substitute is valid for `target`, which isn't a custom property.
+pub(crate) fn matches_grammar(target: Target, values: Values<'_, '_>) -> bool {
+    let mut all = values;
+    target != Target::All
+        && !values.is_empty()
+        && !all.any(
+            |v| matches!(v.kind(), Kind::Token(Token::Ident(id)) if Keyword::parse(id).is_some()),
+        )
+        && crate::values::value_matches(target, values)
 }
 
 /// The parser's validity checks for style sheets and style attributes

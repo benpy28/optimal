@@ -31,13 +31,13 @@ exclude_re = [
     # css parser, TokenList::push_run: `end` is below UNCLOSED (asserted just
     # above), so its top bit is clear and `^` sets it exactly as `|` does.
     # Equivalent. Line-pinned.
-    "css/src/parser\\.rs:99:39: replace \\| with \\^ in TokenList<'a>::push_run",
+    "css/src/parser\\.rs:100:39: replace \\| with \\^ in TokenList<'a>::push_run",
     # css parser, has_curly_block_and_more: the value it checks has no
     # whitespace at either end (5.5.6 steps 4 and 7 removed it), so any
     # whitespace in it sits between two other values and `other` is set by
     # them anyway; counting whitespace as "other" (the mutant) changes no
     # result. Equivalent. Line-pinned.
-    "css/src/parser\\.rs:628:17: delete match arm Token::Whitespace in Parser<'p, 'a, V>::has_curly_block_and_more",
+    "css/src/parser\\.rs:662:17: delete match arm Token::Whitespace in Parser<'p, 'a, V>::has_curly_block_and_more",
     # selectors matching, Matcher::complex: looking a search up in the cache
     # for every frame (the mutant), not only the cached ones, finds nothing
     # more: only descendant and subsequent-sibling searches outside :has()
@@ -83,4 +83,9 @@ exclude_re = [
     # does. Equivalent. Line-pinned.
     "style/src/values/parse\\.rs:350:80: replace \\| with \\^ in Parser<'_, 't, 'a>::extract",
     "style/src/values/parse\\.rs:371:75: replace \\| with \\^ in Parser<'_, 't, 'a>::extract",
+    # style var(), the name: one with nothing to substitute that isn't a
+    # single identifier is no name. Going through substitution anyway gives
+    # the same text back, which isn't a single identifier either, so there is
+    # no name again. Equivalent, only slower.
+    "style/src/substitution/replace\\.rs:.*: replace match guard .* with true in Resolver<'r, 'n>::replace_var",
 ]

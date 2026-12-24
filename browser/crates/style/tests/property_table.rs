@@ -276,7 +276,8 @@ fn targets_and_expansion() {
     assert_eq!(target("font-stretch"), target("font-width"));
     assert_eq!(target("all"), Some(Target::All));
     assert_eq!(target("--x"), Some(Target::Custom));
-    assert_eq!(target("--"), Some(Target::Custom));
+    // css-variables-2 #defining-variables: `--` alone is reserved.
+    assert_eq!(target("--"), None);
     assert_eq!(target("nope"), None);
     assert_eq!(target("-webkit-box"), None);
     assert_eq!(target("-"), None);
