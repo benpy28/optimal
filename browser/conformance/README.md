@@ -165,3 +165,145 @@ finish in 5 minutes. `:has()` over a deep chain is still pinned at
 quadratic: it has no cache yet. `:lang()` checks that
 tags and ranges are well-formed (RFC 5646) but not yet that they are valid
 or canonical, which needs the IANA subtag registry.
+
+## Cascade
+
+| Suite | Pinned commit | Passed | Notes |
+|---|---|---|---|
+| web-platform-tests `css/css-cascade/layer-basic.html`, `layer-important.html` | 6852422 | 43 / 43 | each case's `style` read from the script's `testCases` array; both `target` elements must cascade `color` to `green` |
+| web-platform-tests `css/css-cascade/layer-vs-inline-style.html` | 6852422 | 4 / 4 | the case's sheet and inline style; `#target`'s `background-color` must be `#reference`'s (`green`) |
+| web-platform-tests `css/css-cascade/layer-rule-invalid-name.html` | 6852422 | 4 / 4 | each `<style>`'s rule count |
+| web-platform-tests `css/css-cascade/parsing/layer.html` | 6852422 | 11 / 11 | `test_valid_rule` / `test_invalid_rule`: a valid `@layer` declares a layer |
+| web-platform-tests `css/css-cascade/parsing/layer-import-parsing.html` | 6852422 | 13 / 13 | a valid layered `@import` declares its layer; with an invalid `layer()` it stays a valid import (the `@import` after it still counts) |
+| web-platform-tests static pages in `css/css-cascade` and `css/css-nesting` | 6852422 | 49 / 49 | the page's `<style>` elements and markup (parsed by `optimal-html`), and each `getComputedStyle` assert written out as (element, property, value) in `crates/style/tests/wpt.rs`: `layers-basic`, `important-vs-inline-001` (first assert), `nesting-layer`, `top-level-parent-pseudo-specificity`, `implicit-nesting-ident`, `nested-error-recovery`, `nested-declarations-matching`, `revert-rule-basic`, `revert-rule-important`, `revert-rule-layer`, `revert-rule-custom-property`, `revert-rule-revert-layer`, `nesting-revert-rule` (`#test1` to `#test3`), `inherit-initial` |
+| web-platform-tests reftests of the defaulting keywords in `css/css-cascade` | 6852422 | 36 / 36 (20 pages) | each page "passes if there is a filled green square" (or names its condition, or matches a reference page); the specified values that make it so are written out in `crates/style/tests/wpt.rs` with the reasoning: `revert-layer-001` to `-003`, `-005` to `-007`, `-009`, `-012`, `revert-val-001`, `-002`, `unset-val-001`, `-002`, `initial-color-background-001`, `initial-background-color`, `all-prop-001`, `-002`, `all-prop-{inherit,initial,revert,unset}-color`. Pages whose result depends on the user agent sheet get its `display: block` rule for `div` and `p`, copied from the HTML standard's rendering section |
+| web-platform-tests `*crash*.html` in both directories | 6852422 | 14 / 14 | every page collected and cascaded without a panic |
+
+## Value grammars
+
+| Suite | Pinned commit | Passed | Notes |
+|---|---|---|---|
+| web-platform-tests `test_valid_value` / `test_invalid_value` calls in `css/css-values` and the `parsing` directory of each module the property table cites | 6852422 | 3,120 / 3,334 (214 listed) | `crates/style/tests/wpt_values.rs`: every call whose property and value are string literals, for properties in the table (824 calls for other properties and 264 non-literal calls are counted, not run; `*.tentative.*` pages skipped). Only validity is checked: whether the declaration is kept. Serialization of the valid cases is a later step's |
+
+The 214 listed cases are in `conformance/wpt-values-expected.json`, each
+with its reason; the harness fails when a listed case passes. 196 are
+later spec levels the table doesn't follow yet: css-color-5 (81),
+css-sizing-4 (24), css-fonts-5 (18), css-images-4 `image()` and
+`cross-fade()` (16), css-transforms-2 (16), container query units (8),
+css-backgrounds-4 (6), css-logical-1 (4), css-overflow-4 (3), plus 18
+values holding a substitution function whose own arguments are invalid
+(checked in the `var()` step). The other 18 are errata, where the test
+disagrees with the spec text at 7027ab6:
+
+- css-align-3 gives `align-items` and `justify-items`
+  `<overflow-position>? <self-position>`, which `normal` is not part of, so
+  `safe normal` is invalid (8);
+- css-align-3 defines `<baseline-position> = [ first | last ]? &&
+  baseline`, so `baseline last` is valid (5);
+- css-fonts-4 puts no parse-time limit on the `font-language-override`
+  string (4);
+- css-content-3 replaced `quotes: match-parent` with the placeholder
+  `bikeshed-this` (issue 5478), left out until it is named (2, see
+  `property::GRAMMAR_DEVIATIONS`);
+- css-counter-styles-3 `symbols()` allows `<image>` symbols (1).
+
+The grammars are checked against the spec text
+(`crates/style/tests/value_grammars.rs`): every production and property
+grammar as written in its spec's definition, every unit and its canonical
+factor, the 148 named colors and the system colors. Where the spec states
+a rule in prose (a unitless zero in `flex`, generic names in
+`font-family`, four-character tags, the `circle`/`ellipse` sizes of
+`radial-gradient()`), the table holds an equivalent grammar and the
+sentence it stands for, and the test finds that sentence in the spec.
+Three property grammars deviate on purpose, each with its reason
+(`property::GRAMMAR_DEVIATIONS`).
+
+The matcher is checked against a literal reading of css-values-4 2
+(`crates/style/tests/values_matcher_reference.rs`): on random grammars of
+every combinator and multiplier, with grammar commas and functions, the
+reference writes out every sentence the grammar describes and drops
+grammar commas by the three conditions of "Commas", and the two must agree
+on random values and on sentences of the grammar. This found one bug,
+fixed: a `#` list that could start with an empty repetition didn't try the
+separator after it. Hand-worked cases (`values_hand_worked.rs`) cover the
+calc() white space and type rules, percentage contexts, each math
+function, ranges, unitless zero, the comma rule, colors and the
+reorderable combinators. Matching time grows linearly with the value on
+long and nested hostile values for every property (`scaling.rs`,
+`CSS_SCALING=1`).
+
+There are no computed values yet, so a value is checked as the specified
+value's text (a declaration's value as written, or the property table's
+initial value), and an expected `rgb(0, 128, 0)` is the computed value of
+the keyword `green` (likewise red, yellow, black, and `rgba(0, 0, 0, 0)`
+for `transparent`).
+
+The property table (`crates/style/src/property.rs`, 154 longhands, 29
+shorthands, 2 legacy aliases) is checked against the property definition
+tables of the specs it cites, at csswg-drafts 7027ab6
+(`crates/style/tests/property_table.rs`): every longhand's initial value
+and inherited flag, every shorthand's definition and longhands.
+
+No errata. Two bugs were found by these files and fixed: a `@layer`
+statement inside a style rule is invalid (only at-rules that hold style
+rules nest; `nesting-layer.html`), and an `@import` whose `layer()` holds
+no valid name is still a valid import, with that `layer()` read as a
+condition (`layer-import-parsing.html`).
+
+Waiting, with the reason (the rest of both directories):
+
+- **script**: CSSOM edits and serialization (`layer-cssom-*`,
+  `layer-rules-cssom`, `layer-replaceSync-*`, `layer-stylesheet-*`,
+  `layer-statement-before-import`, `cssom`, `set-selector-text`,
+  `nested-declarations-cssom*`, `serialize-group-rules-with-decls`,
+  `css-nesting/parsing`, `idlharness`), and the tests that change the page
+  and check again (`*invalidation*`, `duplicate-stylesheets`,
+  `import-removal`, the later asserts of `important-vs-inline-*` and of
+  `nested-declarations-matching`);
+- **`@import` loading**: `layer-import`, `import-*`;
+- **conditional rules** (`@media`, `@supports`, `@container`):
+  `layer-media-*`, `conditional-*`, `supports-*`, `nested-media-in-layer`,
+  `mixed-declarations-rules`, `#test1` of `nested-error-recovery` and the
+  `@media` cases of `nested-declarations-matching`;
+- **`@scope`**: `at-scope-*`, `scope-*`, the `@scope` cases of
+  `nested-declarations-matching`;
+- **defaulting keywords, needing something else first**: script
+  (`revert-val-004` after its class change, `-011`, `all-prop-revert-noop`,
+  `all-prop-revert-layer-noop`, `all-prop-revert-layer` (every property of
+  a browser), `unset-value-storage`, `inline-style-*`), animations and
+  transitions (`revert-layer-008`, `-010`, `-011`, `revert-val-003`, `-006`,
+  `-007`), a user agent sheet with `h1` margins (`revert-val-005`, which
+  also needs logical properties), shadow trees (`revert-layer-004`, `-013`,
+  `-014`, `-015`, `revert-rule-shadow`), `@scope` (`#test4` of
+  `nesting-revert-rule`), `:visited` (`all-prop-*-visited`), XML
+  documents (`all-prop-initial-xml`);
+- **`revert-rule-cycle.tentative.html`** (tentative): it expects a cycle
+  between `revert-rule !important` and `revert-layer` to give `unset`.
+  The spec text rolls back "as if" the reverted declarations were absent;
+  reading that as cumulative, as the other `revert-rule` tests need (a
+  chain of `revert-rule` works), there is no cycle and the result is the
+  lower layer's value (`red` there). Recorded here, not as an erratum,
+  until the test leaves tentative status;
+- **shadow trees**: `layer-slotted-rule`, `layer-order-invalidation-shadow-dom`,
+  `host-nesting-*`;
+- **pseudo-element styles**: the `::after` case of
+  `nested-declarations-matching`;
+- **other at-rules** (`@font-face`, `@keyframes`, `@counter-style`,
+  `@property` in layers): `layer-*-override`;
+- **rendering**: the reftests.
+
+`crates/style/tests/common/reference.rs` is a literal model written
+separately: placement of `@import` and `@namespace` checked against the
+list of every earlier valid rule, layers kept as full names and ordered by
+comparing them segment by segment, nested selectors made absolute as text
+(`& ` written in front) and parsed again, every declaration tried on every
+element with a fresh matcher, and a sort that follows css-cascade-5 6.1
+criterion by criterion. Random sheets (nesting, named, nested, anonymous
+and invalid layers, layer statements, `@namespace` and `@import` in and
+out of place, dropped at-rules, invalid selectors, `!important`, three
+origins) on random trees with style attributes, in and out of quirks mode,
+must give every element the same declarations in the same order (100,000
+cases passed locally). `crates/style/tests/scaling.rs` (with
+`CSS_SCALING=1`) times 14 hostile shapes (many rules, long selector lists,
+many classes, deep and wide trees, many layers, deep layers, deep nesting
+with many rules, long style attributes), which must grow linearly.

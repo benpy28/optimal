@@ -415,8 +415,11 @@ jobs:
   iommu-tests:
     # optimal-iommu: hand-worked machines and register values, and random
     # bridge trees against a reference model that walks up from each device
-    # (50,000 cases per property); then mutation tests: every mutant must
-    # make a test fail or hang.
+    # (50,000 cases per property), and the table, command and fault formats
+    # against fields cut out by the specifications' bit numbers; then
+    # mutation tests: every mutant must make a test fail or hang.
+    # Equivalent mutants are excluded, each with its reason, in
+    # crates/iommu/.cargo/mutants.toml.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:

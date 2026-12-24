@@ -4,9 +4,9 @@
 use optimal_acpi::dmar::Units;
 use optimal_acpi::ivrs::Ivrs;
 use optimal_iommu::cover::By;
-use optimal_iommu::vtd;
+use optimal_iommu::{amdvi, vtd};
 
-use super::{Kind, State, get};
+use super::{BLOCKING, Kind, Live, State, get, poll_faults};
 use crate::ktest;
 
 ktest!(iommu_matches_the_tables, {
@@ -54,9 +54,10 @@ ktest!(iommu_covers_every_function_and_io_apic, {
     assert_eq!(i.ioapics, (1, 1));
 });
 
-// Reading the registers again gives what boot saw, and the unit is as the
-// firmware left it: off, because nothing has turned it on yet.
+// Reading the registers again gives what boot saw. The firmware left the
+// units off (unless the test had them left on, `super::dirt`); the kernel has turned them on since.
 ktest!(iommu_registers_read_back, {
+    let left = crate::boot::arg(crate::bootinfo::get().cmdline(), "iommudirt").is_some();
     for u in &get().units {
         let (r, state) = u.state.as_ref().unwrap();
         match state {
@@ -68,9 +69,50 @@ ktest!(iommu_registers_read_back, {
                 assert_eq!(*caps, again);
                 assert!(caps.levels3 || caps.levels4 || caps.levels5);
                 assert!(caps.queued_invalidation);
-                assert!(!status.translation && !status.interrupt_remapping);
+                assert_eq!(
+                    (status.translation, status.interrupt_remapping),
+                    (left, false)
+                );
+                let now = vtd::Status::decode(r.read32(vtd::GLOBAL_STATUS));
+                assert!(now.translation && now.queued_invalidation);
+                assert!(!now.interrupt_remapping);
             }
-            State::AmdVi { control, .. } => assert!(!control.enabled),
+            State::AmdVi { control, .. } => {
+                assert_eq!(control.enabled, left);
+                let now = amdvi::Control::decode(r.read64(amdvi::CONTROL));
+                assert!(now.enabled);
+                let s = amdvi::Status::decode(r.read64(amdvi::STATUS));
+                assert!(s.commands_running && s.event_log_running && !s.overflow);
+            }
         }
+    }
+});
+
+// QEMU's AMD unit records nothing it blocks, so the log is filled by hand:
+// more events than it has slots, across its end, and over a restart as
+// after an overflow.
+ktest!(iommu_amd_event_log_is_read, {
+    let i = get();
+    if i.kind != Kind::AmdVi {
+        return;
+    }
+    let unit = BLOCKING.get().unwrap().units[0].as_ref().unwrap();
+    for n in 0..300u64 {
+        poll_faults();
+        let before = {
+            let mut u = unit.lock();
+            let Live::Amd(live) = &mut u.live else {
+                panic!("not an AMD unit");
+            };
+            // IO_PAGE_FAULT (2), RW (bit 53) for odd n, from 00:1f.2.
+            let first = 2 << 60 | (n & 1) << 53 | 0xFA;
+            live.forge([first, n << 12], n == 100);
+            u.faults
+        };
+        poll_faults();
+        let u = unit.lock();
+        assert_eq!(u.faults, before + 1);
+        assert_eq!(u.last.unwrap().dma(), Some((0xFA, n << 12, n & 1 == 1)));
+        assert_eq!(u.overflows, 0);
     }
 });
