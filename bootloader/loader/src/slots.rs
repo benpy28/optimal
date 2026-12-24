@@ -85,29 +85,26 @@ impl Chosen {
         }
     }
 
-    /// The other places whose config counts towards the floor when no TPM
-    /// counter or floor variable gives it: the other slot if this boot
-    /// could boot it, and the recovery copies.
-    pub fn elsewhere(&self) -> Vec<Place> {
+    /// Every place this boot could boot from: the slots that can boot now,
+    /// then the recovery copies. Empty on a single-config volume.
+    pub fn places(&self) -> Vec<Place> {
         let mut out = Vec::new();
         let Some(d) = &self.decided else {
             return out;
         };
         for s in [Slot::A, Slot::B] {
-            if d.target != Target::Slot(s) && bootstate::countable(&d.state, s, d.why.is_some()) {
+            if bootstate::countable(&d.state, s, d.why.is_some()) {
                 out.push(Place::Slot(s));
             }
         }
-        if d.target != Target::Recovery {
-            out.extend([Place::Recovery(0), Place::Recovery(1)]);
-        }
+        out.extend([Place::Recovery(0), Place::Recovery(1)]);
         out
     }
 
-    /// Boots `to` instead (its config is newer, so this choice is below the
-    /// floor), writing the state first if `to` is on trial. None if that
-    /// write fails: `to` cannot boot.
-    pub fn redirect(&self, to: Place) -> Option<Chosen> {
+    /// Boots `to` instead, writing the state first if `to` is on trial.
+    /// None if that write fails: `to` cannot boot. `why` is `Newer` or
+    /// `Unusable` (`bootstate::redirect` has what each does to the tries).
+    pub fn redirect(&self, to: Place, why: Why) -> Option<Chosen> {
         let d = self.decided.as_ref()?;
         let stored = d.written.unwrap_or(d.state);
         let next = if d.written.is_some() {
@@ -118,12 +115,13 @@ impl Chosen {
         let (state, target, written) = match to {
             Place::Recovery(_) => (stored, Target::Recovery, None),
             Place::Slot(s) => {
-                let (from, write) = bootstate::redirect(&d.state, stored.version, s)?;
+                let old = if why == Why::Newer { &d.state } else { &stored };
+                let (from, write) = bootstate::redirect(old, stored.version, s)?;
                 if let Some(w) = &write
                     && !write_var(next, &w.encode())
                 {
                     println!(
-                        "Slot: WARNING: the loader state could not be written; not booting the newer slot {} on trial",
+                        "Slot: WARNING: the loader state could not be written; not booting slot {} on trial",
                         s.name()
                     );
                     return None;
@@ -131,11 +129,11 @@ impl Chosen {
                 (from, Target::Slot(s), write)
             }
         };
-        report(&state, target, Some((Why::Newer, written)));
+        report(&state, target, Some((why, written)));
         Some(Chosen::new(Decided {
             state,
             target,
-            why: Some(Why::Newer),
+            why: Some(why),
             written,
             next,
         }))
@@ -294,6 +292,7 @@ fn report(old: &State, t: Target, how: Option<(Why, Option<State>)>) {
         Some(Why::BothFailed) => "both slots are bad or out of tries",
         Some(Why::VersionExhausted) => "the state version is exhausted",
         Some(Why::Newer) => "newer than the first choice, which is below the floor",
+        Some(Why::Unusable) => "the first choice could not boot",
     };
     match t {
         Target::Slot(s) => println!(

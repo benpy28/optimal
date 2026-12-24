@@ -255,6 +255,9 @@ pub enum Why {
     /// The first choice was below the floor set by a newer image
     /// (`redirect`), which booted instead.
     Newer,
+    /// The first choice could not boot: its config or files are damaged, or
+    /// it is below the floor.
+    Unusable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,12 +345,14 @@ pub fn countable(s: &State, slot: Slot, can_write: bool) -> bool {
     s.usable(slot) && (s.good[i] || can_write)
 }
 
-/// Booting `to` in place of this boot's first choice, which was below the
-/// floor. `old` is the state read at the start of the boot and
-/// `stored_version` the version now in the variables (one more than `old`'s
-/// if the first choice used a try). Returns the state to boot from and what
-/// to write first: the first choice did not boot, so it gets its try back,
-/// and `to` uses one if it is on trial. None if `to` cannot boot.
+/// Booting `to` in place of this boot's first choice. `old` is the state
+/// whose tries to go on from and `stored_version` the version now in the
+/// variables. For a first choice that a newer image overrules, `old` is the
+/// state read at the start of the boot, so the first choice gets its try
+/// back; for one that could not boot it is the state now stored, so the try
+/// stays used and a damaged slot on trial runs out of them. Returns the
+/// state to boot from and what to write first: `to` uses a try if it is on
+/// trial. None if `to` cannot boot.
 pub fn redirect(old: &State, stored_version: u64, to: Slot) -> Option<(State, Option<State>)> {
     let from = State {
         version: stored_version,
@@ -381,6 +386,7 @@ pub fn booted(
         Some(Why::BothFailed) => lp::BOOT_REASON_BOTH_FAILED,
         Some(Why::VersionExhausted) => lp::BOOT_REASON_VERSION_EXHAUSTED,
         Some(Why::Newer) => lp::BOOT_REASON_NEWER,
+        Some(Why::Unusable) => lp::BOOT_REASON_UNUSABLE,
     };
     let (slot, tries_left) = match target {
         Target::Slot(s) => (

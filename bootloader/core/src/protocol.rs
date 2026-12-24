@@ -223,6 +223,9 @@ pub const BOOT_REASON_WRITE_FAILED: u64 = 7;
 /// newest image that can boot sets when there is no TPM counter or floor
 /// variable: that newest image booted instead.
 pub const BOOT_REASON_NEWER: u64 = 8;
+/// The image chosen first could not boot: its config or a file it names is
+/// missing or damaged, or it is below the floor. Another image booted.
+pub const BOOT_REASON_UNUSABLE: u64 = 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

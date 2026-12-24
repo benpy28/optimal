@@ -1758,6 +1758,7 @@ fn boot_slot(t: &mut T, c: &Ctx) {
         lp::BOOT_REASON_VERSION_EXHAUSTED => "version-exhausted",
         lp::BOOT_REASON_WRITE_FAILED => "write-failed",
         lp::BOOT_REASON_NEWER => "newer",
+        lp::BOOT_REASON_UNUSABLE => "unusable",
         _ => "?",
     };
     println!(

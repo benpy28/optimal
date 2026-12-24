@@ -41,13 +41,29 @@
 #   newer-variable B at SVN 4, with a floor variable at 3: the variable is
 #                  the floor and A boots
 #
+# An image that cannot boot gives way to the next one that can. A is active
+# and good, B good, unless said:
+#   bad-config     A's config does not match its signature: B boots, and the
+#                  state is left as it was
+#   bad-kernel     A's kernel does not match its hash, B on trial: B boots
+#                  and uses one try
+#   bad-trial      A on trial with a damaged kernel: its try stays used
+#   bad-slots      both kernels damaged: recovery-2
+#   bad-recovery   both slots marked bad, recovery-2's kernel damaged:
+#                  recovery-1
+#   below-floor    floor variable at 3 and A at SVN 2: B boots, before the
+#                  recovery copy at SVN 5
+#   bad-all        every kernel damaged: the loader stops, naming A's
+#   bad-measured   bad-config with a TPM: PCR 8 and 9 hold B alone, equal to
+#                  a replay on the host
+#
 # Then the mutants: one-line breaks the cases must catch.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
 CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 VARS_TEMPLATE=${OVMF_VARS_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.fd}
-ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new newer-slot newer-spent newer-torn newer-recovery newer-both newer-refused newer-variable"
+ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new newer-slot newer-spent newer-torn newer-recovery newer-both newer-refused newer-variable bad-config bad-kernel bad-trial bad-slots bad-recovery below-floor bad-all bad-measured"
 cases="${*:-$ALL mutants}"
 SIGN=target/release/optimal-boot-sign
 ST="python3 -I scripts/bootstate.py"
@@ -56,6 +72,7 @@ mkdir -p "$D"
 # $D holds the shared image and the logs; $W what one case changes, so cases
 # can run side by side.
 W=$D
+QEMU_MORE=()
 JOBS=$(nproc)
 slot_free() { while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done; }
 
@@ -67,11 +84,26 @@ QUIRK_EFI=$PWD/target/x86_64-unknown-uefi/release/optimal-boot-quirk.efi
 # put_config <esp> <directory name> <svn> <kernel sha512>: a signed config.
 put_config() {
     local conf="$W/$2.conf"
-    printf 'optimal-boot-config 2\nsvn %s\ntimeout 0\nentry optimal\n  title %s\n  kernel /EFI/optimal/%s/optimal-kernel sha512:%s\n  cmdline %s\n' \
-        "$3" "$2" "$2" "$4" "$OB_EXPECT_CMDLINE" > "$conf"
+    printf 'optimal-boot-config 2\nsvn %s\ntimeout 0\n%sentry optimal\n  title %s\n  kernel /EFI/optimal/%s/optimal-kernel sha512:%s\n  cmdline %s\n' \
+        "$3" "${REPORT_PCRS:+report-pcrs on$'\n'}" "$2" "$2" "$4" "$OB_EXPECT_CMDLINE" > "$conf"
     "$SIGN" sign "$OUT/keys/config.secret" "$conf"
     mcopy -o -i "$1" "$conf" "::EFI/optimal/$2/optimal-boot.conf"
     mcopy -o -i "$1" "$conf.sig" "::EFI/optimal/$2/optimal-boot.conf.sig"
+}
+# replay <config> <kernel>: PCR 8 and PCR 9 after booting them.
+replay() {
+    python3 -I - "$1" "$2" "$OUT/keys/config.pub" "$(sed -n 's/^loader //p' svn.txt)" "$OB_EXPECT_CMDLINE" <<'PY'
+import hashlib, sys
+conf, kernel, pub, lsvn, cmdline = sys.argv[1:]
+key = next(l.strip() for l in open(pub) if l.strip() and not l.startswith('#'))
+kid = hashlib.sha256(bytes.fromhex(key)).hexdigest()
+def ext(pcr, data):
+    return hashlib.sha256(pcr + hashlib.sha256(data).digest()).digest()
+p8 = ext(bytes(32), f"optimal-boot svn loader={lsvn} config-key={kid}".encode())
+p8 = ext(p8, open(conf, 'rb').read())
+p8 = ext(p8, f"optimal-boot entry optimal cmdline {cmdline}".encode())
+print(p8.hex(), ext(bytes(32), open(kernel, 'rb').read()).hex())
+PY
 }
 # newer <directory name> <svn>: this case's image has it at another SVN.
 newer() { put_config "$W/case.img@@1M" "$1" "$2" "$("$SIGN" hash "$OUT/conformance-slots")"; }
@@ -97,13 +129,22 @@ build_image() {
     done
 }
 
+# damage <directory name> <svn>: its config names a kernel hash that does
+# not match.
+damage() { put_config "$W/case.img@@1M" "$1" "$2" "$(printf '%0128d' 0)"; }
+# tear <directory name>: its config no longer matches its signature.
+tear() {
+    sed "s/title $1/title torn/" "$D/$1.conf" > "$W/torn.conf"
+    mcopy -o -i "$W/case.img@@1M" "$W/torn.conf" "::EFI/optimal/$1/optimal-boot.conf"
+}
+
 # boot <name>: one boot with the current $W/vars.fd; prints the Slot line.
 boot() {
     local log="$D/$1.log"
     scripts/run-qemu.sh "$log" 180 -machine q35 -m 512M \
         -drive if=pflash,format=raw,unit=0,readonly=on,file="$CODE" \
         -drive if=pflash,format=raw,unit=1,file="$W/vars.fd" \
-        -drive format=raw,file="$W/case.img"
+        -drive format=raw,file="$W/case.img" "${QEMU_MORE[@]}"
     if ! grep -aq "OPTIMAL-CONFORMANCE: PASS" "$log"; then
         echo "  boot $1 did not pass:"; grep -a "^Slot\|^Config\|FATAL\|^FAIL" "$log" | head -5
         return 1
@@ -176,8 +217,7 @@ one() {
                 && grep -aq "^SVN: loader [0-9]*, config 3, floor 3 " "$D/both-failed.log" \
                 && state_is "OptimalBootState1 4 A 3 3 gb gb|OptimalBootState2 missing" ;;
         recovery-torn)
-            sed 's/title recovery-2/title recovery-X/' "$D/recovery-2.conf" > "$W/torn.conf"
-            mcopy -o -i "$W/case.img@@1M" "$W/torn.conf" ::EFI/optimal/recovery-2/optimal-boot.conf
+            tear recovery-2
             set_state 1 4 A 0 0 - - && boot recovery-torn \
                 && expect recovery-torn "recovery (both slots are bad or out of tries)" recovery-1 \
                 "recovery-1 reason both-failed state version 4 tries left 0" \
@@ -243,6 +283,59 @@ one() {
                 "A reason good state version 9 tries left 3" \
                 && floor_is newer-variable 3 3 "the floor variable" \
                 && state_is "OptimalBootState1 9 A 3 3 g -|OptimalBootState2 missing" ;;
+        bad-config)
+            tear slot-a; set_state 1 9 A 3 3 g g && boot bad-config \
+                && expect bad-config "B (the first choice could not boot; tries left A 3 B 3; state version 9)" slot-b \
+                "B reason unusable state version 9 tries left 3" \
+                && grep -aqF "Image: WARNING: /EFI/optimal/slot-a/optimal-boot.conf: config signature is invalid" "$D/bad-config.log" \
+                && state_is "OptimalBootState1 9 A 3 3 g g|OptimalBootState2 missing" ;;
+        bad-kernel)
+            damage slot-a 3; set_state 1 9 A 3 3 g - && boot bad-kernel \
+                && expect bad-kernel "B (the first choice could not boot; tries left A 3 B 2; state version 10)" slot-b \
+                "B reason unusable state version 10 tries left 2" \
+                && grep -aqF "Image: WARNING: /EFI/optimal/slot-a/optimal-kernel: SHA-512 does not match" "$D/bad-kernel.log" \
+                && state_is "OptimalBootState1 9 A 3 3 g -|OptimalBootState2 10 B 3 2 g -" ;;
+        bad-trial)
+            damage slot-a 3; set_state 1 9 A 3 3 - g && boot bad-trial \
+                && expect bad-trial "B (the first choice could not boot; tries left A 2 B 3; state version 10)" slot-b \
+                "B reason unusable state version 10 tries left 3" \
+                && state_is "OptimalBootState1 9 A 3 3 - g|OptimalBootState2 10 A 2 3 - g" ;;
+        bad-slots)
+            damage slot-a 3; damage slot-b 3; set_state 1 9 A 3 3 g g && boot bad-slots \
+                && expect bad-slots "recovery (the first choice could not boot)" recovery-2 \
+                "recovery-2 reason unusable state version 9 tries left 0" \
+                && state_is "OptimalBootState1 9 A 3 3 g g|OptimalBootState2 missing" ;;
+        bad-recovery)
+            damage recovery-2 3; set_state 1 4 A 3 3 gb gb && boot bad-recovery \
+                && expect bad-recovery "recovery (the first choice could not boot)" recovery-1 \
+                "recovery-1 reason unusable state version 4 tries left 0" \
+                && floor_is bad-recovery 2 2 "the newest config present" ;;
+        below-floor)
+            newer slot-a 2; newer recovery-2 5; set_state 1 9 A 3 3 g g && $ST floor "$W/vars.fd" "$W/vars.fd" 3 \
+                && boot below-floor && expect below-floor "B (the first choice could not boot;" slot-b \
+                "B reason unusable state version 9 tries left 3" \
+                && grep -aqF "Image: WARNING: /EFI/optimal/slot-a/optimal-boot.conf: config SVN 2 is below the floor 3 (the floor variable)" "$D/below-floor.log" \
+                && floor_is below-floor 3 3 "the floor variable" ;;
+        bad-all)
+            damage slot-a 3; damage slot-b 3; damage recovery-1 2; damage recovery-2 3
+            set_state 1 9 A 3 3 g g && ! boot bad-all >/dev/null \
+                && grep -aqF "OPTIMAL-BOOT: FATAL: /EFI/optimal/slot-a/optimal-kernel: SHA-512 does not match" "$D/bad-all.log" \
+                && ! grep -aq "OPTIMAL-CONFORMANCE" "$D/bad-all.log" ;;
+        bad-measured)
+            tear slot-a; REPORT_PCRS=1 newer slot-b 3; set_state 1 9 A 3 3 g g || return 1
+            local tpm pid ok=0 want got
+            tpm=$(mktemp -d)
+            swtpm socket --tpmstate dir="$tpm" --ctrl type=unixio,path="$tpm/sock" --tpm2 &
+            pid=$!
+            sleep 1
+            QEMU_MORE=(-chardev socket,id=chrtpm,path="$tpm/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0)
+            boot bad-measured && expect bad-measured "B (the first choice could not boot;" slot-b \
+                "B reason unusable state version 9 tries left 3" && ok=1
+            kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -rf "$tpm"
+            want=$(replay "$W/slot-b.conf" "$OUT/conformance-slots")
+            got=$(grep -a "^OPTIMAL-BOOT: PCR[89] sha256 " "$D/bad-measured.log" | awk '{print $4}' | tr '\n' ' ')
+            [ "$got" = "$want " ] || { echo "  PCR 8 and 9: $got"; echo "  replay:      $want"; ok=0; }
+            [ $ok = 1 ] ;;
         *) echo "unknown case $1"; return 2 ;;
     esac
 }
@@ -281,10 +374,14 @@ if [[ " $cases " == *" mutants "* ]]; then
       "newer-not-counted#loader/src/boot.rs#s/if svn::counts_configs\(authority\)/if false/#newer-slot"
       "newer-always#loader/src/boot.rs#s/if svn::counts_configs\(authority\)/if true/#newer-variable"
       "newer-unverified#loader/src/boot.rs#s/\.filter\(\|\(_, p\)\| p\.files_match\(vol\)\)//#newer-torn"
-      "newer-spent-counted#$L#s/ && bootstate::countable\(&d\.state, s, d\.why\.is_some\(\)\)//;s/bootstate::redirect\(&d\.state, stored\.version, s\)\?/(State { active: s, ..stored }, None::<State>)/#newer-spent"
+      "newer-spent-counted#$L#s/if bootstate::countable\(&d\.state, s, d\.why\.is_some\(\)\)/if true/;s/bootstate::redirect\(old, stored\.version, s\)\?/(State { active: s, ..stored }, None::<State>)/#newer-spent"
       "newer-same-var#$L#s/d\.next\.other\(\)/d.next/#newer-both"
       "newer-write-ignored#$L#s/&& !write_var\(next, &w\.encode\(\)\)/&& !write_var(next, &w.encode()) \&\& false/#newer-refused"
       "newer-no-recovery#$L#s/out\.extend\(\[Place::Recovery\(0\), Place::Recovery\(1\)\]\);//#newer-recovery"
+      "bad-try-returned#$L#s/if why == Why::Newer \{ &d\.state \} else \{ &stored \}/\&d.state/#bad-trial"
+      "bad-recovery-first#loader/src/boot.rs#s/slots_first && matches/false \&\& matches/#below-floor"
+      "bad-stops#loader/src/boot.rs#s/, authority, None, &failed\) else/, authority, Some(u64::MAX), \&failed) else/#bad-config"
+      "bad-floor-skipped#loader/src/boot.rs#s/if !svn::admits\(floor, cfg\.svn\)/if false/#below-floor"
       "first-wins#$C#s/\(Some\(a\), Some\(b\)\) if b\.version > a\.version => \(b, Var::First\),//#newer-second"
     )
     backup=$(mktemp -d)
