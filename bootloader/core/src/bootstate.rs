@@ -252,6 +252,9 @@ pub enum Why {
     /// The version counter is at its maximum, so no newer state can be
     /// written: handled as a failed write.
     VersionExhausted,
+    /// The first choice was below the floor set by a newer image
+    /// (`redirect`), which booted instead.
+    Newer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +330,36 @@ pub fn on_write_failed(s: &State) -> Target {
     Target::Recovery
 }
 
+/// Whether this boot could boot `slot`, so whether its config counts
+/// towards the floor when there is no TPM counter or floor variable
+/// (`svn::floor`). A slot that is bad or out of tries does not count: a
+/// security update that hangs must not lock out the slot it falls back to.
+/// Neither does a slot on trial when the state cannot be written, since its
+/// try could not be counted. The state is no weaker than the rest of that
+/// rule: whoever can forge it can also delete the newer config.
+pub fn countable(s: &State, slot: Slot, can_write: bool) -> bool {
+    let i = slot.index();
+    s.usable(slot) && (s.good[i] || can_write)
+}
+
+/// Booting `to` in place of this boot's first choice, which was below the
+/// floor. `old` is the state read at the start of the boot and
+/// `stored_version` the version now in the variables (one more than `old`'s
+/// if the first choice used a try). Returns the state to boot from and what
+/// to write first: the first choice did not boot, so it gets its try back,
+/// and `to` uses one if it is on trial. None if `to` cannot boot.
+pub fn redirect(old: &State, stored_version: u64, to: Slot) -> Option<(State, Option<State>)> {
+    let from = State {
+        version: stored_version,
+        active: to,
+        hibernate: None,
+        ..*old
+    };
+    let d = decide(&from);
+    (d.target == Target::Slot(to) && matches!(d.why, Why::Good | Why::Trial))
+        .then_some((from, d.write))
+}
+
 /// What the kernel is told about this boot (`protocol::BootSlot`): the
 /// target, why (None: the state write failed), the state now in the
 /// variables (`written`, or `old` when nothing was written) and, for
@@ -347,6 +380,7 @@ pub fn booted(
         Some(Why::Resume) => lp::BOOT_REASON_RESUME,
         Some(Why::BothFailed) => lp::BOOT_REASON_BOTH_FAILED,
         Some(Why::VersionExhausted) => lp::BOOT_REASON_VERSION_EXHAUSTED,
+        Some(Why::Newer) => lp::BOOT_REASON_NEWER,
     };
     let (slot, tries_left) = match target {
         Target::Slot(s) => (
@@ -818,6 +852,87 @@ mod tests {
         assert_eq!(d.why, Why::Fallback);
         let b = booted(&out, d.target, Some(d.why), d.write, 0);
         assert_eq!(b, bs(lp::BOOT_SLOT_A, lp::BOOT_REASON_FALLBACK, 8, 3));
+    }
+
+    #[test]
+    fn redirect_hand_worked() {
+        // A good, B staged and on trial at version 4, nothing written yet:
+        // B uses one of its 3 tries, version 5.
+        let old = State {
+            version: 4,
+            ..st(Slot::A, [3, 3], [true, false], [false, false])
+        };
+        assert!(countable(&old, Slot::B, true));
+        assert!(!countable(&old, Slot::B, false));
+        assert!(countable(&old, Slot::A, false));
+        let (from, write) = redirect(&old, 4, Slot::B).unwrap();
+        let w = write.unwrap();
+        assert_eq!((w.version, w.active, w.tries), (5, Slot::B, [3, 2]));
+        let b = booted(&from, Target::Slot(Slot::B), Some(Why::Newer), write, 0);
+        assert_eq!(
+            (b.slot, b.reason, b.state_version, b.tries_left),
+            (lp::BOOT_SLOT_B, lp::BOOT_REASON_NEWER, 5, 2)
+        );
+        // Both on trial, and A's try already written as version 5: version 6
+        // gives A its try back and takes one from B.
+        let both = State {
+            good: [false, false],
+            ..old
+        };
+        let w = redirect(&both, 5, Slot::B).unwrap().1.unwrap();
+        assert_eq!((w.version, w.tries), (6, [3, 2]));
+        // A pending hibernation image of the refused slot is given up.
+        let hib = State {
+            hibernate: Some(Slot::A),
+            ..old
+        };
+        let w = redirect(&hib, 4, Slot::B).unwrap().1.unwrap();
+        assert_eq!((w.active, w.hibernate), (Slot::B, None));
+        // A good target needs no write.
+        let good = State {
+            good: [true, true],
+            ..old
+        };
+        assert_eq!(redirect(&good, 4, Slot::B).unwrap().1, None);
+        // Bad, out of tries, or no version left: B cannot boot.
+        let bad = State {
+            bad: [false, true],
+            ..old
+        };
+        let spent = State {
+            tries: [3, 0],
+            ..old
+        };
+        for s in [bad, spent] {
+            assert!(!countable(&s, Slot::B, true));
+            assert_eq!(redirect(&s, 4, Slot::B), None);
+        }
+        assert_eq!(redirect(&old, u64::MAX, Slot::B), None);
+    }
+
+    /// `redirect` agrees with `countable`, never touches the flags, and
+    /// takes at most one try, only from the slot it boots.
+    #[test]
+    fn redirect_matches_countable() {
+        fuzzkit::run("bootstate-redirect", 0x4ed1, |r| {
+            let s = random_state(r);
+            let to = if r.below(2) == 0 { Slot::A } else { Slot::B };
+            let stored = s.version.saturating_add(r.below(2));
+            let got = redirect(&s, stored, to);
+            let can = countable(&s, to, stored != u64::MAX);
+            if stored != u64::MAX {
+                assert_eq!(got.is_some(), can, "{s:?}");
+            }
+            let Some((from, write)) = got else { return };
+            let now = write.unwrap_or(from);
+            let (i, o) = (to.index(), to.other().index());
+            assert_eq!((now.good, now.bad), (s.good, s.bad));
+            assert_eq!((now.active, now.hibernate), (to, None));
+            assert_eq!(now.tries[o], s.tries[o]);
+            assert_eq!(now.tries[i] + (!s.good[i]) as u8, s.tries[i]);
+            assert_eq!(write.is_some(), !s.good[i]);
+            assert!(write.is_none_or(|w| w.version == stored + 1));
+        });
     }
 
     /// Every decision gives a response the conformance kernel accepts:

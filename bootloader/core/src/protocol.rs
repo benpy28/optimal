@@ -219,6 +219,10 @@ pub const BOOT_REASON_BOTH_FAILED: u64 = 5;
 pub const BOOT_REASON_VERSION_EXHAUSTED: u64 = 6;
 /// The state could not be written: the last good slot, or recovery.
 pub const BOOT_REASON_WRITE_FAILED: u64 = 7;
+/// The image chosen first was below the anti-rollback floor, which the
+/// newest image that can boot sets when there is no TPM counter or floor
+/// variable: that newest image booted instead.
+pub const BOOT_REASON_NEWER: u64 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -752,7 +752,8 @@ announced, and every machine reseals to the next key at its next update.
   bootloader/DESIGN.md item 2), reported as tampering: the
   floor is then max(its built-in minimum, the highest SVN among the
   bootable configs on the ESP, a config counting only if its slot's kernel
-  and modules are present and match its hashes), so it is never above the
+  and modules are present and match its hashes and its slot is not marked
+  bad or out of tries), so it is never above the
   highest SVN that can boot unless the built-in minimum is; it boots the
   newest image at or above that floor, and it says the TPM was cleared and that no
   anti-phishing code can be shown. If nothing on the ESP reaches its

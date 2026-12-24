@@ -11,6 +11,7 @@ use crate::console::runtime_services;
 use crate::efi::{self, Guid, ucs2};
 use crate::fs::Volume;
 use crate::println;
+use alloc::vec::Vec;
 use optimal_boot_core::bootstate::{self, Decision, Slot, State, Target, Var, Why};
 use optimal_boot_core::protocol as lp;
 
@@ -44,16 +45,124 @@ pub struct Chosen {
     pub dirs: &'static [&'static str],
     /// For the console and the PCR 8 entry description.
     pub label: &'static str,
-    /// What the kernel is told, given the index in `dirs` of the config
-    /// that booted (only the recovery copies have more than one).
-    pub booted: fn(&Chosen, usize) -> lp::BootSlot,
-    decided: Option<(State, Target, Option<Why>, Option<State>)>,
+    /// None on a single-config volume.
+    decided: Option<Decided>,
 }
 
-fn booted(c: &Chosen, dir_index: usize) -> lp::BootSlot {
-    match c.decided {
-        None => lp::BootSlot::NONE,
-        Some((old, t, why, written)) => bootstate::booted(&old, t, why, written, dir_index),
+/// The slot decision behind a `Chosen`.
+#[derive(Clone, Copy)]
+struct Decided {
+    /// The state the decision was made from.
+    state: State,
+    target: Target,
+    /// None: the state could not be written.
+    why: Option<Why>,
+    written: Option<State>,
+    /// The variable the next state goes to.
+    next: Var,
+}
+
+impl Chosen {
+    fn new(d: Decided) -> Chosen {
+        let (dirs, label): (&'static [&'static str], _) = match d.target {
+            Target::Slot(Slot::A) => (&SLOT_A, "slot A"),
+            Target::Slot(Slot::B) => (&SLOT_B, "slot B"),
+            Target::Recovery => (&RECOVERY_DIRS, "recovery"),
+        };
+        Chosen {
+            dirs,
+            label,
+            decided: Some(d),
+        }
+    }
+
+    /// What the kernel is told, given the index in `dirs` of the config
+    /// that booted (only the recovery copies have more than one).
+    pub fn booted(&self, dir_index: usize) -> lp::BootSlot {
+        match &self.decided {
+            None => lp::BootSlot::NONE,
+            Some(d) => bootstate::booted(&d.state, d.target, d.why, d.written, dir_index),
+        }
+    }
+
+    /// The other places whose config counts towards the floor when no TPM
+    /// counter or floor variable gives it: the other slot if this boot
+    /// could boot it, and the recovery copies.
+    pub fn elsewhere(&self) -> Vec<Place> {
+        let mut out = Vec::new();
+        let Some(d) = &self.decided else {
+            return out;
+        };
+        for s in [Slot::A, Slot::B] {
+            if d.target != Target::Slot(s) && bootstate::countable(&d.state, s, d.why.is_some()) {
+                out.push(Place::Slot(s));
+            }
+        }
+        if d.target != Target::Recovery {
+            out.extend([Place::Recovery(0), Place::Recovery(1)]);
+        }
+        out
+    }
+
+    /// Boots `to` instead (its config is newer, so this choice is below the
+    /// floor), writing the state first if `to` is on trial. None if that
+    /// write fails: `to` cannot boot.
+    pub fn redirect(&self, to: Place) -> Option<Chosen> {
+        let d = self.decided.as_ref()?;
+        let stored = d.written.unwrap_or(d.state);
+        let next = if d.written.is_some() {
+            d.next.other()
+        } else {
+            d.next
+        };
+        let (state, target, written) = match to {
+            Place::Recovery(_) => (stored, Target::Recovery, None),
+            Place::Slot(s) => {
+                let (from, write) = bootstate::redirect(&d.state, stored.version, s)?;
+                if let Some(w) = &write
+                    && !write_var(next, &w.encode())
+                {
+                    println!(
+                        "Slot: WARNING: the loader state could not be written; not booting the newer slot {} on trial",
+                        s.name()
+                    );
+                    return None;
+                }
+                (from, Target::Slot(s), write)
+            }
+        };
+        report(&state, target, Some((Why::Newer, written)));
+        Some(Chosen::new(Decided {
+            state,
+            target,
+            why: Some(Why::Newer),
+            written,
+            next,
+        }))
+    }
+}
+
+/// One directory that can hold a bootable config.
+#[derive(Clone, Copy)]
+pub enum Place {
+    Slot(Slot),
+    /// Index in `RECOVERY_DIRS`.
+    Recovery(usize),
+}
+
+impl Place {
+    pub fn dir(self) -> &'static str {
+        match self {
+            Place::Slot(s) => slot_dir(s),
+            Place::Recovery(i) => RECOVERY_DIRS[i],
+        }
+    }
+    /// Its index in the `dirs` of a `Chosen` that boots it.
+    pub fn dir_index(self) -> usize {
+        match self {
+            Place::Slot(_) => 0,
+            Place::Recovery(i) => i,
+        }
     }
 }
 
@@ -107,7 +216,6 @@ pub fn choose(vol: &Volume) -> Chosen {
         return Chosen {
             dirs: &LEGACY,
             label: "single config, no boot counting",
-            booted,
             decided: None,
         };
     }
@@ -124,24 +232,26 @@ pub fn choose(vol: &Volume) -> Chosen {
                 "Slot: WARNING: the loader state could not be written; booting the last good slot, never one on trial"
             );
             report(&state, t, None);
-            (state, t, None, None)
+            Decided {
+                state,
+                target: t,
+                why: None,
+                written: None,
+                next,
+            }
         }
         _ => {
             report(&state, d.target, Some((d.why, d.write)));
-            (state, d.target, Some(d.why), d.write)
+            Decided {
+                state,
+                target: d.target,
+                why: Some(d.why),
+                written: d.write,
+                next,
+            }
         }
     };
-    let (dirs, label): (&'static [&'static str], _) = match decided.1 {
-        Target::Slot(Slot::A) => (&SLOT_A, "slot A"),
-        Target::Slot(Slot::B) => (&SLOT_B, "slot B"),
-        Target::Recovery => (&RECOVERY_DIRS, "recovery"),
-    };
-    Chosen {
-        dirs,
-        label,
-        booted,
-        decided: Some(decided),
-    }
+    Chosen::new(decided)
 }
 
 const VAR_FLOOR: [u16; 17] = ucs2::<17>("OptimalBootFloor");
@@ -183,6 +293,7 @@ fn report(old: &State, t: Target, how: Option<(Why, Option<State>)>) {
         Some(Why::Resume) => "resuming its hibernation image",
         Some(Why::BothFailed) => "both slots are bad or out of tries",
         Some(Why::VersionExhausted) => "the state version is exhausted",
+        Some(Why::Newer) => "newer than the first choice, which is below the floor",
     };
     match t {
         Target::Slot(s) => println!(

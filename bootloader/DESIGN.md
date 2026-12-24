@@ -559,11 +559,28 @@ requirements; this is how the loader meets them.
   `0xd4c356a6a6a69520 0x1c01867cea2b2121` after the common magic,
   layout `protocol::BootSlot`): the booted slot (none, A, B, recovery-1
   or recovery-2), the reason (good, trial, fallback, resume, both failed,
-  version exhausted, write failed), the version of the state now in the
+  version exhausted, write failed, newer), the version of the state now in the
   variables (so user space writes the next one) and the slot's tries
   left. The boot disk's GPT GUID is not repeated: the executable file
   response already carries it, and the slots share the kernel's ESP. The
   BIOS stage and single-config volumes answer "none".
+- **Floor without an authority** (item 2: no TPM counter or floor
+  variable to read). The newest config that can boot sets the floor,
+  wherever it is, so it also has to be what boots:
+  1. After this boot's choice is made as above, the loader reads the
+     signed configs of the other slot and the recovery copies. One counts
+     if its SVN is higher than the choice's, its default entry's kernel and
+     modules match their hashes, and it can boot now. The files of configs
+     that are not newer are not read, since they cannot raise the floor.
+  2. "Can boot now" leaves out a slot that is bad or out of tries, so a
+     security update that hangs does not lock out the slot it falls back
+     to, and a slot on trial when the state cannot be written. The state is
+     root-writable, but this gives nothing away: whoever can forge it can
+     also delete the newer config.
+  3. If one counts, the newest boots instead (a slot before a recovery copy
+     of the same SVN) with the reason "newer". A slot on trial uses one of
+     its tries, written first; the first choice gets its try back; a
+     pending hibernation image is given up.
 - **Not trusted for security:** a forged state can only pick between
   signed, above-floor slots and the recovery image.
 - **Tests:** host tests work the record layout and every decision by hand,
@@ -583,7 +600,11 @@ requirements; this is how the loader meets them.
   state at all (no slot ever good) the newer recovery copy boots. A case
   only counts if the injector reports at least one refused write. Every
   case also checks what the conformance kernel was handed (slot, reason,
-  state version, tries left) against values worked out by hand. Nine
+  state version, tries left) against values worked out by hand. Seven
+  cases put a higher SVN outside the slot chosen first: it boots if it can
+  (slot B, a recovery copy, both slots on trial), and does not count if it
+  is out of tries, has a kernel that does not match its hash, is on trial
+  while state writes are refused, or a floor variable exists. Sixteen
   mutants must each be caught by a case.
 
 **Not done yet:**
@@ -591,8 +612,8 @@ requirements; this is how the loader meets them.
 - A power cut during the state write on a real boot (the torn-write
   property is tested on the host; the failing write is tested on a boot).
 - The safe-mode entry, whose boots leave tries, flags and the floor alone.
-- Counting every slot's and recovery copy's config for the SVN floor's
-  "highest present" rule (today: this boot's candidates).
+- Booting another image when the chosen slot's config is damaged or its
+  files do not match (today the loader stops with an error).
 - **Loader updates** with their own trial: two loader directories
   (`\EFI\optimal\loader-a`, `loader-b`), two `Boot####` entries and
   `\EFI\BOOT\BOOTX64.EFI` as the fallback. A new loader is first started

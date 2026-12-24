@@ -4,9 +4,10 @@ use crate::console::{self, Hex, boot_services, runtime_services, system_table};
 use crate::efi::{self, ucs2};
 use crate::fs::Volume;
 use crate::memory::{self, PAGE, Pages};
+use crate::slots::{self, Chosen, Place};
 use crate::tpm::{self, Tpm};
 use crate::{
-    LOADER_SVN, MIN_CONFIG_SVN, NAME, TRUSTED_KEYS, VERSION, fatal, gop, hw, menu, println, slots,
+    LOADER_SVN, MIN_CONFIG_SVN, NAME, TRUSTED_KEYS, VERSION, fatal, gop, hw, menu, println,
 };
 use alloc::format;
 use alloc::string::String;
@@ -65,6 +66,76 @@ fn read_signed_config(vol: &Volume, dir: &str) -> Result<(&'static [u8], usize),
     )
     .map_err(|e| format!("{cfg_path}: {}", e.describe()))?;
     Ok((cfg_bytes, key))
+}
+
+/// A config with a valid signature that parses.
+struct Picked {
+    dir: &'static str,
+    /// Its index in `Chosen::dirs`.
+    dir_index: usize,
+    bytes: &'static [u8],
+    key: usize,
+    cfg: config::Config<'static>,
+}
+
+impl Picked {
+    fn read(vol: &Volume, dir: &'static str, dir_index: usize) -> Result<Picked, String> {
+        let (bytes, key) = read_signed_config(vol, dir)?;
+        let cfg = config::parse(bytes).map_err(|e| {
+            format!(
+                "{dir}/optimal-boot.conf line {}: {}",
+                e.line,
+                e.kind.describe()
+            )
+        })?;
+        Ok(Picked {
+            dir,
+            dir_index,
+            bytes,
+            key,
+            cfg,
+        })
+    }
+
+    /// Whether the default entry's kernel and modules are all present and
+    /// match the config's hashes.
+    fn files_match(&self, vol: &Volume) -> bool {
+        let e = self.cfg.entry(self.cfg.default);
+        let ok = |path: &str, want: &[u8; 64], max: u64| {
+            let Ok((mut pages, size)) = vol.read(path, max) else {
+                return false;
+            };
+            let ok = sig::ct_eq(&sig::sha512(&pages.bytes()[..size as usize]), want);
+            pages.free();
+            ok
+        };
+        let k = e.kernel();
+        ok(k.path, &k.sha512, MAX_KERNEL)
+            && e.modules()
+                .all(|m| ok(m.file.path, &m.file.sha512, MAX_MODULE))
+    }
+}
+
+/// The newest config outside this boot's choice that is newer than `svn`
+/// and can boot, with the choice changed to it. A config only counts if its
+/// files match its hashes and its slot can boot now, so the floor is never
+/// above what can boot. Only newer configs have their files read: the
+/// others cannot raise the floor.
+fn newer_elsewhere(vol: &Volume, chosen: &Chosen, svn: u64) -> Option<(Chosen, Picked)> {
+    let mut newer: Vec<(Place, Picked)> = chosen
+        .elsewhere()
+        .into_iter()
+        .filter_map(|place| {
+            let p = Picked::read(vol, place.dir(), place.dir_index()).ok()?;
+            (p.cfg.svn > svn).then_some((place, p))
+        })
+        .collect();
+    // Stable, so a slot comes before a recovery copy of the same SVN.
+    newer.sort_by_key(|(_, p)| core::cmp::Reverse(p.cfg.svn));
+    newer
+        .into_iter()
+        .filter(|(_, p)| p.files_match(vol))
+        .find_map(|(place, p)| Some((chosen.redirect(place)?, p)))
 }
 
 fn read_var_u8(name: &[u16]) -> Option<u8> {
@@ -453,64 +524,32 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
     };
     // The slot (and the state write that uses one of its tries) comes
     // before any config is read.
-    let chosen = slots::choose(&vol);
+    let mut chosen = slots::choose(&vol);
     // One directory, or the two recovery copies: the newest valid config.
-    let mut best: Option<(&'static str, &'static [u8], usize, u64, usize)> = None;
+    let mut best: Option<Picked> = None;
     let mut first_err: Option<String> = None;
     for (dir_index, &dir) in chosen.dirs.iter().enumerate() {
-        match read_signed_config(&vol, dir) {
-            Ok((bytes, key)) => match config::parse(bytes) {
-                Ok(c) => {
-                    if best.is_none_or(|b| c.svn > b.3) {
-                        best = Some((dir, bytes, key, c.svn, dir_index));
-                    }
+        match Picked::read(&vol, dir, dir_index) {
+            Ok(p) => {
+                if best.as_ref().is_none_or(|b| p.cfg.svn > b.cfg.svn) {
+                    best = Some(p);
                 }
-                Err(e) => {
-                    first_err.get_or_insert(format!(
-                        "{dir}/optimal-boot.conf line {}: {}",
-                        e.line,
-                        e.kind.describe()
-                    ));
-                }
-            },
+            }
             Err(m) => {
                 first_err.get_or_insert(m);
             }
         }
     }
-    let Some((cfg_dir, cfg_bytes, key_index, _, dir_index)) = best else {
+    let Some(mut picked) = best else {
         fail!("{}", first_err.unwrap_or_default());
     };
-    let boot_slot = (chosen.booted)(&chosen, dir_index);
-    let cfg_path = format!("{cfg_dir}/optimal-boot.conf");
-    let key_id = sig::key_id(&TRUSTED_KEYS[key_index]);
-    println!(
-        "Config: {cfg_path} ({}), signature valid (key {})",
-        chosen.label,
-        Hex(&key_id[..8])
-    );
 
-    // The first PCR 8 event: the loader's SVN and the key that signed the
-    // config, so a policy sees both before anything the config says.
-    let tpm = Tpm::find();
-    let mut measured_ok = true;
-    if let Some(t) = &tpm {
-        let mut ev = [0u8; 128];
-        let n = svn::event_text(LOADER_SVN, &key_id, &mut ev);
-        let text = core::str::from_utf8(&ev[..n]).unwrap_or("");
-        measured_ok &= t.measure(tpm::PCR_CONFIG, text.as_bytes(), text);
-    }
-
-    let cfg = match config::parse(cfg_bytes) {
-        Ok(c) => c,
-        Err(e) => fail!("{cfg_path} line {}: {}", e.line, e.kind.describe()),
-    };
-
-    // ---- Anti-rollback, before any file the config names is read ----
+    // ---- Anti-rollback, before any file the config names is booted ----
     // The TPM counter and its base, at fixed handles with fixed attribute
     // rules (core/src/tpmnv.rs). Nothing the loader state says can lower
     // the floor: the recorded SRK name only turns "not set up" into
     // "cleared" (the same rule) and adds a warning.
+    let tpm = Tpm::find();
     let (srk_rec, srk_len) = slots::recorded_srk_name();
     let srk_rec = &srk_rec[..srk_len];
     let authority = match &tpm {
@@ -540,6 +579,40 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
             "Floor: WARNING: the floor variable OptimalBootFloor is damaged or was not written by Optimal Boot"
         );
     }
+    // With neither, the newest config that can boot sets the floor, wherever
+    // it is. If that is not this boot's choice, the choice is below the
+    // floor and the newest one boots instead.
+    if svn::counts_configs(authority)
+        && let Some((c, p)) = newer_elsewhere(&vol, &chosen, picked.cfg.svn)
+    {
+        (chosen, picked) = (c, p);
+    }
+    let Picked {
+        dir: cfg_dir,
+        dir_index,
+        bytes: cfg_bytes,
+        key: key_index,
+        cfg,
+    } = picked;
+    let boot_slot = chosen.booted(dir_index);
+    let cfg_path = format!("{cfg_dir}/optimal-boot.conf");
+    let key_id = sig::key_id(&TRUSTED_KEYS[key_index]);
+    println!(
+        "Config: {cfg_path} ({}), signature valid (key {})",
+        chosen.label,
+        Hex(&key_id[..8])
+    );
+
+    // The first PCR 8 event: the loader's SVN and the key that signed the
+    // config, so a policy sees both before anything the config says.
+    let mut measured_ok = true;
+    if let Some(t) = &tpm {
+        let mut ev = [0u8; 128];
+        let n = svn::event_text(LOADER_SVN, &key_id, &mut ev);
+        let text = core::str::from_utf8(&ev[..n]).unwrap_or("");
+        measured_ok &= t.measure(tpm::PCR_CONFIG, text.as_bytes(), text);
+    }
+
     let mut srk_read = [0u8; 66];
     let srk_read = tpm
         .as_ref()
@@ -565,9 +638,8 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
             "TPM: WARNING: the storage root key differs from the one recorded: the TPM was cleared or the record was changed"
         );
     }
-    // For the newest-config rule, the configs counted are this boot's
-    // candidates (one slot, or both recovery copies), so the newest present
-    // is the chosen one.
+    // Without a counter or variable, this is the newest config that can
+    // boot (`newer_elsewhere` above).
     let floor = svn::floor(MIN_CONFIG_SVN, authority, Some(cfg.svn));
     if !svn::admits(floor, cfg.svn) {
         fail!(

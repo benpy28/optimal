@@ -26,23 +26,60 @@
 #   write-fails-new no state and every write refused: no slot was ever
 #                  marked good, so the newer recovery copy
 #
+# With no TPM counter or floor variable, the newest config that can boot
+# sets the floor, so it also has to be what boots. In these, A is active,
+# good and at SVN 3, unless said:
+#   newer-slot     B at SVN 4 and on trial: B boots and uses one try
+#   newer-spent    B at SVN 4 but out of tries (an update that hangs): it
+#                  does not count, and A boots
+#   newer-torn     B at SVN 4 but its kernel does not match its hash: A
+#   newer-recovery recovery-2 at SVN 5: recovery-2 boots
+#   newer-both     A on trial, B at SVN 4 on trial: B boots, one try used
+#                  from B and none from A
+#   newer-refused  B at SVN 4 and on trial, and state writes refused: B
+#                  cannot boot, so it does not count, and A boots
+#   newer-variable B at SVN 4, with a floor variable at 3: the variable is
+#                  the floor and A boots
+#
 # Then the mutants: one-line breaks the cases must catch.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
 CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 VARS_TEMPLATE=${OVMF_VARS_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.fd}
-ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new"
+ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new newer-slot newer-spent newer-torn newer-recovery newer-both newer-refused newer-variable"
 cases="${*:-$ALL mutants}"
 SIGN=target/release/optimal-boot-sign
 ST="python3 -I scripts/bootstate.py"
 D=$OUT/slots
 mkdir -p "$D"
+# $D holds the shared image and the logs; $W what one case changes, so cases
+# can run side by side.
+W=$D
+JOBS=$(nproc)
+slot_free() { while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done; }
 
 export OB_REVISION=5 OB_EXPECT_CMDLINE="conformance case=slots" OB_EXPECT_MODULES=0
 scripts/build-conformance.sh "$OUT/conformance-slots" || exit 1
 cargo build -q --release -p optimal-boot-quirk --target x86_64-unknown-uefi || exit 1
 QUIRK_EFI=$PWD/target/x86_64-unknown-uefi/release/optimal-boot-quirk.efi
+
+# put_config <esp> <directory name> <svn> <kernel sha512>: a signed config.
+put_config() {
+    local conf="$W/$2.conf"
+    printf 'optimal-boot-config 2\nsvn %s\ntimeout 0\nentry optimal\n  title %s\n  kernel /EFI/optimal/%s/optimal-kernel sha512:%s\n  cmdline %s\n' \
+        "$3" "$2" "$2" "$4" "$OB_EXPECT_CMDLINE" > "$conf"
+    "$SIGN" sign "$OUT/keys/config.secret" "$conf"
+    mcopy -o -i "$1" "$conf" "::EFI/optimal/$2/optimal-boot.conf"
+    mcopy -o -i "$1" "$conf.sig" "::EFI/optimal/$2/optimal-boot.conf.sig"
+}
+# newer <directory name> <svn>: this case's image has it at another SVN.
+newer() { put_config "$W/case.img@@1M" "$1" "$2" "$("$SIGN" hash "$OUT/conformance-slots")"; }
+# floor_is <log name> <config svn> <floor> <rule text>
+floor_is() {
+    grep -aq "^SVN: loader [0-9]*, config $2, floor $3 ($4" "$D/$1.log" \
+        || { echo "  $(grep -a '^SVN:' "$D/$1.log")"; echo "  wanted: config $2, floor $3 ($4"; return 1; }
+}
 
 # The image: build-images.sh makes the loader, keys and a /boot config; the
 # slot directories are added here.
@@ -52,25 +89,21 @@ build_image() {
     local esp="$D/base.img@@1M" hash
     hash=$("$SIGN" hash "$OUT/conformance-slots")
     mmd -i "$esp" ::EFI/optimal
-    for dir in slot-a:1 slot-b:1 recovery-1:2 recovery-2:3; do
+    for dir in slot-a:3 slot-b:3 recovery-1:2 recovery-2:3; do
         local name=${dir%%:*} svn=${dir##*:}
         mmd -i "$esp" "::EFI/optimal/$name"
         mcopy -i "$esp" "$OUT/conformance-slots" "::EFI/optimal/$name/optimal-kernel"
-        printf 'optimal-boot-config 2\nsvn %s\ntimeout 0\nentry optimal\n  title %s\n  kernel /EFI/optimal/%s/optimal-kernel sha512:%s\n  cmdline %s\n' \
-            "$svn" "$name" "$name" "$hash" "$OB_EXPECT_CMDLINE" > "$D/$name.conf"
-        "$SIGN" sign "$OUT/keys/config.secret" "$D/$name.conf"
-        mcopy -i "$esp" "$D/$name.conf" "::EFI/optimal/$name/optimal-boot.conf"
-        mcopy -i "$esp" "$D/$name.conf.sig" "::EFI/optimal/$name/optimal-boot.conf.sig"
+        put_config "$esp" "$name" "$svn" "$hash"
     done
 }
 
-# boot <name>: one boot with the current $D/vars.fd; prints the Slot line.
+# boot <name>: one boot with the current $W/vars.fd; prints the Slot line.
 boot() {
     local log="$D/$1.log"
     scripts/run-qemu.sh "$log" 180 -machine q35 -m 512M \
         -drive if=pflash,format=raw,unit=0,readonly=on,file="$CODE" \
-        -drive if=pflash,format=raw,unit=1,file="$D/vars.fd" \
-        -drive format=raw,file="$D/case.img"
+        -drive if=pflash,format=raw,unit=1,file="$W/vars.fd" \
+        -drive format=raw,file="$W/case.img"
     if ! grep -aq "OPTIMAL-CONFORMANCE: PASS" "$log"; then
         echo "  boot $1 did not pass:"; grep -a "^Slot\|^Config\|FATAL\|^FAIL" "$log" | head -5
         return 1
@@ -90,19 +123,19 @@ expect() {
 # state_is <wanted `get` output, two lines joined with |>
 state_is() {
     local got
-    got=$($ST get "$D/vars.fd" | tr '\n' '|')
+    got=$($ST get "$W/vars.fd" | tr '\n' '|')
     [ "$got" = "$1|" ] || { echo "  state: $got"; echo "  wanted: $1|"; return 1; }
 }
 
-fresh() { cp "$D/base.img" "$D/case.img"; cp "$VARS_TEMPLATE" "$D/vars.fd"; }
-set_state() { $ST set "$D/vars.fd" "$D/vars.fd" "$@"; }
+fresh() { cp "${BASE:-$D/base.img}" "$W/case.img"; cp "$VARS_TEMPLATE" "$W/vars.fd"; }
+set_state() { $ST set "$W/vars.fd" "$W/vars.fd" "$@"; }
 # refuse_writes: boot this case through the quirk injector with setvar-fail.
 refuse_writes() {
-    local esp="$D/case.img@@1M"
-    printf 'setvar-fail\n' > "$D/QUIRKS.TXT"
+    local esp="$W/case.img@@1M"
+    printf 'setvar-fail\n' > "$W/QUIRKS.TXT"
     mmove -i "$esp" ::EFI/BOOT/BOOTX64.EFI ::EFI/BOOT/NEXT.EFI \
         && mcopy -i "$esp" "$QUIRK_EFI" ::EFI/BOOT/BOOTX64.EFI \
-        && mcopy -i "$esp" "$D/QUIRKS.TXT" ::EFI/BOOT/QUIRKS.TXT
+        && mcopy -i "$esp" "$W/QUIRKS.TXT" ::EFI/BOOT/QUIRKS.TXT
 }
 # refused <log name>: the injector refused at least one write, so the case
 # really ran with a failing SetVariable.
@@ -143,14 +176,14 @@ one() {
                 && grep -aq "^SVN: loader [0-9]*, config 3, floor 3 " "$D/both-failed.log" \
                 && state_is "OptimalBootState1 4 A 3 3 gb gb|OptimalBootState2 missing" ;;
         recovery-torn)
-            sed 's/title recovery-2/title recovery-X/' "$D/recovery-2.conf" > "$D/torn.conf"
-            mcopy -o -i "$D/case.img@@1M" "$D/torn.conf" ::EFI/optimal/recovery-2/optimal-boot.conf
+            sed 's/title recovery-2/title recovery-X/' "$D/recovery-2.conf" > "$W/torn.conf"
+            mcopy -o -i "$W/case.img@@1M" "$W/torn.conf" ::EFI/optimal/recovery-2/optimal-boot.conf
             set_state 1 4 A 0 0 - - && boot recovery-torn \
                 && expect recovery-torn "recovery (both slots are bad or out of tries)" recovery-1 \
                 "recovery-1 reason both-failed state version 4 tries left 0" \
                 && grep -aq "^SVN: loader [0-9]*, config 2, floor 2 " "$D/recovery-torn.log" ;;
         torn-second)
-            set_state 1 6 A 3 3 - - && $ST raw "$D/vars.fd" "$D/vars.fd" 2 "4f505442535430310700" \
+            set_state 1 6 A 3 3 - - && $ST raw "$W/vars.fd" "$W/vars.fd" 2 "4f505442535430310700" \
                 && boot torn-second && expect torn-second "A (on trial; tries left A 2 B 3; state version 7)" slot-a \
                 "A reason trial state version 7 tries left 2" \
                 && state_is "OptimalBootState1 6 A 3 3 - -|OptimalBootState2 7 A 2 3 - -" ;;
@@ -169,6 +202,47 @@ one() {
                 && expect write-fails-new "recovery (the state write failed)" recovery-2 \
                 "recovery-2 reason write-failed state version 0 tries left 0" \
                 && state_is "OptimalBootState1 missing|OptimalBootState2 missing" ;;
+        newer-slot)
+            newer slot-b 4; set_state 1 9 A 3 3 g - && boot newer-slot \
+                && expect newer-slot "B (newer than the first choice, which is below the floor; tries left A 3 B 2; state version 10)" slot-b \
+                "B reason newer state version 10 tries left 2" \
+                && floor_is newer-slot 4 4 "the newest config present" \
+                && state_is "OptimalBootState1 9 A 3 3 g -|OptimalBootState2 10 B 3 2 g -" ;;
+        newer-spent)
+            newer slot-b 4; set_state 1 9 B 3 0 g - && boot newer-spent \
+                && expect newer-spent "A (the active slot was bad or out of tries;" slot-a \
+                "A reason fallback state version 10 tries left 3" \
+                && floor_is newer-spent 3 3 "the newest config present" \
+                && state_is "OptimalBootState1 9 B 3 0 g -|OptimalBootState2 10 A 3 0 g -" ;;
+        newer-torn)
+            put_config "$W/case.img@@1M" slot-b 4 "$(printf '%0128d' 0)"; set_state 1 9 A 3 3 g - \
+                && boot newer-torn && expect newer-torn "A (marked good;" slot-a \
+                "A reason good state version 9 tries left 3" \
+                && floor_is newer-torn 3 3 "the newest config present" \
+                && state_is "OptimalBootState1 9 A 3 3 g -|OptimalBootState2 missing" ;;
+        newer-recovery)
+            newer recovery-2 5; set_state 1 9 A 3 3 g - && boot newer-recovery \
+                && expect newer-recovery "recovery (newer than the first choice, which is below the floor)" recovery-2 \
+                "recovery-2 reason newer state version 9 tries left 0" \
+                && floor_is newer-recovery 5 5 "the newest config present" \
+                && state_is "OptimalBootState1 9 A 3 3 g -|OptimalBootState2 missing" ;;
+        newer-both)
+            newer slot-b 4; set_state 1 9 A 3 3 - - && boot newer-both \
+                && expect newer-both "B (newer than the first choice, which is below the floor; tries left A 3 B 2; state version 11)" slot-b \
+                "B reason newer state version 11 tries left 2" \
+                && state_is "OptimalBootState1 11 B 3 2 - -|OptimalBootState2 10 A 2 3 - -" ;;
+        newer-refused)
+            newer slot-b 4; set_state 1 9 A 3 3 g - && refuse_writes && boot newer-refused \
+                && refused newer-refused && expect newer-refused "A (marked good;" slot-a \
+                "A reason good state version 9 tries left 3" \
+                && floor_is newer-refused 3 3 "the newest config present" \
+                && state_is "OptimalBootState1 9 A 3 3 g -|OptimalBootState2 missing" ;;
+        newer-variable)
+            newer slot-b 4; set_state 1 9 A 3 3 g - && $ST floor "$W/vars.fd" "$W/vars.fd" 3 \
+                && boot newer-variable && expect newer-variable "A (marked good;" slot-a \
+                "A reason good state version 9 tries left 3" \
+                && floor_is newer-variable 3 3 "the floor variable" \
+                && state_is "OptimalBootState1 9 A 3 3 g -|OptimalBootState2 missing" ;;
         *) echo "unknown case $1"; return 2 ;;
     esac
 }
@@ -177,7 +251,18 @@ build_image || { echo "image build failed"; exit 1; }
 status=0
 for c in $cases; do
     [ "$c" = mutants ] && continue
-    if one "$c"; then echo "slots $c: ok"; else echo "slots $c: WRONG"; status=1; fi
+    slot_free
+    (
+        W=$D/run-$c; mkdir -p "$W"
+        if one "$c" >"$W/out" 2>&1; then echo "slots $c: ok"; else echo "slots $c: WRONG"; fi >>"$W/out"
+        rm -f "$W/case.img"
+    ) &
+done
+wait
+for c in $cases; do
+    [ "$c" = mutants ] && continue
+    cat "$D/run-$c/out"
+    grep -qx "slots $c: ok" "$D/run-$c/out" || status=1
 done
 
 if [[ " $cases " == *" mutants "* ]]; then
@@ -189,16 +274,25 @@ if [[ " $cases " == *" mutants "* ]]; then
       "write-skipped#$L#s/\} if !write_var\(next, &w\.encode\(\)\) => \{/} if false => {/#no-state"
       "write-same-var#$L#s/if !write_var\(next, /if !write_var(next.other(), /#torn-second"
       "bad-ignored#$C#s/!self\.bad\[i\] && //#bad-flag"
-      "no-recovery-pick#loader/src/boot.rs#s/if best\.is_none_or\(\|b\| c\.svn > b\.3\)/if best.is_none()/#both-failed"
+      "no-recovery-pick#loader/src/boot.rs#s/if best\.as_ref\(\)\.is_none_or\(\|b\| p\.cfg\.svn > b\.cfg\.svn\)/if best.is_none()/#both-failed"
       "write-fail-ignored#$L#s/let t = bootstate::on_write_failed\(&state\);/let t = d.target;/#write-fails"
-      "slot-copy-ignored#loader/src/boot.rs#s/\(chosen\.booted\)\(&chosen, dir_index\)/(chosen.booted)(&chosen, 0)/#both-failed"
+      "slot-copy-ignored#loader/src/boot.rs#s/chosen\.booted\(dir_index\)/chosen.booted(0)/#both-failed"
       "slot-written-ignored#$C#s/let now = written\.unwrap_or\(\*old\);/let now = *old;/#no-state"
+      "newer-not-counted#loader/src/boot.rs#s/if svn::counts_configs\(authority\)/if false/#newer-slot"
+      "newer-always#loader/src/boot.rs#s/if svn::counts_configs\(authority\)/if true/#newer-variable"
+      "newer-unverified#loader/src/boot.rs#s/\.filter\(\|\(_, p\)\| p\.files_match\(vol\)\)//#newer-torn"
+      "newer-spent-counted#$L#s/ && bootstate::countable\(&d\.state, s, d\.why\.is_some\(\)\)//;s/bootstate::redirect\(&d\.state, stored\.version, s\)\?/(State { active: s, ..stored }, None::<State>)/#newer-spent"
+      "newer-same-var#$L#s/d\.next\.other\(\)/d.next/#newer-both"
+      "newer-write-ignored#$L#s/&& !write_var\(next, &w\.encode\(\)\)/&& !write_var(next, &w.encode()) \&\& false/#newer-refused"
+      "newer-no-recovery#$L#s/out\.extend\(\[Place::Recovery\(0\), Place::Recovery\(1\)\]\);//#newer-recovery"
       "first-wins#$C#s/\(Some\(a\), Some\(b\)\) if b\.version > a\.version => \(b, Var::First\),//#newer-second"
     )
     backup=$(mktemp -d)
     cp "$L" "$C" loader/src/boot.rs "$backup/"
     restore() { cp "$backup/slots.rs" "$L"; cp "$backup/bootstate.rs" "$C"; cp "$backup/boot.rs" loader/src/boot.rs; }
     trap 'restore; rm -rf "$backup"' EXIT
+    booted=()
+    rm -rf "$D"/mutant-*
     for m in "${MUTANTS[@]}"; do
         IFS='#' read -r name file sub case_name <<<"$m"
         restore
@@ -209,10 +303,26 @@ if [[ " $cases " == *" mutants "* ]]; then
         if ! build_image >"$D/mutant-$name.out" 2>&1; then
             echo "mutant $name: did not build, so it proves nothing"; status=1; continue
         fi
-        if one "$case_name" >>"$D/mutant-$name.out" 2>&1; then
-            echo "mutant $name: SURVIVED ($case_name still passes)"; status=1
-        else
+        # Builds share cargo's target directory, so they go one at a time;
+        # the boots run side by side, each with its own image and logs.
+        mkdir -p "$D/mutant-$name"
+        mv "$D/base.img" "$D/mutant-$name/base.img"
+        slot_free
+        (
+            log=$D/mutant-$name.out
+            D=$D/mutant-$name; W=$D
+            if one "$case_name" >>"$log" 2>&1; then echo survived; else echo killed; fi > "$D/result"
+            rm -f "$D/case.img" "$D/base.img"
+        ) &
+        booted+=("$name#$case_name")
+    done
+    wait
+    for m in "${booted[@]}"; do
+        IFS='#' read -r name case_name <<<"$m"
+        if grep -qx killed "$D/mutant-$name/result"; then
             echo "mutant $name: killed by $case_name"
+        else
+            echo "mutant $name: SURVIVED ($case_name still passes)"; status=1
         fi
     done
     restore
