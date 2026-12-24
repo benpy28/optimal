@@ -26,7 +26,7 @@ impl Pages {
     }
     fn get(&self, at: u64) -> u64 {
         assert!(
-            at % 8 == 0 && (0x7_0000_0000..self.next).contains(&at),
+            at.is_multiple_of(8) && (0x7_0000_0000..self.next).contains(&at),
             "read of {at:#x}"
         );
         let n = (at - 0x7_0000_0000) as usize / 8;
@@ -135,7 +135,7 @@ fn request(mem: &Pages, root: u64, source: u16, address: u64, write: bool) -> Op
         assert_eq!((bits(e, 11, 2), bits(e, 63, 52)), (0, 0));
         table = e & ADDRESS;
         if shift == 12 {
-            return Some((table | address % 4096, domain as u16));
+            return Some((table | (address % 4096), domain as u16));
         }
         shift -= 9;
     }
@@ -188,7 +188,7 @@ fn amd_request(
         table = e & ADDRESS;
         level -= 1;
     }
-    Some((table | address % 4096, mem.get(entry + 8) as u16))
+    Some((table | (address % 4096), mem.get(entry + 8) as u16))
 }
 
 fn caps(levels: [bool; 3], address_bits: u8, scalable: bool, domain_bits: u8) -> Caps {
