@@ -134,7 +134,6 @@ mod common;
 /// deep chain of ancestors or a long run of siblings, where each element
 /// could look at all of its ancestors or earlier siblings without the
 /// caches (see `sibling_runs_and_ancestor_chains_cost_linear_time`).
-/// `:has()` over a deep chain is pinned at quadratic: it has no cache yet.
 /// Release builds with `CSS_SCALING=1` only.
 #[test]
 fn matching_cost_grows_linearly_on_wide_trees() {
@@ -166,16 +165,6 @@ fn matching_cost_grows_linearly_on_wide_trees() {
                 );
                 t.append(p, s);
             }
-        }
-        t
-    };
-    let deep = |n: usize| {
-        let mut t = Tree::new(true);
-        let mut p = 0;
-        for _ in 0..n {
-            let e = t.element(HTML, "div", &[]);
-            t.append(p, e);
-            p = e;
         }
         t
     };
@@ -223,18 +212,6 @@ fn matching_cost_grows_linearly_on_wide_trees() {
             "{s}: {a:?} -> {b:?} -> {c:?} is not linear"
         );
     }
-    // Quadratic at worst (16x for 4x), not worse.
-    let d = 500;
-    let (a, b, c) = (
-        time(&deep(d), "div:has(x)"),
-        time(&deep(4 * d), "div:has(x)"),
-        time(&deep(16 * d), "div:has(x)"),
-    );
-    println!("deep chain, :has     div:has(x) n={d}: {a:?}, 4n: {b:?}, 16n: {c:?}");
-    assert!(
-        b <= a * 32 + slack || c <= b * 32 + slack,
-        "deep chain, :has: {a:?} -> {b:?} -> {c:?} is worse than quadratic"
-    );
 }
 
 /// Hostile shapes for the caches: one run of n siblings, or one chain of n
@@ -316,7 +293,7 @@ fn sibling_runs_and_ancestor_chains_cost_linear_time() {
     let slack = std::time::Duration::from_millis(20);
     let n = 20_000;
     type Make<'a> = &'a dyn Fn(usize) -> Tree;
-    let runs: [(&str, Make<'_>, &str); 14] = [
+    let runs: [(&str, Make<'_>, &str); 20] = [
         ("siblings", &|n| siblings(n, false), "x ~ p"),
         ("siblings", &|n| siblings(n, false), "x ~ p ~ p"),
         ("siblings", &|n| siblings(n, false), "x + p ~ p"),
@@ -355,6 +332,12 @@ fn sibling_runs_and_ancestor_chains_cost_linear_time() {
         ("deep chain", &deep, "x div div"),
         ("deep chain", &deep, "x div > div ~ div"),
         ("deep chain", &deep, ":is(x div) div"),
+        ("deep chain", &deep, "div:has(x)"),
+        ("deep chain", &deep, "div:has(div div > x)"),
+        ("deep chain", &deep, ":has(> div x) div:not(:has(x))"),
+        ("siblings", &|n| siblings(n, false), "p:has(~ x)"),
+        ("siblings", &|n| siblings(n, false), "p:has(~ p ~ p + x)"),
+        ("siblings", &|n| siblings(n, false), "html:has(p ~ x) > p"),
     ];
     for (name, make, s) in runs {
         let (a, b, c) = (
@@ -488,6 +471,17 @@ fn sibling_runs_and_ancestor_chains_take_linear_steps() {
         (&mixed, ":first-of-type:only-of-type", n - 1),
         (&chain, "x div div", 0),
         (&chain, ":is(x div) div", 0),
+        (&chain, "div:has(x)", 0),
+        (&chain, "div:has(div div > x)", 0),
+        // All but the deepest: found at once, whichever way they're asked.
+        (&chain, "div:has(div)", n - 1),
+        (&chain, "div:has(div:empty)", n - 1),
+        (&same, "p:has(~ x)", 0),
+        (&same, "p:has(~ p:last-child)", n - 1),
+        (&same, "p:has(~ p ~ p + x)", 0),
+        // :scope is the document, whose search has a cache entry too.
+        (&same, ":scope:has(p ~ x) > *", 0),
+        (&same, ":scope:has(x) > html > p", 0),
     ] {
         let list = parse_selector(s, &Namespaces::new()).unwrap();
         let cx = MatchContext {
@@ -521,4 +515,38 @@ fn sibling_runs_and_ancestor_chains_take_linear_steps() {
             "{s}: {forward}, {reverse} steps for n = {n}"
         );
     }
+}
+
+/// `:has()` with as many compound selectors as there are siblings to match
+/// them: the search goes one level deeper for each, on the heap, so a
+/// small stack is enough; and the longest match is found.
+#[test]
+fn long_relative_selectors_fit_a_small_stack() {
+    use common::tree::{El, HTML, Tree};
+    use optimal_selectors::{MatchContext, matches};
+    let run = || {
+        let n = 50_000;
+        let mut t = Tree::new(true);
+        let r = t.element(HTML, "html", &[]);
+        t.append(0, r);
+        for _ in 0..n {
+            let e = t.element(HTML, "p", &[]);
+            t.append(r, e);
+        }
+        for (units, expect) in [(n, true), (n + 1, false)] {
+            let s = format!("html:has(> p{})", " + p".repeat(units - 1));
+            let list = parse_selector(&s, &Namespaces::new()).unwrap();
+            assert_eq!(
+                matches(&list, &El::new(&t, r), &MatchContext::new()),
+                expect,
+                "{units} units"
+            );
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
 }

@@ -29,11 +29,9 @@
 //!   its type, and the length of both runs (`:nth-*()`, `:*-of-type`);
 //! - for each `of S` argument, each sibling's index among the siblings
 //!   that match `S`;
+//! - for each part of each relative selector in `:has()`, whether the rest
+//!   of it can be found from an element;
 //! - the canonical form of each `:lang()` range and content language.
-//!
-//! Matching `:has()` is not cached yet: an element whose subtree is
-//! searched for each of its ancestors costs the depth of the tree each
-//! time.
 //!
 //! Not matched yet, because the DOM has no shadow trees: `:host`,
 //! `:host()`, `:host-context()`, `:has-slotted`, `::slotted()` and
@@ -294,10 +292,6 @@ enum Res {
     Global,
 }
 
-/// A has-anchor: the element a relative selector is matched from, and the
-/// combinator that joins it to the first compound selector.
-type Anchor<'a, E> = Option<(&'a Node<E>, Combinator)>;
-
 struct Matcher<'c, E> {
     cx: &'c MatchContext<'c, E>,
     /// The rules `&` stands for at this point (a suffix of cx.nesting is
@@ -326,6 +320,10 @@ struct Position {
     type_count: u32,
 }
 
+/// A search of `:has()`: the relative selector, the unit it looks for, and
+/// the element it starts from (`None` for the virtual root).
+type HasKey<E> = (SelKey, usize, Option<E>);
+
 /// The caches of one call (see the module documentation). Each holds
 /// results that depend only on the tree and the selector, never on the
 /// subject being matched.
@@ -338,6 +336,8 @@ struct Caches<E> {
     /// (`of S` list, element) -> its index from the start and the count
     /// among the siblings matching `S`, or `None` if it doesn't match.
     of: RefCell<HashMap<(SelKey, E), OfIndex>>,
+    /// Whether a search of `:has()` succeeds (see `Matcher::leads_to`).
+    has: RefCell<HashMap<HasKey<E>, bool>>,
     /// `:lang()` argument (by address) -> its ranges, canonicalized.
     ranges: RefCell<HashMap<usize, Vec<Range>>>,
     /// Content language -> its canonical form.
@@ -350,6 +350,7 @@ impl<E> Default for Caches<E> {
             search: RefCell::default(),
             position: RefCell::default(),
             of: RefCell::default(),
+            has: RefCell::default(),
             ranges: RefCell::default(),
             tags: RefCell::default(),
         }
@@ -446,9 +447,7 @@ fn eq(a: &[u8], b: &[u8], ascii_ci: bool) -> bool {
 
 impl<'c, E: Element> Matcher<'c, E> {
     fn list(&self, list: &SelectorList, node: &Node<E>) -> bool {
-        list.0
-            .iter()
-            .any(|s| self.complex(s, node, None) == Res::Matched)
+        list.0.iter().any(|s| self.complex(s, node) == Res::Matched)
     }
 
     fn parent(&self, n: &Node<E>) -> Option<Node<E>> {
@@ -474,38 +473,9 @@ impl<'c, E: Element> Matcher<'c, E> {
         }
     }
 
-    /// Whether `x` is joined to `anchor` by `c`, reading `anchor c x`.
-    fn related(&self, anchor: &Node<E>, c: Combinator, x: &Node<E>) -> bool {
-        match c {
-            Combinator::Child => self.parent(x).as_ref() == Some(anchor),
-            Combinator::NextSibling => Self::prev_sibling(x).as_ref() == Some(anchor),
-            Combinator::Descendant => {
-                let mut cur = self.parent(x);
-                while let Some(p) = cur {
-                    if &p == anchor {
-                        return true;
-                    }
-                    cur = self.parent(&p);
-                }
-                false
-            }
-            Combinator::SubsequentSibling => {
-                let mut cur = Self::prev_sibling(x);
-                while let Some(p) = cur {
-                    if &p == anchor {
-                        return true;
-                    }
-                    cur = Self::prev_sibling(&p);
-                }
-                false
-            }
-        }
-    }
-
     /// Match the complex selector `sel` with its subject at `node` ("match
-    /// a complex selector against an element", 17.2), right to left. With an
-    /// anchor, the leftmost compound selector must also be joined to it.
-    fn complex(&self, sel: &Selector, node: &Node<E>, anchor: Anchor<'_, E>) -> Res {
+    /// a complex selector against an element", 17.2), right to left.
+    fn complex(&self, sel: &Selector, node: &Node<E>) -> Res {
         let unit = |i: usize| {
             if i == 0 {
                 &sel.first
@@ -514,16 +484,13 @@ impl<'c, E: Element> Matcher<'c, E> {
             }
         };
         let comb = |i: usize| sel.rest[i - 1].0;
-        // Matching unit i at n: the compound selector, then for the
-        // leftmost one the anchor.
+        // Matching unit i at n: `None` if it matches and there is more to
+        // match to its left.
         let at = |i: usize, n: &Node<E>| -> Option<bool> {
             if !self.unit(unit(i), n) {
                 return Some(false);
             }
-            if i == 0 {
-                return Some(anchor.is_none_or(|(a, c)| self.related(a, c, n)));
-            }
-            None
+            (i == 0).then_some(true)
         };
         let top = sel.rest.len();
         match at(top, node) {
@@ -532,15 +499,13 @@ impl<'c, E: Element> Matcher<'c, E> {
             None => {}
         }
         // Searches that walk (descendant and subsequent-sibling
-        // combinators) are cached by the element they start from, outside
-        // :has(), where the leftmost unit also depends on the anchor.
+        // combinators) are cached by the element they start from.
         let key = (std::ptr::from_ref(sel) as usize, self.nesting.len());
         let cached = |i: usize| {
-            anchor.is_none()
-                && matches!(
-                    comb(i),
-                    Combinator::Descendant | Combinator::SubsequentSibling
-                )
+            matches!(
+                comb(i),
+                Combinator::Descendant | Combinator::SubsequentSibling
+            )
         };
         let lookup = |i: usize, n: &Node<E>| match n {
             Node::El(e) if cached(i) => self
@@ -670,7 +635,7 @@ impl<'c, E: Element> Matcher<'c, E> {
 
     fn forgiving(&self, f: &Forgiving, node: &Node<E>) -> bool {
         f.0.iter().any(|item| match item {
-            ForgivingItem::Valid(s) => self.complex(s, node, None) == Res::Matched,
+            ForgivingItem::Valid(s) => self.complex(s, node) == Res::Matched,
             ForgivingItem::Invalid(_) => false,
         })
     }
@@ -916,72 +881,168 @@ impl<'c, E: Element> Matcher<'c, E> {
     /// `:has()` (4.5): whether any relative selector, anchored at `anchor`,
     /// matches some element.
     fn has(&self, rel: &[RelativeSelector], anchor: &Node<E>) -> bool {
-        rel.iter().any(|r| {
-            let siblings = matches!(
-                r.combinator,
-                Combinator::NextSibling | Combinator::SubsequentSibling
-            );
-            // Whether the subject can lie below the first compound
-            // selector's element (any descendant or child combinator after
-            // the leading one).
-            let deeper = r
-                .selector
-                .rest
-                .iter()
-                .any(|(c, _)| matches!(c, Combinator::Descendant | Combinator::Child));
-            let try_at = |x: &E| {
-                self.complex(
-                    &r.selector,
-                    &Node::El(x.clone()),
-                    Some((anchor, r.combinator)),
-                ) == Res::Matched
-            };
-            if siblings {
-                let Node::El(a) = anchor else { return false };
-                let mut s = a.next_sibling_element();
-                while let Some(x) = s {
-                    if try_at(&x) || (deeper && Self::any_descendant(&x, &try_at)) {
-                        return true;
-                    }
-                    // `+ X` reaches only the next sibling.
-                    if r.combinator == Combinator::NextSibling && r.selector.rest.is_empty() {
-                        return false;
-                    }
-                    s = x.next_sibling_element();
-                }
-                false
-            } else {
-                let first = match anchor {
-                    Node::El(a) => a.first_element_child(),
-                    Node::Root => match &self.cx.scope {
-                        Scope::Root { first_child } => first_child.clone(),
-                        _ => None,
-                    },
-                };
-                // A child combinator with nothing after it only reaches
-                // the children.
-                let children_only = r.combinator == Combinator::Child && !deeper;
-                let mut s = first;
-                while let Some(x) = s {
-                    if try_at(&x) || (!children_only && Self::any_descendant(&x, &try_at)) {
-                        return true;
-                    }
-                    s = x.next_sibling_element();
-                }
-                false
-            }
-        })
+        let anchor = match anchor {
+            Node::El(e) => Some(e.clone()),
+            Node::Root => None,
+        };
+        rel.iter().any(|r| self.leads_to(r, anchor.clone()))
     }
 
-    /// Whether `f` holds for any descendant of `root`.
-    fn any_descendant(root: &E, f: &impl Fn(&E) -> bool) -> bool {
-        let mut next = root.first_element_child();
-        while let Some(e) = next {
-            if f(&e) {
-                return true;
+    /// Whether the relative selector `r` matches some element from `anchor`
+    /// (`None` for the virtual root), left to right.
+    ///
+    /// Search i, from an element e, asks for an element y joined to e by
+    /// the combinator left of unit i, such that unit i matches y and, if
+    /// there is a unit i + 1, search i + 1 succeeds from y. The answer to
+    /// `r` is search 0 from the anchor. No search depends on the anchor
+    /// otherwise, so each is cached by the element it starts from, and
+    /// unit i is tried at most once on each element for all anchors
+    /// together: every combinator lets y be reached first from one element
+    /// only (its parent or its previous sibling), and a longer walk stops
+    /// where an answer is known.
+    fn leads_to(&self, r: &RelativeSelector, anchor: Option<E>) -> bool {
+        let sel = &r.selector;
+        let key = (std::ptr::from_ref(sel) as usize, self.nesting.len());
+        // The combinator left of unit i, and unit i.
+        let part = |i: usize| match i.checked_sub(1) {
+            None => (r.combinator, &sel.first),
+            Some(k) => (sel.rest[k].0, &sel.rest[k].1),
+        };
+        // Search i from `e`: the answer, or where to start looking.
+        let search = |i: usize, e: Option<E>| -> Result<bool, HasSearch<E>> {
+            if let Some(known) = self.known(key, i, &e) {
+                return Ok(known);
             }
-            next = following_in_subtree(&e, Some(root));
+            let first = match (part(i).0, &e) {
+                (Combinator::Child | Combinator::Descendant, Some(e)) => e.first_element_child(),
+                (Combinator::Child | Combinator::Descendant, None) => match &self.cx.scope {
+                    Scope::Root { first_child } => first_child.clone(),
+                    _ => None,
+                },
+                (_, Some(e)) => e.next_sibling_element(),
+                (_, None) => None,
+            };
+            match first {
+                Some(at) => Err(HasSearch { i, from: e, at }),
+                None => Ok(false),
+            }
+        };
+        let mut stack = match search(0, anchor) {
+            Ok(known) => return known,
+            Err(s) => vec![s],
+        };
+        // The result of the search above the top of the stack, which asked
+        // about the top's `at`.
+        let mut back = None;
+        loop {
+            let s = stack.last_mut().expect("returns when it empties");
+            let (c, unit) = part(s.i);
+            let hit = match back.take() {
+                Some(result) => result,
+                None if !self.unit(unit, &Node::El(s.at.clone())) => false,
+                None if s.i == sel.rest.len() => true,
+                None => match search(s.i + 1, Some(s.at.clone())) {
+                    Ok(known) => known,
+                    Err(next) => {
+                        stack.push(next);
+                        continue;
+                    }
+                },
+            };
+            let done = if hit {
+                Some(true)
+            } else {
+                self.advance(key, c, s)
+            };
+            if let Some(result) = done {
+                self.settle(key, c, s, result);
+                stack.pop();
+                if stack.is_empty() {
+                    return result;
+                }
+                back = Some(result);
+            }
         }
-        false
     }
+
+    fn known(&self, key: SelKey, i: usize, e: &Option<E>) -> Option<bool> {
+        self.caches.has.borrow().get(&(key, i, e.clone())).copied()
+    }
+
+    /// Move search `s` on from `s.at`, which is no answer, to the next
+    /// element that could be; or give the search's result.
+    fn advance(&self, key: SelKey, c: Combinator, s: &mut HasSearch<E>) -> Option<bool> {
+        match c {
+            Combinator::NextSibling => return Some(false),
+            Combinator::Child => {}
+            Combinator::SubsequentSibling => {
+                if let Some(known) = self.known(key, s.i, &Some(s.at.clone())) {
+                    return Some(known);
+                }
+            }
+            Combinator::Descendant => {
+                match self.known(key, s.i, &Some(s.at.clone())) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => {
+                        if let Some(child) = s.at.first_element_child() {
+                            s.at = child;
+                            return None;
+                        }
+                    }
+                }
+                // Past the end of a run of siblings, nothing was found
+                // below their parent.
+                while s.at.next_sibling_element().is_none() {
+                    let parent = s.at.parent_element();
+                    if parent == s.from {
+                        return Some(false);
+                    }
+                    self.learn(key, s.i, parent.clone(), false);
+                    s.at = parent.expect("the walk stays below `from`");
+                }
+            }
+        }
+        match s.at.next_sibling_element() {
+            Some(next) => {
+                s.at = next;
+                None
+            }
+            None => Some(false),
+        }
+    }
+
+    /// Record the result of search `s`, which ended at `s.at`, for the
+    /// element it started from and those on the way that share it.
+    fn settle(&self, key: SelKey, c: Combinator, s: &HasSearch<E>, result: bool) {
+        self.learn(key, s.i, s.from.clone(), result);
+        // The elements between `from` and `at`: the ancestors of `at`, if
+        // it was found (otherwise the walk ended back at `from`), or its
+        // earlier siblings.
+        let step = |e: &E| match c {
+            Combinator::Descendant if result => e.parent_element(),
+            Combinator::SubsequentSibling => e.prev_sibling_element(),
+            _ => s.from.clone(),
+        };
+        let mut e = step(&s.at);
+        while e != s.from {
+            let between = e.expect("the walk stays after `from`");
+            e = step(&between);
+            self.learn(key, s.i, Some(between), result);
+        }
+    }
+
+    fn learn(&self, key: SelKey, i: usize, e: Option<E>, result: bool) {
+        self.caches.has.borrow_mut().insert((key, i, e), result);
+    }
+}
+
+/// A search in progress for `:has()` (see `Matcher::leads_to`).
+struct HasSearch<E> {
+    /// The unit that is looked for.
+    i: usize,
+    /// The element the search started from, or `None` for the virtual root.
+    from: Option<E>,
+    /// The element being tried.
+    at: E,
 }
