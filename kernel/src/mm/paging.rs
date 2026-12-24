@@ -25,6 +25,8 @@
 //!   510       never mapped
 //!   511       kernel image (Limine places it at random in the top 2 GiB)
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use optimal_mm::PAGE_SIZE;
 use optimal_mm::paging::{AddressSpace, Cache, Flags, PageSize, TableMemory, for_each_page};
 
@@ -111,6 +113,16 @@ impl TableMemory for KernelTables {
             (frames::phys_to_virt(table) as *mut u64)
                 .add(index)
                 .write_volatile(value)
+        }
+    }
+
+    fn swap(&mut self, table: u64, index: usize, value: u64) -> u64 {
+        assert!(index < 512);
+        // SAFETY: as in read; an entry is 8 bytes and aligned, and the CPU's
+        // own updates of it are atomic too.
+        unsafe {
+            AtomicU64::from_ptr((frames::phys_to_virt(table) as *mut u64).add(index))
+                .swap(value, Ordering::AcqRel)
         }
     }
 
@@ -435,13 +447,23 @@ pub fn map_kernel_page(
     phys: u64,
     flags: Flags,
 ) -> Result<(), optimal_mm::paging::MapError> {
+    map_kernel(virt, phys, PageSize::Size4K, flags)
+}
+
+/// Map one page of any size in the kernel's tables (global).
+fn map_kernel(
+    virt: u64,
+    phys: u64,
+    size: PageSize,
+    flags: Flags,
+) -> Result<(), optimal_mm::paging::MapError> {
     let guard = KERNEL_SPACE.lock();
     let space = guard.as_ref().expect("kernel page tables not built yet");
     space.map(
         &mut KernelTables,
         virt,
         phys,
-        PageSize::Size4K,
+        size,
         Flags {
             global: true,
             ..flags
@@ -455,7 +477,8 @@ pub fn unmap_kernel_page(virt: u64) -> Result<u64, optimal_mm::paging::MapError>
     let space = guard.as_ref().expect("kernel page tables not built yet");
     let r = space.unmap(&mut KernelTables, virt, PageSize::Size4K);
     cpu::flush_page(virt);
-    r
+    // Nothing keeps track yet of whether a kernel page was written.
+    r.map(|old| old.phys)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,7 +505,17 @@ static MMIO_NEXT: IrqSpinLock<u64> = IrqSpinLock::new(0);
 /// Map `pages` pages of device registers starting at page-aligned `phys`,
 /// uncached, read-write, no-execute and global, and return their virtual
 /// address. Mappings are never removed: device registers stay mapped for
-/// the kernel's lifetime.
+/// the kernel's lifetime. Each mapping is followed by at least one
+/// unmapped guard page, so a read or write running off the end of one
+/// device's registers faults instead of reaching the next device's (two
+/// MCFG entries for one ECAM, mapped one after the other, would otherwise
+/// read as one range).
+///
+/// A range holding at least one whole 2 MiB-aligned 2 MiB block gets a
+/// virtual address with the same offset inside 2 MiB as `phys`, and each
+/// such block is mapped with one 2 MiB page (4 KiB pages at the edges): a
+/// 256-bus PCI ECAM range (256 MiB) then takes one page directory instead
+/// of 128 page tables.
 pub fn map_mmio(info: &BootInfo, phys: u64, pages: u64) -> Result<u64, MmioError> {
     let len = pages.checked_mul(PAGE_SIZE).ok_or(MmioError::BadRange)?;
     let end = phys.checked_add(len).ok_or(MmioError::BadRange)?;
@@ -503,21 +536,35 @@ pub fn map_mmio(info: &BootInfo, phys: u64, pages: u64) -> Result<u64, MmioError
         let slots = (MMIO_REGION.1 - MMIO_REGION.0) / GIB - 1;
         *next = MMIO_REGION.0 + (random_u64() % slots) * GIB;
     }
-    let virt = *next;
-    if MMIO_REGION.1 - virt < len {
+    let big = PageSize::Size2M.bytes();
+    let virt = if phys.next_multiple_of(big) + big <= end {
+        // The lowest address from `next` on with phys's offset in 2 MiB.
+        let v = *next - *next % big + phys % big;
+        if v < *next { v + big } else { v }
+    } else {
+        *next
+    };
+    if MMIO_REGION.1 < virt || MMIO_REGION.1 - virt < len {
         return Err(MmioError::Exhausted);
     }
     // Taken even if a page below fails to map, so a half-mapped range is
-    // never handed out again.
-    *next = virt + len;
+    // never handed out again. The page after it stays unmapped (the guard).
+    *next = virt + len + PAGE_SIZE;
     drop(next);
     let flags = Flags {
         cache: Cache::Uncached,
         ..Flags::READ_WRITE
     };
-    for i in 0..pages {
-        map_kernel_page(virt + i * PAGE_SIZE, phys + i * PAGE_SIZE, flags)
-            .map_err(MmioError::Map)?;
+    let mut done = 0;
+    while done < len {
+        let (p, v) = (phys + done, virt + done);
+        let size = if p.is_multiple_of(big) && v.is_multiple_of(big) && len - done >= big {
+            PageSize::Size2M
+        } else {
+            PageSize::Size4K
+        };
+        map_kernel(v, p, size, flags).map_err(MmioError::Map)?;
+        done += size.bytes();
     }
     Ok(virt)
 }

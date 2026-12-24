@@ -55,6 +55,12 @@ jobs:
       - name: In-kernel tests and crash tests (BIOS + UEFI, 1 and 4 cores)
         run: ./scripts/kernel-tests.sh
 
+      - name: Clock-drift exchange over the serial port (that it works, not how good the clock is)
+        run: ./scripts/drift-test.sh
+
+      - name: Pictures of the screen against the serial log (BIOS + UEFI, 640x480 to 4K)
+        run: ./scripts/screen-test.sh
+
       - name: Boot test matrix in QEMU (64 virtual PCs, each booted 3 times)
         env:
           REPEAT: "3"
@@ -68,6 +74,7 @@ jobs:
             build/optimal.iso
             build/boot-logs/
             build/test-logs/
+            build/screen-logs/
           retention-days: 14
 
   # Tough but realistic conditions (scripts/tough-test.sh): odd CPUs, NUMA,
@@ -116,6 +123,11 @@ jobs:
           STRICT: "1"
         run: ./scripts/fetch-firmware.sh
 
+      - name: Fetch the QEMU the hostile-device tests run on
+        env:
+          STRICT: "1"
+        run: ./scripts/fetch-qemu.sh
+
       - name: Tough conditions
         run: ./scripts/tough-test.sh
 
@@ -157,6 +169,58 @@ jobs:
 
       - name: Kani proofs
         run: cargo kani
+
+  sync-tests:
+    # optimal-sync, the kernel's locks: host tests, the same under Miri
+    # (undefined behaviour and aliasing), and mutation tests. Then every loom
+    # model in proofs.toml, whichever crate it is in, and each again with its
+    # seeded bugs in the code.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: crates/sync
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint and kernel-target build
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add x86_64-unknown-none
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release --target x86_64-unknown-none
+
+      - name: Unit tests
+        run: cargo test --release
+
+      - name: The same under Miri
+        env:
+          MIRIFLAGS: "-Zmiri-tree-borrows"
+        run: |
+          rustup toolchain install nightly-2026-08-21 --profile minimal --component miri,rust-src
+          cargo +nightly-2026-08-21 miri test --test host
+
+      - name: Lint the loom models
+        run: |
+          for crate in sync time mm; do
+            (cd "../$crate" && RUSTFLAGS="--cfg loom" cargo clippy --release --test loom -- -D warnings)
+          done
+
+      - name: loom models, and the seeded bugs they have to find
+        run: ../../scripts/loom-tests.py
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutation tests (any surviving mutant fails the job)
+        run: |
+          code=0
+          cargo mutants -j 4 --timeout 60 || code=$?
+          echo "cargo-mutants exit code $code"
+          cat mutants.out/missed.txt
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+          [ ! -s mutants.out/missed.txt ]
 
   mm-mutation-tests:
     # Deliberately breaks the code in hundreds of small ways (cargo-mutants);
@@ -252,6 +316,61 @@ jobs:
           path: crates/acpi/mutants.out/
           retention-days: 14
 
+  ucode-tests:
+    # optimal-ucode: hand-made Intel updates and AMD containers, damaged and
+    # random blobs, and random mixes against a plain reading of the rules
+    # (50,000 cases per property); then the vendors' real releases, pinned
+    # by hash (every Intel file must serve the CPU it is named for, and
+    # AMD's patches must be exactly those its README lists) and the blob
+    # the image is given; then mutation tests: every mutant must make a test
+    # fail or hang.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: crates/ucode
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint and kernel-target build
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add x86_64-unknown-none
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release --target x86_64-unknown-none
+
+      - name: Fetch Intel's and AMD's microcode releases
+        run: ../../scripts/fetch-microcode.sh "$RUNNER_TEMP/microcode"
+
+      - name: Unit and property tests, and the vendors' releases
+        env:
+          PROPTEST_CASES: "50000"
+        run: OPTIMAL_UCODE_DIR="$RUNNER_TEMP/microcode" cargo test --release -- --include-ignored
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutation tests (any surviving mutant fails the job)
+        env:
+          PROPTEST_CASES: "300"
+        run: |
+          ulimit -v 3145728
+          code=0
+          cargo mutants -j 4 --timeout 180 || code=$?
+          echo "cargo-mutants exit code $code"
+          cat mutants.out/missed.txt
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+          [ ! -s mutants.out/missed.txt ]
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ucode-mutants
+          path: crates/ucode/mutants.out/
+          retention-days: 14
+
   apic-tests:
     # optimal-apic: hand-worked register values, reference models of the
     # 8259, the I/O APIC's register pair and the SDM's IA32_APIC_BASE
@@ -301,6 +420,161 @@ jobs:
         with:
           name: apic-mutants
           path: crates/apic/mutants.out/
+          retention-days: 14
+
+  console-tests:
+    # optimal-console: hand-worked modes, colours and glyph positions, and
+    # random text drawn on small screens in every pixel format, read back and
+    # compared with a plain model of a page, 20,000 cases per property; then
+    # mutation tests: every mutant must make a test fail or hang.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: crates/console
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint and kernel-target build
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add x86_64-unknown-none
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release --target x86_64-unknown-none
+
+      - name: Unit and property tests (many more random cases than locally)
+        env:
+          PROPTEST_CASES: "20000"
+        run: cargo test --release
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutation tests (any surviving mutant fails the job)
+        env:
+          PROPTEST_CASES: "300"
+        run: |
+          ulimit -v 3145728
+          code=0
+          cargo mutants -j 4 --timeout 180 || code=$?
+          echo "cargo-mutants exit code $code"
+          cat mutants.out/missed.txt
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+          [ ! -s mutants.out/missed.txt ]
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-mutants
+          path: crates/console/mutants.out/
+          retention-days: 14
+
+  pci-tests:
+    # optimal-pci: hand-worked ECAM and port addresses and header fields,
+    # capability walks against a plain reference walk over random pointer
+    # chains (loops, pointers into the header, all ones), and enumeration
+    # of random firmware-numbered topologies (root ports, switches,
+    # conventional bridges, extra root buses, devices that ignore their
+    # device number) that must find exactly what is there, 50,000 cases per
+    # property; then mutation tests: every mutant must make a test fail or
+    # hang. Equivalent mutants are excluded, each with its reason, in
+    # crates/pci/.cargo/mutants.toml.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: crates/pci
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint and kernel-target build
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add x86_64-unknown-none
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release --target x86_64-unknown-none
+
+      - name: Unit and property tests (many more random cases than locally)
+        env:
+          PROPTEST_CASES: "50000"
+        run: cargo test --release
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutation tests (any surviving mutant fails the job)
+        env:
+          PROPTEST_CASES: "300"
+        run: |
+          ulimit -v 3145728
+          code=0
+          cargo mutants -j 4 --timeout 180 || code=$?
+          echo "cargo-mutants exit code $code"
+          cat mutants.out/missed.txt
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+          [ ! -s mutants.out/missed.txt ]
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pci-mutants
+          path: crates/pci/mutants.out/
+          retention-days: 14
+
+  iommu-tests:
+    # optimal-iommu: hand-worked machines and register values, and random
+    # bridge trees against a reference model that walks up from each device
+    # (50,000 cases per property), and the table, command and fault formats
+    # against fields cut out by the specifications' bit numbers; then
+    # mutation tests: every mutant must make a test fail or hang.
+    # Equivalent mutants are excluded, each with its reason, in
+    # crates/iommu/.cargo/mutants.toml.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: crates/iommu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint and kernel-target build
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add x86_64-unknown-none
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release --target x86_64-unknown-none
+
+      - name: Unit and property tests (many more random cases than locally)
+        env:
+          PROPTEST_CASES: "50000"
+        run: cargo test --release
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutation tests (any surviving mutant fails the job)
+        env:
+          PROPTEST_CASES: "300"
+        run: |
+          ulimit -v 3145728
+          code=0
+          cargo mutants -j 4 --timeout 180 || code=$?
+          echo "cargo-mutants exit code $code"
+          cat mutants.out/missed.txt
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+          [ ! -s mutants.out/missed.txt ]
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iommu-mutants
+          path: crates/iommu/mutants.out/
           retention-days: 14
 
   time-tests:

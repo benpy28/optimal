@@ -263,13 +263,70 @@ fn set_isa_mask(irq: u8, masked: bool) -> Result<(), NotRouted> {
         masked || !r.entry.level,
         "ISA IRQ {irq} is level-triggered: claim it with level::claim_isa"
     );
-    let regs = c.ioapics[r.ioapic].expect("a used I/O APIC is mapped");
     let entry = ioapic::Redirection { masked, ..r.entry };
-    let _g = IOAPIC_LOCK.lock();
-    for (reg, v) in entry.writes(r.pin).expect("plan pins are below MAX_PINS") {
-        regs.write(reg, v);
-    }
+    write_pin(c, r.ioapic, r.pin, encode_pin(r.ioapic, r.pin, entry));
     Ok(())
+}
+
+/// Install a raw entry on a pin of a used I/O APIC, without ever leaving a
+/// half-written one unmasked.
+fn write_pin(c: &Controllers, ioapic: usize, pin: u8, (lo, hi): (u32, u32)) {
+    let regs = c.ioapics[ioapic].expect("a used I/O APIC is mapped");
+    let (lo_reg, hi_reg) = ioapic::redirection_regs(pin).expect("pins are below MAX_PINS");
+    let _g = IOAPIC_LOCK.lock();
+    regs.write(lo_reg, lo | ioapic::MASKED);
+    regs.write(hi_reg, hi);
+    regs.write(lo_reg, lo);
+}
+
+/// `entry` as the pin holds it: naming its interrupt remapping entry, if
+/// the I/O APIC's interrupts go through a table that needs that.
+fn encode_pin(ioapic: usize, pin: u8, entry: ioapic::Redirection) -> (u32, u32) {
+    match crate::iommu::pin_index(ioapic, pin) {
+        Some(index) => entry
+            .encode_remapped(index)
+            .expect("pins have the first indices"),
+        None => entry.encode(),
+    }
+}
+
+/// Give a masked pin another entry (still masked), and tell the IOMMU that
+/// remaps its interrupts, if one does.
+fn change_pin(
+    c: &Controllers,
+    ioapic: usize,
+    pin: u8,
+    from: ioapic::Redirection,
+    to: ioapic::Redirection,
+) -> Result<(), String> {
+    crate::iommu::change_pin(ioapic, pin, from, to)?;
+    let masked = ioapic::Redirection { masked: true, ..to };
+    write_pin(c, ioapic, pin, encode_pin(ioapic, pin, masked));
+    Ok(())
+}
+
+/// Before any line is in use: mask every pin of the I/O APIC at this MADT
+/// index, while the format of its entries changes.
+pub fn mask_pins(c: &Controllers, ioapic: usize) {
+    let regs = c.ioapics[ioapic].expect("a used I/O APIC is mapped");
+    let _g = IOAPIC_LOCK.lock();
+    for pin in 0..c.plan.table(ioapic).len() {
+        mask_pin(regs, pin as u8);
+    }
+}
+
+/// Then give them the plan's entries again, for an I/O APIC whose first pin
+/// has the interrupt remapping entry `first`, or in the plain format.
+pub fn restore_pins(c: &Controllers, ioapic: usize, first: Option<u16>) {
+    for (pin, e) in c.plan.table(ioapic).iter().enumerate() {
+        let raw = match first {
+            Some(first) => e
+                .encode_remapped(first + pin as u16)
+                .expect("pins have the first indices"),
+            None => e.encode(),
+        };
+        write_pin(c, ioapic, pin as u8, raw);
+    }
 }
 
 // ---------------------------------------------------------------------------

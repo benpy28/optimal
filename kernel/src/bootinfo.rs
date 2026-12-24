@@ -7,7 +7,9 @@
 //! map, the command line and the framebuffer description into statics, and
 //! afterwards only these copies are used.
 
+use limine::framebuffer::MemoryModel;
 use limine::memory_map::EntryType;
+use optimal_console::screen::{Channel, Mode, Refused, Screen};
 
 use crate::boot;
 use crate::sync::Once;
@@ -77,6 +79,28 @@ pub struct Framebuffer {
     pub height: u64,
     pub pitch: u64,
     pub bpp: u16,
+    /// Its shape and pixel format, if it can be drawn on.
+    pub screen: Result<Screen, Refused>,
+}
+
+/// The module line's string that marks the CPU microcode blob
+/// (bootloader/DESIGN.md, "Microcode module").
+const MICROCODE_STRING: &[u8] = b"microcode";
+
+/// The CPU microcode module, as the bootloader reported it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Microcode {
+    None,
+    /// Physical address and length. The memory is never handed to the
+    /// allocator (frames::reclaim_bootloader_memory leaves it out), because
+    /// every other CPU needs it too, and the boot CPU again after sleep.
+    At {
+        phys: u64,
+        len: u64,
+    },
+    /// More than one module claims to be it, or it is not in memory the
+    /// loader owns.
+    Unusable(&'static str),
 }
 
 pub struct BootInfo {
@@ -92,6 +116,7 @@ pub struct BootInfo {
     pub framebuffer: Option<Framebuffer>,
     /// Physical address of the ACPI RSDP, if the bootloader found one.
     pub rsdp: Option<u64>,
+    pub microcode: Microcode,
 }
 
 impl BootInfo {
@@ -154,6 +179,7 @@ pub fn capture() -> &'static BootInfo {
         cmdline_len: 0,
         framebuffer: None,
         rsdp: None,
+        microcode: Microcode::None,
     };
     for (slot, e) in info.map.iter_mut().zip(entries) {
         *slot = MapEntry {
@@ -177,12 +203,36 @@ pub fn capture() -> &'static BootInfo {
         .get_response()
         .and_then(|r| r.framebuffers().next())
     {
+        let screen = if fb.memory_model() == MemoryModel::RGB {
+            Screen::new(&Mode {
+                width: fb.width(),
+                height: fb.height(),
+                pitch: fb.pitch(),
+                bits_per_pixel: fb.bpp(),
+                red: Channel {
+                    size: fb.red_mask_size(),
+                    shift: fb.red_mask_shift(),
+                },
+                green: Channel {
+                    size: fb.green_mask_size(),
+                    shift: fb.green_mask_shift(),
+                },
+                blue: Channel {
+                    size: fb.blue_mask_size(),
+                    shift: fb.blue_mask_shift(),
+                },
+            })
+        } else {
+            // Limine knows no other model today.
+            Err(Refused::Channels)
+        };
         info.framebuffer = Some(Framebuffer {
             phys: (fb.addr() as u64).wrapping_sub(hhdm),
             width: fb.width(),
             height: fb.height(),
             pitch: fb.pitch(),
             bpp: fb.bpp(),
+            screen,
         });
     }
     // Base revision 3 gives the RSDP's physical address. Older Limine
@@ -193,5 +243,37 @@ pub fn capture() -> &'static BootInfo {
         .map(|r| r.address() as u64)
         .filter(|&a| a != 0)
         .map(|a| if a >= hhdm { a - hhdm } else { a });
+    info.microcode = find_microcode(&info);
     INFO.set(info)
+}
+
+fn find_microcode(info: &BootInfo) -> Microcode {
+    let mut marked = boot::MODULES
+        .get_response()
+        .map_or(&[][..], |r| r.modules())
+        .iter()
+        .filter(|m| m.string().to_bytes() == MICROCODE_STRING);
+    let Some(m) = marked.next() else {
+        return Microcode::None;
+    };
+    if marked.next().is_some() {
+        return Microcode::Unusable("more than one microcode module");
+    }
+    let (phys, len) = ((m.addr() as u64).wrapping_sub(info.hhdm), m.size());
+    // The kernel reads it through its own direct map, which covers what the
+    // memory map lists, so it must be listed. Limine puts a module whose
+    // hash it checked in bootloader-reclaimable memory (seen with 9.6.7),
+    // not in module memory as for the others.
+    let listed = info.memory_map().iter().any(|e| {
+        matches!(e.kind, Kind::KernelAndModules | Kind::BootloaderReclaimable)
+            && phys >= e.base
+            && phys
+                .checked_add(len)
+                .is_some_and(|end| end <= e.base + e.len)
+    });
+    if listed {
+        Microcode::At { phys, len }
+    } else {
+        Microcode::Unusable("the microcode module is outside the loader's memory in the memory map")
+    }
 }

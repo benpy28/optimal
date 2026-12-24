@@ -1,0 +1,30 @@
+# cargo-mutants settings for optimal-iommu.
+#
+# Excluded on purpose, with the reason:
+# - `replace | with ^` where a register value, table entry or command is put
+#   together (the functions below, and the constant KEEPS): each ORs fields
+#   that own disjoint bits (a checked 4 KiB aligned address in 51:12 or
+#   8-byte aligned one in 51:3, 16-bit IDs shifted to their places, single
+#   flags, an opcode), and on disjoint bits OR and XOR give the same value,
+#   so these mutants are equivalent. The layouts are pinned by hand-worked
+#   values and by cutting every field back out in src/suite/formats.rs.
+#   In `Domain::map_same` only the second `|` (the pattern names its column)
+#   is excluded: `^` binds tighter than `|`, so it XORs the address and the
+#   flags of the new entry, which are disjoint. The first one ORs in the old
+#   entry, which can hold the same address, and a test catches it.
+#   Built tables are read back by the model unit in src/suite/build.rs.
+#   (vtd::command, whose fields can overlap, is not excluded.)
+# - The same for the interrupt remapping entries: `entry` and `device_half`
+#   OR fields that own disjoint bits (vector, destination, trigger, delivery
+#   mode, sender; a 128-byte aligned address, length, NMIPass, IntCtl), and
+#   `set` puts an entry into the half of a word it has just cleared. Pinned
+#   by the hand-worked values, the field-by-field property and the model
+#   unit in src/suite/remap.rs.
+# - And for `blocked`: V, TV, the mode and a page's address.
+exclude_re = [
+    "replace \\| with \\^ in (address_register|base_register|root_register|root_legacy|root_scalable|Invalidate::encode|Command::encode|Tables::allow|child|Format::table|Format::page|Domain::entry|dma_half|Tables::attach|control_from_flags|queues_off)",
+    "replace \\| with \\^ in Domain::map$",
+    "domain\\.rs:\\d+:50: replace \\| with \\^ in Domain::map_same$",
+    "replace \\| with \\^ in (entry|set|device_half|blocked)$",
+    "vtd\\.rs:\\d+:\\d+: replace \\| with \\^$",
+]

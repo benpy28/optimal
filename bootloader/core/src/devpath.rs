@@ -8,6 +8,8 @@
 //! whether End Entire (0x7f/0xff) or End Instance (0x7f/0x01), because every
 //! path we touch (a volume's, a file's) names one device.
 
+use crate::protocol as lp;
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum DpError {
     /// A node header could not be read.
@@ -175,12 +177,107 @@ pub fn with_file(path: &[u8], file: &[u16], out: &mut [u8]) -> Result<Option<usi
     Ok(Some(total))
 }
 
+/// Which copy of the loader a loaded image's file path names
+/// (`protocol::LOADER_COPY_*`), by its directory: shim and the loader sit in
+/// the same one, under different file names. The path can be split over
+/// several File Path (4/4) nodes. FAT names ignore case. Anything unusual
+/// is `LOADER_COPY_OTHER`, never a guess.
+pub fn loader_copy(path: &[u8]) -> u64 {
+    let Ok(nodes) = nodes(path) else {
+        return lp::LOADER_COPY_OTHER;
+    };
+    let mut buf = [0u8; 128];
+    let mut len = 0;
+    for n in nodes.filter(|n| (n.typ, n.sub) == (4, 4)) {
+        let chars = n.bytes[4..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&c| c != 0);
+        // A separator belongs before each node, whether or not it has one.
+        for c in core::iter::once(b'\\' as u16).chain(chars) {
+            let c = match u8::try_from(c) {
+                Ok(b'/') => b'\\',
+                Ok(c) if (0x20..0x7f).contains(&c) => c.to_ascii_lowercase(),
+                _ => return lp::LOADER_COPY_OTHER,
+            };
+            if c == b'\\' && len > 0 && buf[len - 1] == b'\\' {
+                continue;
+            }
+            if len == buf.len() {
+                return lp::LOADER_COPY_OTHER;
+            }
+            buf[len] = c;
+            len += 1;
+        }
+    }
+    let Some(cut) = buf[..len].iter().rposition(|&c| c == b'\\') else {
+        return lp::LOADER_COPY_OTHER;
+    };
+    match &buf[..cut] {
+        br"\efi\optimal\loader-a" => lp::LOADER_COPY_A,
+        br"\efi\optimal\loader-b" => lp::LOADER_COPY_B,
+        br"\efi\boot" => lp::LOADER_COPY_FALLBACK,
+        _ => lp::LOADER_COPY_OTHER,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     extern crate std;
     use std::vec;
     use std::vec::Vec;
+
+    fn file(p: &str) -> Vec<u8> {
+        let d: Vec<u8> = p
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        node(4, 4, &d)
+    }
+
+    #[test]
+    fn loader_copy_hand_worked() {
+        let copy = |nodes: &[Vec<u8>]| loader_copy(&[nodes.concat(), END_ENTIRE.to_vec()].concat());
+        let one = |p: &str| copy(&[file(p)]);
+        assert_eq!(
+            one(r"\EFI\optimal\loader-a\optimal-boot.efi"),
+            lp::LOADER_COPY_A
+        );
+        assert_eq!(one(r"\EFI\optimal\loader-b\shimx64.efi"), lp::LOADER_COPY_B);
+        assert_eq!(one(r"\EFI\BOOT\BOOTX64.EFI"), lp::LOADER_COPY_FALLBACK);
+        // FAT ignores case; firmware may double, flip or drop separators.
+        assert_eq!(one(r"\efi\OPTIMAL\Loader-A\x.efi"), lp::LOADER_COPY_A);
+        assert_eq!(one(r"\EFI\\optimal/loader-b/x.efi"), lp::LOADER_COPY_B);
+        assert_eq!(one(r"EFI\Boot\x.efi"), lp::LOADER_COPY_FALLBACK);
+        // Split over nodes, after the partition's node.
+        assert_eq!(
+            copy(&[
+                hard_drive(1, 2, [7; 16]),
+                file(r"\EFI\optimal"),
+                file(r"loader-a\x.efi")
+            ]),
+            lp::LOADER_COPY_A
+        );
+        // Not one of the three directories.
+        for p in [
+            r"\EFI\optimal\loader-a",
+            r"\EFI\optimal\loader-ab\x.efi",
+            r"\EFI\optimal\loader-a\sub\x.efi",
+            r"\x\EFI\BOOT\x.efi",
+            r"\x.efi",
+            "\\EFI\\BO\u{f6}T\\x.efi",
+            "",
+        ] {
+            assert_eq!(one(p), lp::LOADER_COPY_OTHER, "{p}");
+        }
+        assert_eq!(one(&"a".repeat(200)), lp::LOADER_COPY_OTHER);
+        assert_eq!(copy(&[]), lp::LOADER_COPY_OTHER);
+        assert_eq!(loader_copy(&[4, 4]), lp::LOADER_COPY_OTHER);
+    }
 
     fn node(typ: u8, sub: u8, data: &[u8]) -> Vec<u8> {
         let len = 4 + data.len();

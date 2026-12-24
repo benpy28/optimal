@@ -12,6 +12,7 @@ pub mod disk;
 pub mod e820;
 pub mod elf;
 pub mod fat;
+pub mod floorvar;
 #[cfg(test)]
 pub mod fuzzkit;
 pub mod kaslr;
@@ -30,3 +31,4 @@ pub mod tcg;
 pub mod testrng;
 pub mod time;
 pub mod tpmnv;
+pub mod tsccal;

@@ -37,26 +37,27 @@ Rules for the code:
    and `optimal-boot.conf.sig` from the loader's own volume (from `/boot`
    on a single-config volume). Verify the
    signature against the keys compiled into the loader. There is no build
-   or runtime option that skips this check. Measure the loader's SVN and
-   the signing key's ID into PCR 8.
+   or runtime option that skips this check.
 4. Parse the config strictly. Unknown statements, duplicates and bad values
    are errors, never warnings. Refuse it if its SVN is below the floor
    (Security version number, below).
-5. Measure the config into PCR 8.
-6. Pick the entry: the default, or the menu if `timeout` is above 0. The
+5. Pick the entry: the default, or the menu if `timeout` is above 0. The
    menu chooses between signed entries only. It cannot edit a command line.
-7. Measure the chosen entry's id and command line into PCR 8.
-8. Read the kernel and every module. Compare each one's SHA-512 with the
-   config, in constant time, and measure it into PCR 9.
-9. Parse the kernel ELF, scan its Limine requests, check the base revision
+6. Read the kernel and every module. Compare each one's SHA-512 with the
+   config, in constant time. If anything in steps 3 to 6 fails on a volume
+   with slots, go on with the next image that can boot (item 3 below).
+7. Measure the image that boots: the loader's SVN and the signing key's ID,
+   the config, and the chosen entry's id and command line into PCR 8, then
+   the kernel and every module into PCR 9.
+8. Parse the kernel ELF, scan its Limine requests, check the base revision
    (3 to 6) and the paging mode, then pick KASLR placements. Load and
    relocate the kernel.
-10. Build the page tables, the memory map and every response. Take the
-    final memory map and call `ExitBootServices`, retrying up to 16 times if
-    the map key goes stale.
-11. Set the machine state (next section) and leave through the trampoline.
+9. Build the page tables, the memory map and every response. Take the
+   final memory map and call `ExitBootServices`, retrying up to 16 times if
+   the map key goes stale.
+10. Set the machine state (next section) and leave through the trampoline.
 
-Any failure stops the boot with `OPTIMAL-BOOT: FATAL: <reason>` and returns
+A failure with no other image to boot stops the boot with `OPTIMAL-BOOT: FATAL: <reason>` and returns
 to the firmware, so it can try the next boot option. Nothing unverified ever
 runs.
 
@@ -127,6 +128,7 @@ these requests:
 - Framebuffer, modules, RSDP, SMBIOS, EFI system table, EFI memory map, TPM
   event log, date at boot, bootloader performance, TSC frequency, entropy,
   keep IOMMU, and MP (see "Multiprocessor start" below).
+- Optimal Boot's own boot slot request (not in the Limine spec; item 3).
 
 **Memory protection beyond the spec:**
 
@@ -352,7 +354,7 @@ each must fail before its code lands.
   boot of a correctly signed config whose image has a flipped block is
   refused by the kernel (Phase 4 test).
 
-### 2. Security version number and anti-rollback (parts 1 and 2 done)
+### 2. Security version number and anti-rollback (parts 1 to 3 done)
 
 **Done** (`core/src/svn.rs`, `svn.txt`, `scripts/svn-case.sh`):
 
@@ -362,8 +364,8 @@ each must fail before its code lands.
   compiled in next to the trusted keys (both 1 today). The environment
   variables `OPTIMAL_BOOT_LOADER_SVN` and `OPTIMAL_BOOT_MIN_CONFIG_SVN`
   override them for test loaders only. Release builds use the file.
-- **Measurement:** the first PCR 8 event, right after the signature check
-  of the chosen config, is the text
+- **Measurement:** the first PCR 8 event, made once an image has passed every
+  check, is the text
   `optimal-boot svn loader=<n> config-key=<key id>` (the key id is the
   SHA-256 of the Ed25519 public key, 64 lowercase hex digits). The event
   data is the text itself, so a host replay can rebuild it.
@@ -467,15 +469,48 @@ each must fail before its code lands.
   attributes ignored, a counter below its base trusted, the record able to
   lower the floor, the record ignored) must each be caught by a case.
 
+**Done, part 3: the B2 floor variable** (`core/src/floorvar.rs`,
+`scripts/bootstate.py floor`):
+
+- **Where.** `OptimalBootFloor` under Optimal Boot's vendor GUID
+  (`3cca6d73-d5eb-4d0b-bcf8-d3a3ab403d90`, the loader state's), with the
+  attributes non-volatile and boot-services access, exactly. Read only
+  when there is no TPM; on a machine with one the TPM rules above decide,
+  whatever the variable says.
+- **Format.** 20 bytes: the magic `OPTFLR01`, the floor as a little-endian
+  u64, and the CRC-32C of those 16 bytes. The CRC catches a damaged store,
+  not an attacker.
+- **Not a UEFI authenticated variable (settled 3 Dec).** The loader is what
+  writes it, at the second stage of a raise (A/B part 2), so a signing key would have to
+  sit on the machine, readable by the same pre-`ExitBootServices` code
+  that can already write a boot-services variable. The protection is the
+  missing `RUNTIME_ACCESS`: the OS cannot read, write or delete the
+  variable, and any variable the OS creates under that name must carry
+  `RUNTIME_ACCESS`, so the loader refuses every other attribute set
+  (runtime, authenticated-write, append, volatile). This is boot.md's
+  stated B2 limit: it holds against the OS, and against physical attackers
+  only with owner keys.
+- **Outcomes:** well formed with the right attributes: floor =
+  max(minimum, variable). Missing: "not set up yet" (or "cleared" if the
+  loader state records an SRK name, so the TPM was removed or disabled).
+  Damaged, wrong attributes or unreadable: the newest-config rule and a
+  `Floor: WARNING` line.
+- **Tests:** host tests work the 20 bytes by hand (floor 7, CRC checked
+  against `bootstate.py`'s separate CRC-32C), flip every bit, try every
+  attribute set, and fuzz the round trip and single-byte damage.
+  `scripts/svn-case.sh` adds six OVMF boots with the variable written by
+  `bootstate.py`, floor 7: config 7 boots, 6 is refused, 9 boots with the
+  floor still 7, the variable with `RUNTIME_ACCESS` and one with a flipped
+  CRC bit are ignored with the warning, and with a TPM present a variable
+  of 9 is ignored. Four mutants (variable not read, attributes ignored,
+  CRC ignored, variable read with a TPM) must each be caught.
+
 **Not done yet:**
 
-- Part 3, the B2 floor variable `OptimalBootFloor` (authenticated,
-  boot-services-only). Missing or corrupt gives the highest-present rule.
-- With A/B slots (item 3), "the bootable configs on the ESP" becomes every
-  slot's config whose kernel and modules are present and match their
-  hashes. With one config today, it is that config.
-- **Raises:** the loader never raises the floor. User space does, after a
-  health check, exactly as boot.md orders it.
+- **Raising the TPM counter:** the kernel's part (boot.md, "Updates"). The
+  loader leaves the request alone on a machine with a TPM, and does not yet
+  hand the kernel the SVNs it found in the other images. Raising the
+  variable is done: see "Raising the floor" in item 3.
 - **Key revocation:** a revoked config-signing key is removed from the
   trusted set by a loader SVN bump. Its key id is in PCR 8, so the TPM
   policy also sees which key signed. A config signed by a key the loader
@@ -520,6 +555,100 @@ requirements; this is how the loader meets them.
      handled the same way. The loader never loops.
 - **Recovery** boots the newest of the two copies whose config is valid and
   at or above the floor.
+- **Handed to the kernel** through Optimal Boot's own request (ID words
+  `0xd4c356a6a6a69520 0x1c01867cea2b2121` after the common magic,
+  layout `protocol::BootSlot`): the booted slot (none, A, B, recovery-1
+  or recovery-2), the reason (good, trial, fallback, resume, both failed,
+  version exhausted, write failed, newer, unusable), the version of the state now in the
+  variables (so user space writes the next one), the slot's tries left
+  and, since revision 1 of the response, which copy of the loader is
+  running (other, A, B or fallback; see "Loader updates"), and since
+  revision 2 the floor stored in the TPM counter or the floor variable (0
+  with neither). The boot disk's GPT GUID is not repeated: the executable file
+  response already carries it, and the slots share the kernel's ESP. The
+  BIOS stage and single-config volumes answer "none".
+- **Floor without an authority** (item 2: no TPM counter or floor
+  variable to read). The newest config that can boot sets the floor,
+  wherever it is, so it also has to be what boots:
+  1. After this boot's choice is made as above, the loader reads the
+     signed configs of the other slot and the recovery copies. One counts
+     if its SVN is higher than the choice's, its default entry's kernel and
+     modules match their hashes, and it can boot now. The files of configs
+     that are not newer are not read, since they cannot raise the floor.
+  2. "Can boot now" leaves out a slot that is bad or out of tries, so a
+     security update that hangs does not lock out the slot it falls back
+     to, and a slot on trial when the state cannot be written. The state is
+     root-writable, but this gives nothing away: whoever can forge it can
+     also delete the newer config.
+  3. If one counts, the newest boots instead (a slot before a recovery copy
+     of the same SVN) with the reason "newer". A slot on trial uses one of
+     its tries, written first; the first choice gets its try back; a
+     pending hibernation image is given up.
+- **An image that cannot boot gives way to the next one that can.** The
+  config or its signature is missing or damaged, a file of the chosen entry
+  is missing or does not match its hash, or the config is below the floor.
+  The loader prints why, then takes the other slot if it can boot now, else
+  the newest recovery copy; without a floor authority it takes the newest
+  image first, since that one sets the floor. An image is only taken if its
+  config is at or above the floor and its default entry's files match.
+  - A slot on trial uses one of its tries, written first. A damaged slot on
+    trial keeps the try it used, so it runs out of them. The loader does
+    not mark a slot bad: a failed read can pass, and the flag is user
+    space's. The kernel is told the reason ("unusable").
+  - Each round rules out the directory that failed, so the loader stops
+    after at most the four there are, with the first failure's message. A
+    single-config volume has nowhere else to go and stops at once.
+  - Nothing is measured until an image's files are loaded and checked, so
+    PCR 8 and 9 hold the image that boots and nothing of a refused one.
+- **Safe-mode entry.** An entry whose command line has the word
+  `optimal.safe=1` is a safe-mode entry (the same signed word tells the
+  kernel). It cannot be the default entry: its boots use no try, so booting
+  it unasked would turn boot counting off.
+  - The menu offers it for 5 s, even with `timeout 0`, when an earlier
+    start seems to have failed: the slot is on trial and has used a try
+    before this boot, or this boot is a fallback from the other slot.
+  - A slot's try is used and written before its config is read, so a hang in
+    the loader still counts. Picking safe mode then writes the state again
+    with the try given back. If that write fails, the try stays used and
+    the loader says so. Flags and the floor are never touched.
+- **Loader updates (the loader's part).** The loader has two copies of its
+  own, `\EFI\optimal\loader-a\optimal-boot.efi` and
+  `\EFI\optimal\loader-b\optimal-boot.efi`, each with a `Boot####` entry,
+  and a third at the firmware's fallback path `\EFI\BOOT\BOOTX64.EFI`. An
+  update is written over the copy that is not running and started once
+  through `BootNext`. The firmware deletes `BootNext` before it starts the
+  entry (UEFI 2.10, 3.1.2), so a new loader that hangs is followed by the
+  old one from `BootOrder` on the next boot, and one the firmware cannot
+  load is followed by the old one on the same boot. `BootOrder` changes
+  only after user space has marked the new copy good.
+  - The loader's part is to know which copy it is, from the directory in
+    its own loaded-image path, and to tell the kernel, so user space can
+    tell a trial that worked from one that fell back. It never writes
+    `BootNext`, `BootOrder` or a `Boot####` entry.
+  - All copies read the same slots and the same loader state.
+- **Raising the floor (no TPM).** The second of boot.md's two stages. After
+  the first, user space leaves "commit SVN n" in the state. The next normal
+  boot settles it once the image to boot is loaded and checked:
+  1. It reads the signed configs of both slots and both recovery copies. If
+     all four verify and are at SVN n or above, it writes n to
+     `OptimalBootFloor`, reads it back, then clears the request. A variable
+     that is damaged or that the OS made is deleted first.
+  2. If one is older or does not verify, the request is cleared, the floor
+     stays and the console says so. A variable already at n or above is
+     never lowered; only the request is cleared.
+  3. If the power goes between the two writes, the next boot finds the
+     variable at n and clears the request. If either write fails, the
+     request stays for the next boot.
+  - A resume from hibernation, a safe-mode boot and a machine with a TPM
+    leave the request alone.
+  - The OS cannot read the variable, so the kernel is told the stored floor
+    in the boot slot response. That is how user space learns whether its
+    request was granted or dropped.
+  - A forged request can only raise the floor to an SVN that every image on
+    the machine already meets. On a machine with no floor variable yet, the
+    raise replaces the newest-config rule with n, which may be lower than
+    the newest config; whoever can forge the request could also delete that
+    config.
 - **Not trusted for security:** a forged state can only pick between
   signed, above-floor slots and the recovery image.
 - **Tests:** host tests work the record layout and every decision by hand,
@@ -531,26 +660,52 @@ requirements; this is how the loader meets them.
   kernel never gets marked good (three boots of B, then A), a bad flag, both
   slots failed (the newer recovery copy), both failed with the newer copy's
   config torn (the older copy), a torn
-  second variable and a newer second variable. Six mutants must each be
-  caught by a case.
+  second variable and a newer second variable. Two more cases boot through
+  the firmware-quirk injector with `setvar-fail`, which makes every
+  SetVariable on the vendor GUID return EFI_OUT_OF_RESOURCES (a full
+  variable store) until ExitBootServices and counts the refusals: slot B
+  on trial with A good boots A and leaves the state as it was, and with no
+  state at all (no slot ever good) the newer recovery copy boots. A case
+  only counts if the injector reports at least one refused write. Every
+  case also checks what the conformance kernel was handed (slot, reason,
+  state version, tries left) against values worked out by hand. Seven
+  cases put a higher SVN outside the slot chosen first: it boots if it can
+  (slot B, a recovery copy, both slots on trial), and does not count if it
+  is out of tries, has a kernel that does not match its hash, is on trial
+  while state writes are refused, or a floor variable exists. Eight
+  cases damage images or put them below the floor and check what boots
+  instead, the tries, the refusal when nothing is left, and (with a swtpm)
+  PCR 8 and 9 against a host replay of the image that booted. Three cases
+  cover the safe-mode entry: offered, picked with real key presses through
+  QEMU's monitor, and not shown for a good slot. Four cases cover the
+  loader copies, with the boot entries and `BootNext` set by
+  `scripts/bootstate.py loaders`: a trial of copy B runs once and the next
+  boot is copy A, a copy B that hangs after `ExitBootServices` (the
+  injector's `hang`) is followed by copy A, a copy B cut short is refused
+  by the firmware and copy A runs on the same boot, and with both copies
+  gone the fallback copy boots. Eleven cases cover the floor raise: granted
+  (and the boot after it), granted with no variable yet, on a trial boot
+  and over a variable the OS made; dropped for an older image and for a
+  config that does not verify; already done; and left alone when writes are
+  refused, on a resume, in safe mode and with a TPM. Thirty-six mutants must
+  each be caught by a case.
 
 **Not done yet:**
 
-- A failing state write in a boot test (needs a quirk-injector hook on
-  `SetVariable`), and a power cut during the write on a real boot (the
-  torn-write property is tested on the host).
-- Handing the booted slot, the reason and the boot disk's GPT GUID to the
-  kernel (a new Optimal-specific request), so user space can mark the slot
-  good or bad.
-- The safe-mode entry, whose boots leave tries, flags and the floor alone.
-- Counting every slot's and recovery copy's config for the SVN floor's
-  "highest present" rule (today: this boot's candidates).
-- **Loader updates** with their own trial: two loader directories
-  (`\EFI\optimal\loader-a`, `loader-b`), two `Boot####` entries and
-  `\EFI\BOOT\BOOTX64.EFI` as the fallback. A new loader is first started
-  through `BootNext`; `BootOrder` changes only after user space marks it
-  good. Test: a loader that hangs after `ExitBootServices` is back on the
-  old loader on the next boot.
+- A power cut during the state or floor write on a real boot (the torn-write
+  property is tested on the host; the failing write is tested on a boot).
+- Offering safe mode after a slot already marked good crashes or fails its
+  health check: that needs user space to leave a note in the loader state
+  (F13, Phase 12).
+- Falling back from a kernel whose files match but that the handoff refuses
+  (a malformed ELF, or no room for it): the loader stops with an error.
+- Loader updates, user space's part: writing the new copy, its `Boot####`
+  entry and `BootNext`, using the loader tries counter in the state, and
+  changing `BootOrder` once the new loader is marked good (boot.md,
+  "The system image"; stand-in at Phase 4b, update client at Phase 7).
+- A boot test of a new loader that stops with its own error during its
+  trial. It returns to the firmware after a key press or 30 s, and the
+  firmware should go on to `BootOrder`, so to the old copy.
 
 ### 4. PIN entry page
 

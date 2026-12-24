@@ -11,5 +11,9 @@ description = "Memory-management logic for the Optimal kernel: the physical fram
 # Property-based testing against simple reference models (MIT OR Apache-2.0).
 proptest = { version = "1", default-features = false, features = ["std"] }
 
+[target.'cfg(loom)'.dev-dependencies]
+# Explores the interleavings of threads (MIT).
+loom = "0.7"
+
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }

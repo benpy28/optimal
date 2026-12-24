@@ -1,0 +1,221 @@
+# What is proved or model-checked, and how far (design/verification.md).
+#
+# So far this lists the loom models only; the Kani proofs of crates/mm run in
+# the kernel workflow and are not listed yet. scripts/loom-tests.py reads it
+# and fails if
+# - a model fails, or did not reach exactly the `states` listed for it,
+# - a crate has a loom model that is not listed, or a listed one is gone,
+# - a model has no seeded bug, or passes with one of them in the code, or
+#   fails for another reason than the one given.
+#
+# target       the row in design/verification.md it is part of.
+# preemptions  how many times, at most, a thread is stopped where it could go
+#              on. The clock's models have a limit because without one they
+#              take more than minutes.
+#
+# What loom leaves out, even with no limit on preemptions:
+# - It skips orders that it takes to be the same as one it has tried, but it
+#   remembers only the last access to each location. If a thread loads one and
+#   then updates it, its own load hides an earlier load by another thread, and
+#   loom never tries the update before that one. (Seen with loom 0.7.3 on 24
+#   December 2026: the page walker's update was never tried before protect's
+#   read, and a seeded bug got through. The walker now reads with an update,
+#   and Seq's writer needs no load of its count.) The clock's writer still
+#   loads the words it then stores, so this can hide orders of those from the
+#   models of crates/time.
+# - It does not produce every weak-memory outcome Rust allows; its
+#   documentation names a load that sees a later store of another thread.
+# So a model that passes is strong evidence and no proof, and the seeded bugs
+# show what it does find.
+#
+# Not checked by these: the kernel builds the same sources with core's atomics
+# and cells in place of loom's, and its own way to turn interrupts off (the
+# model's is crates/sync/src/model.rs). One CPU and one interrupt each; more CPUs come with
+# Phase 2.
+
+[[loom]]
+crate = "sync"
+test = "a_lock_keeps_the_handler_out"
+target = "3a"
+preemptions = "unlimited"
+states = ["handler first", "handler between", "handler last"]
+
+[[loom.bug]]
+what = "the lock leaves interrupts on"
+file = "src/spin.rs"
+edits = [["let were_on = I::disable();", "let were_on = false;"]]
+fails = "a handler waits for what it interrupted"
+
+[[loom]]
+crate = "sync"
+test = "nested_locks_keep_interrupts_off"
+target = "3a"
+preemptions = "unlimited"
+states = ["handler first", "handler last"]
+
+[[loom.bug]]
+what = "unlocking turns interrupts on whatever they were"
+file = "src/spin.rs"
+edits = [["if self.were_on {", "if true {"]]
+fails = "interrupts were on already"
+
+[[loom]]
+crate = "sync"
+test = "once_is_whole_or_absent"
+target = "3a"
+preemptions = "unlimited"
+states = ["not set yet", "set"]
+
+[[loom.bug]]
+what = "it says it is set before the value is written"
+file = "src/once.rs"
+edits = [["compare_exchange(UNINIT, RUNNING,", "compare_exchange(UNINIT, DONE,"]]
+fails = "Concurrent read and write accesses"
+
+[[loom]]
+crate = "sync"
+test = "a_reader_never_sees_half_a_change"
+target = "3a"
+preemptions = "unlimited"
+states = ["old", "new", "read again"]
+
+[[loom.bug]]
+what = "the reader does not look at the count again"
+file = "src/seq.rs"
+edits = [["if self.count.load(Ordering::Relaxed) == before {", "if true {"]]
+fails = "half a change"
+
+[[loom.bug]]
+what = "the reader does not mind an odd count"
+file = "src/seq.rs"
+edits = [["if before & 1 == 0 {", "if true {"]]
+fails = "half a change"
+
+[[loom.bug]]
+what = "the reader's fence is gone"
+file = "src/seq.rs"
+edits = [["fence(Ordering::Acquire);", ""]]
+fails = "half a change"
+
+[[loom.bug]]
+what = "the writer's fence is gone"
+file = "src/seq.rs"
+edits = [["fence(Ordering::SeqCst);", ""]]
+fails = "half a change"
+
+[[loom]]
+crate = "sync"
+test = "a_handler_never_waits_for_a_change"
+target = "3a"
+preemptions = "unlimited"
+states = ["old", "new"]
+
+[[loom.bug]]
+what = "changing the words leaves interrupts on"
+file = "src/spin.rs"
+edits = [["let were_on = I::disable();", "let were_on = false;"]]
+fails = "a handler waits for what it interrupted"
+
+[[loom]]
+crate = "time"
+test = "time_never_goes_back_over_a_rebase"
+target = "3a"
+preemptions = 6
+states = ["both before", "between", "both after", "read again"]
+
+[[loom.bug]]
+what = "the counter is read before the change begins"
+file = "src/live.rs"
+edits = [
+    ["        // Read inside the change:", "        let at = counter();\n        // Read inside the change:"],
+    ["old.rebase(counter(), freq)", "old.rebase(at, freq)"],
+]
+fails = "back to"
+
+[[loom.bug]]
+what = "the reader takes its reading after the read"
+file = "src/live.rs"
+edits = [
+    ["        self.0.read(|w| {\n            let fallback", "        let (fallback, t) = self.0.read(|w| {\n            let fallback"],
+    ["            counter(fallback).map(|raw| t.ns(raw))\n        })", "            (fallback, t)\n        });\n        counter(fallback).map(|raw| t.ns(raw))"],
+]
+fails = "back to"
+
+[[loom]]
+crate = "time"
+test = "a_reading_belongs_to_its_counter"
+target = "3a"
+preemptions = 6
+states = ["tsc", "fallback", "moved between"]
+
+[[loom.bug]]
+what = "which counter is in use comes from a read before"
+file = "src/live.rs"
+edits = [["        self.0.read(|w| {\n            let fallback = w.get(FALLBACK) != 0;", "        let fallback = self.fallback();\n        self.0.read(|w| {"]]
+fails = "converted with the other's"
+
+[[loom]]
+crate = "time"
+test = "a_frequency_belongs_to_its_counter"
+target = "3a"
+preemptions = 6
+states = ["tsc", "fallback"]
+
+# What crate::clock::counter did until 24 December 2026.
+[[loom.bug]]
+what = "the frequency comes from a second read"
+file = "src/live.rs"
+edits = [["Freq::new(num, den)", "Freq::new(self.0.read(|w| w.get(NUM)), den)"]]
+fails = "left == right"
+
+[[loom]]
+crate = "mm"
+test = "unmap_loses_no_dirty_bit"
+target = "1"
+preemptions = "unlimited"
+states = ["the walker changed an A/D bit", "it found the page gone"]
+
+[[loom.bug]]
+what = "unmap reads the entry, then clears it"
+file = "src/paging.rs"
+edits = [["let old = mem.swap(table, i, 0);", "let old = mem.read(table, i);\n        mem.swap(table, i, 0);"]]
+fails = "left == right"
+
+[[loom]]
+crate = "mm"
+test = "write_protecting_loses_no_dirty_bit"
+target = "1"
+preemptions = "unlimited"
+states = ["the walker changed an A/D bit", "it found the page read-only"]
+
+[[loom.bug]]
+what = "protect reads the entry, then replaces it"
+file = "src/paging.rs"
+edits = [["Ok(Used::of(mem.swap(table, i, new)))", "mem.swap(table, i, new);\n        Ok(Used::of(e))"]]
+fails = "left == right"
+
+[[loom]]
+crate = "mm"
+test = "a_write_is_in_the_old_entry_or_the_new"
+target = "1"
+preemptions = "unlimited"
+states = ["in the old entry", "in the new entry"]
+
+[[loom.bug]]
+what = "protect copies the bits it read into the new entry"
+file = "src/paging.rs"
+edits = [["Ok(Used::of(mem.swap(table, i, new)))", "Ok(Used::of(mem.swap(table, i, new | (e & (ACCESSED | DIRTY)))))"]]
+fails = "lost or counted twice"
+
+[[loom]]
+crate = "mm"
+test = "mapping_disturbs_no_walk"
+target = "1"
+preemptions = "unlimited"
+states = ["the new page was there", "the new page was not there yet"]
+
+[[loom.bug]]
+what = "map writes the entry in two steps"
+file = "src/paging.rs"
+edits = [["        mem.write(table, index(virt, leaf), e);", "        mem.write(table, index(virt, leaf), PRESENT);\n        mem.swap(table, index(virt, leaf), e);"]]
+fails = "left == right"

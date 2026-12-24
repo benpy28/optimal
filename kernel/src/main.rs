@@ -1,8 +1,9 @@
 //! Optimal kernel.
 //!
 //! Boot order: serial (so we can report anything), CPU tables and exception
-//! handling, hardware protections, then whatever the command line asks for:
-//! the normal boot, the in-kernel test suite, or a deliberate crash test.
+//! handling, hardware protections, memory, the screen, the devices, then
+//! whatever the command line asks for: the normal boot, the in-kernel test
+//! suite, or a deliberate crash test.
 
 #![no_std]
 #![no_main]
@@ -15,11 +16,17 @@ mod backtrace;
 mod boot;
 mod bootinfo;
 mod clock;
+mod console;
 mod crashtest;
+mod dma;
+mod drift;
+mod iommu;
 mod irq;
 #[cfg(feature = "ktest")]
 mod ktest;
+mod microcode;
 mod mm;
+mod pci;
 mod serial;
 mod sync;
 #[cfg(feature = "ktest")]
@@ -35,7 +42,9 @@ pub const BOOT_OK: &str = "OPTIMAL: kernel booted";
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
     serial::init();
-    crate::println!();
+    // Firmware or the bootloader may have left the port in mid-line.
+    serial::write_byte(b'\r');
+    serial::write_byte(b'\n');
     crate::println!("Optimal kernel {}", env!("CARGO_PKG_VERSION"));
 
     // SAFETY: first thing on the boot CPU, interrupts are still disabled.
@@ -56,7 +65,11 @@ extern "C" fn kmain() -> ! {
         crate::println!("bootloader: {} {}", info.name(), info.version());
     }
     let info = bootinfo::capture();
+    console::found(info);
     report_memory(info);
+    if let Some(name) = boot::arg(info.cmdline(), "crashtest") {
+        crashtest::run_early(name);
+    }
     // SAFETY: once, on the boot CPU, after the frame allocator is up; kmain
     // keeps nothing on this stack that kmain_on_own_tables needs.
     unsafe { mm::paging::build_and_switch(info, kmain_on_own_tables) }
@@ -64,10 +77,12 @@ extern "C" fn kmain() -> ! {
 
 /// The rest of boot, on the kernel's own page tables and boot stack.
 extern "C" fn kmain_on_own_tables() -> ! {
-    mm::paging::finish_switch();
     let info = bootinfo::get();
+    mm::paging::finish_switch();
+    console::moved(info);
     let reclaimed = mm::frames::reclaim_bootloader_memory(info);
     mm::heap::init(mm::paging::random_u64());
+    console::init(info);
     let l = mm::paging::layout();
     crate::println!(
         "paging: own tables on; kernel W^X by section, direct map {}, {} pages; {} KiB of bootloader memory reclaimed",
@@ -94,6 +109,9 @@ extern "C" fn kmain_on_own_tables() -> ! {
         l.direct_map,
         l.boot_stack_top
     );
+    // Before anything is decided from the CPU's features or its microcode
+    // revision (the timer's erratum check, and later the mitigations).
+    microcode::report(&microcode::init(info));
     acpi::report(acpi::init(info));
     #[cfg(feature = "ktest")]
     if let Some(words) = boot::arg(info.cmdline(), "irqdirt") {
@@ -103,6 +121,19 @@ extern "C" fn kmain_on_own_tables() -> ! {
     let t = time::init(info);
     time::report(t);
     clock::init(t);
+    let found = pci::init(info);
+    pci::report(found);
+    pci::acs::report(found, pci::acs::init(found));
+    iommu::report(iommu::init(info));
+    let quiet = dma::init(info);
+    dma::report(quiet);
+    iommu::report_blocking(iommu::block(info, quiet));
+    iommu::poll_faults();
+    dma::ports::init(found);
+    iommu::storm::init();
+    // After the IOMMUs: until interrupts go through them no pin or message
+    // is in use, so none has to be moved while it is. The HPET's message
+    // also depends on what they do.
     timer::report(timer::init(t));
     // With a faked CPUID claim the clock runs wrong until the refinement
     // replaces it, so the tests start after it (crate::time::fake).
@@ -117,7 +148,6 @@ extern "C" fn kmain_on_own_tables() -> ! {
     if time::fake::current().fault.is_some() {
         time::watchdog::tests::wait_for_the_fault();
     }
-    paint_screen(info);
 
     let cmdline = info.cmdline();
     if let Some(name) = boot::arg(cmdline, "crashtest") {
@@ -125,9 +155,24 @@ extern "C" fn kmain_on_own_tables() -> ! {
     }
 
     #[cfg(feature = "ktest")]
+    if boot::arg(cmdline, "hotplug").is_some() {
+        dma::swap::run();
+    }
+    #[cfg(feature = "ktest")]
+    if boot::arg(cmdline, "faultstorm").is_some() {
+        iommu::edu::storm();
+    }
+    #[cfg(feature = "ktest")]
+    if boot::arg(cmdline, "hostile").is_some() {
+        iommu::hostile::run();
+    }
+    #[cfg(feature = "ktest")]
     ktest::run_all();
 
     crate::println!("{BOOT_OK}");
+    if let Some(seconds) = boot::arg(cmdline, "drift") {
+        drift::run(seconds);
+    }
     idle();
 }
 
@@ -140,6 +185,8 @@ fn idle() -> ! {
         arch::cpu::halt_forever();
     }
     loop {
+        iommu::poll_faults();
+        dma::ports::poll();
         // Checked with interrupts off, then enabled and halted in one
         // step, so news that arrives in between still wakes us.
         arch::cpu::interrupts_disable();
@@ -150,6 +197,10 @@ fn idle() -> ! {
                 time::refine::report();
             }
             time::watchdog::report();
+            continue;
+        }
+        if !iommu::storm::rest() {
+            arch::cpu::interrupts_enable();
             continue;
         }
         arch::cpu::enable_and_halt();
@@ -181,37 +232,9 @@ fn report_memory(info: &bootinfo::BootInfo) {
     );
 }
 
-/// Fill the screen with a dark blue and draw a lighter band across the
-/// middle, so a real PC visibly shows the kernel is in control.
-fn paint_screen(info: &bootinfo::BootInfo) {
-    let Some(fb) = info.framebuffer else {
-        crate::println!("screen: none (headless)");
-        return;
-    };
-    crate::println!("screen: {}x{} @ {} bpp", fb.width, fb.height, fb.bpp);
-    if fb.bpp != 32 {
-        return;
-    }
-    let (w, h, pitch) = (fb.width, fb.height, fb.pitch);
-    let base = mm::frames::phys_to_virt(fb.phys) as *mut u8;
-    for y in 0..h {
-        let colour: u32 = if y > h * 9 / 20 && y < h * 11 / 20 {
-            0x3d7eff
-        } else {
-            0x0b1626
-        };
-        for x in 0..w {
-            let offset = (y * pitch + x * 4) as usize;
-            // SAFETY: (x, y) is inside the framebuffer, which the kernel maps
-            // write-combining in its direct map; each pixel is 4 bytes at
-            // `pitch` bytes per row.
-            unsafe { base.add(offset).cast::<u32>().write_volatile(colour) };
-        }
-    }
-}
-
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    console::crash();
     #[cfg(feature = "ktest")]
     if let Some(test) = ktest::current_name() {
         crate::println!("KTEST FAIL {test}");
