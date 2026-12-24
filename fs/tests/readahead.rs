@@ -260,3 +260,48 @@ fn a_device_that_refuses_long_reads_still_works() {
     }
     assert!(fs.io_stats().nodes_ahead_used > used);
 }
+
+#[test]
+fn dropping_caches_drops_what_was_read_ahead() {
+    // After the drop every node must come from the device again. All copy 0s
+    // are damaged at that point, so a node served from memory shows up as
+    // a missing report.
+    let (img, d) = volume(false, FILES);
+    let mut fs = mount(img, false, 8192);
+    let blocks = meta_blocks(&mut fs);
+    for i in 0..50 {
+        stat(&mut fs, d, i);
+    }
+    let s = fs.io_stats();
+    assert!(s.nodes_ahead - s.nodes_ahead_used > 50, "{s:?}");
+    for &(p0, _) in &blocks {
+        fs.device_mut().dev.image_mut()[p0 as usize * BS + 7] ^= 1;
+    }
+    fs.drop_caches();
+    for i in 0..FILES {
+        stat(&mut fs, d, i);
+    }
+    let bad = fs.io_stats().bad_copies;
+    assert!(bad + 10 >= blocks.len() as u64, "{bad} of {}", blocks.len());
+}
+
+#[test]
+fn scattered_leaves_still_save_requests_without_much_waste() {
+    // Tiny commits scatter a parent's leaves across their chunks, so much
+    // of a span is blocks that belong to nobody here.
+    let (img, d) = volume(false, 100);
+    let mut fs = mount(img, false, 8192);
+    let a = fs.io_stats();
+    assert_eq!(fs.readdir(d).unwrap().len(), FILES as usize);
+    let b = fs.io_stats();
+    let requests = b.read_requests - a.read_requests;
+    let used = requests + b.nodes_ahead_used - a.nodes_ahead_used;
+    let blocks = b.blocks_read - a.blocks_read;
+    println!("{used} nodes, {requests} requests, {blocks} blocks");
+    assert!(used > 200, "{used} nodes: too small a tree to say anything");
+    assert!(
+        requests * 5 <= used * 4,
+        "{requests} requests, {used} nodes"
+    );
+    assert!(blocks <= used * 2, "{blocks} blocks, {used} nodes");
+}

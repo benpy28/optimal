@@ -433,7 +433,6 @@ impl<D: BlockDevice> Store<D> {
             b
         };
         self.io.stats.nodes_ahead += near.len() as u64;
-        self.ahead.gaps(hi - lo - 1 - near.len() as u64);
         for q in &near {
             self.ahead.put(*q, block(q.addr));
         }

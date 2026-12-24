@@ -120,13 +120,6 @@ impl ReadAhead {
         self.misses = 0;
     }
 
-    /// `n` blocks were read only because they lay between wanted ones.
-    pub fn gaps(&mut self, n: u64) {
-        for _ in 0..n {
-            self.tally(false);
-        }
-    }
-
     pub fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
