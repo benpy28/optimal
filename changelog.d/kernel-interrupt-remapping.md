@@ -6,3 +6,4 @@
 - What an interrupt can do in the middle of the kernel's locks, one-time initialisation and clock is now model-checked with loom, and so are the page tables against the CPU's own updates of them: 12 models in `proofs.toml`, each of which also has to fail with a known bug put in the code (16 of them). loom does not try every possible order; the file says what it leaves out.
 - Fixed: a clock fallback that interrupted two reads of the clock's state at the wrong moment could pair the TSC with the other counter's frequency, or convert a TSC reading as if it were the other counter's.
 - Unmapping a page or changing its permissions no longer loses an accessed or dirty bit the CPU sets at that moment. Nothing uses these bits yet.
+- Boot images carry the kernel without its debug sections, 0.6 MB instead of 9.5 MB. The bootloader reads the whole file into memory, and with them it ran out on a UEFI PC with 128 MiB.

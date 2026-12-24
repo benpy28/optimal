@@ -26,7 +26,10 @@ make_iso() {
     local root
     root="$(mktemp -d "$BUILD/iso_root.XXXXXX")"
     mkdir -p "$root/boot/limine" "$root/EFI/BOOT"
-    cp "$kernel" "$root/boot/optimal-kernel"
+    # Without the debug sections: Limine reads the whole file into memory, and
+    # with them (nine tenths of it) a UEFI PC with 128 MiB ran out. They stay
+    # in build/ for debugging.
+    objcopy --strip-debug "$kernel" "$root/boot/optimal-kernel"
     sed "s|^\(    kernel_path:.*\)$|\1\n    cmdline: ${cmdline}|" boot/limine.conf > "$root/boot/limine/limine.conf"
     local blob n=0
     for blob in "$@"; do
