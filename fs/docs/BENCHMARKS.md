@@ -155,8 +155,10 @@ artifact.
   free on these runners, the median is set by the extra block, MAC and
   copy (we have not profiled ext4's side of this case). The tail (P99) is better on OptimalFS. Encrypted, the
   median is about even, because ext4 pays dm-crypt. It also writes 1.1 to
-  1.4× the bytes. Packing a lone small fsync into one block would remove
-  the extra block.
+  1.4× the bytes. The extra block can't be packed away for this workload: the
+  4 KiB of new data plus its record is more than the 4,040 bytes of
+  records one log block carries. Logging only the bytes that changed would
+  bring a smaller change down to one block. That is open.
 - **fsync-bg whole loop: 2.4 to 3.1× slower,** although its fsyncs are
   about 13× faster at P99 and 70 to 300× faster at P99.9. OptimalFS writes the 2 GiB stream inline
   on the caller's thread once the 64 MiB dirty limit is reached, with MACs
