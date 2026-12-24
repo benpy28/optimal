@@ -26,7 +26,10 @@ fn usable(phys: u64) -> bool {
         Err(_) => false,
     };
     let in_microcode = match bootinfo::get().microcode {
-        Microcode::At { phys: s, len } => s < phys + PAGE_SIZE && phys < s + len,
+        // Its pages, whichever byte of a page `phys` is.
+        Microcode::At { phys: s, len } => {
+            (s & !(PAGE_SIZE - 1)) <= phys && phys < (s + len).next_multiple_of(PAGE_SIZE)
+        }
         _ => false,
     };
     bootinfo::get().memory_map().iter().any(|e| {
