@@ -9,7 +9,7 @@ use optimal_pci::caps::{self, Cap};
 use optimal_pci::header::{self, Layout};
 use optimal_pci::scan::{self, Space};
 
-use super::{EcamSpace, LegacySpace, Mechanism, get, legacy_present, legacy_read};
+use super::{EcamSpace, LegacySpace, Mechanism, get, legacy_present, legacy_read, warning_line};
 use crate::ktest;
 use crate::mm::paging;
 
@@ -35,8 +35,15 @@ const I440FX: &[(u8, u8, u16, u16, u8, u8)] = &[
 ktest!(pci_finds_the_chipset_functions, {
     let p = get();
     let host = p.read(0, bdf(0, 0, 0), header::ID);
+    // q35 has ECAM, but the kernel can only find it through the MCFG: with
+    // none (acpi-mcfg-missing) the legacy ports must be used instead.
+    let mcfg = match crate::acpi::get() {
+        Ok(a) => a.mcfg.as_ref().is_some_and(|m| !m.entries.is_empty()),
+        Err(_) => false,
+    };
     let (expect, mechanism) = match host {
-        0x29C0_8086 => (Q35, Mechanism::Ecam),
+        0x29C0_8086 if mcfg => (Q35, Mechanism::Ecam),
+        0x29C0_8086 => (Q35, Mechanism::Legacy),
         0x1237_8086 => (I440FX, Mechanism::Legacy),
         other => panic!("unknown host bridge {other:#010x}: not a QEMU q35 or pc machine"),
     };
@@ -149,4 +156,45 @@ ktest!(pci_ecam_is_mapped_uncached_in_2mib_pages, {
         // Nothing mapped right after it.
         assert!(paging::translate(w.virt + len).is_none());
     }
+});
+
+/// One function, 00:00.0, whose capability list loops: 40h points to 50h,
+/// which points back to 40h (seen on real devices with broken firmware;
+/// QEMU's devices cannot be made to do it). Everything else reads as
+/// nothing there.
+struct LoopingCaps;
+
+impl Space for LoopingCaps {
+    fn read(&mut self, b: Bdf, offset: u16) -> u32 {
+        if b != bdf(0, 0, 0) {
+            return u32::MAX;
+        }
+        match offset {
+            0x00 => 0x1234_8086,
+            // Status bit 4: there is a capability list.
+            0x04 => 0x0010_0000,
+            // Class ff (unassigned), header type 0, single function.
+            0x08 => 0xFF00_0000,
+            0x34 => 0x40,
+            // ID 05h (MSI), next 50h; ID 09h (vendor), next 40h.
+            0x40 => 0x0000_5005,
+            0x50 => 0x0000_4009,
+            _ => 0,
+        }
+    }
+    fn has_bus(&self, bus: u8) -> bool {
+        bus == 0
+    }
+}
+
+// The scan keeps the two capabilities it found, stops at the loop with a
+// warning, and the warning reads as the boot log prints it.
+ktest!(pci_looping_capability_list_is_cut_and_reported, {
+    let s = scan::scan(&mut LoopingCaps);
+    assert_eq!(s.functions.len(), 1);
+    assert_eq!(s.warnings.len(), 1);
+    assert_eq!(
+        warning_line(2, &s.warnings[0]),
+        "pci: warning: 0002:00:00.0 capability list cut short: 0x50 loops back to 0x40"
+    );
 });
