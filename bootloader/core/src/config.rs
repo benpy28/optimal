@@ -32,6 +32,8 @@ pub const MAX_CMDLINE: usize = 4096;
 pub const MAX_TITLE: usize = 64;
 pub const MAX_ID: usize = 32;
 pub const MAX_TIMEOUT: u32 = 60;
+/// The command line word that marks a safe-mode entry.
+pub const SAFE_WORD: &str = "optimal.safe=1";
 pub const MAX_CONFIG_SIZE: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +60,7 @@ pub enum ErrorKind {
     MissingKernel,
     NoEntries,
     UnknownDefault,
+    SafeDefault,
     MissingSvn,
 }
 
@@ -80,6 +83,7 @@ impl ErrorKind {
             ErrorKind::MissingKernel => "entry has no kernel",
             ErrorKind::NoEntries => "config has no entries",
             ErrorKind::UnknownDefault => "default names an entry that does not exist",
+            ErrorKind::SafeDefault => "the default entry must not be a safe-mode entry",
             ErrorKind::MissingSvn => "format 2 configs must give their `svn`",
         }
     }
@@ -117,6 +121,11 @@ impl<'a> Entry<'a> {
     }
     pub fn kernel(&self) -> FileRef<'a> {
         self.kernel.expect("validated")
+    }
+    /// Whether this is a safe-mode entry: its command line has the word
+    /// `optimal.safe=1`, which is also what tells the kernel.
+    pub fn is_safe(&self) -> bool {
+        self.cmdline.split(' ').any(|w| w == SAFE_WORD)
     }
 }
 
@@ -424,6 +433,12 @@ pub fn parse(text: &[u8]) -> Result<Config<'_>, ConfigError> {
         let pos = cfg.entries().position(|e| e.id == id);
         cfg.default = pos.ok_or(err(line, ErrorKind::UnknownDefault))?;
     }
+    // A safe-mode boot uses no try, so booting one without being asked would
+    // turn boot counting off.
+    let default = cfg.entry(cfg.default);
+    if default.is_safe() {
+        return Err(err(default.line, ErrorKind::SafeDefault));
+    }
     Ok(cfg)
 }
 
@@ -436,6 +451,26 @@ mod tests {
 
     fn h(c: char) -> String {
         core::iter::repeat_n(c, 128).collect()
+    }
+
+    #[test]
+    fn safe_entries() {
+        let safe = |cmdline: &str| {
+            let t = format!(
+                "optimal-boot-config 1\nentry a\nkernel /k sha512:{h}\n\
+                 entry s\nkernel /k sha512:{h}\ncmdline {cmdline}\n",
+                h = h('a')
+            );
+            let c = parse(t.as_bytes()).unwrap();
+            assert!(!c.entry(0).is_safe());
+            c.entry(1).is_safe()
+        };
+        assert!(safe("optimal.safe=1"));
+        assert!(safe("root=x optimal.safe=1 quiet"));
+        // Only the whole word counts.
+        assert!(!safe("optimal.safe=0"));
+        assert!(!safe("optimal.safe=10"));
+        assert!(!safe("xoptimal.safe=1"));
     }
 
     #[test]
@@ -529,6 +564,12 @@ mod tests {
                 "optimal-boot-config 1\ndefault zz\nentry a\n{k}\n"
             )),
             ErrorKind::UnknownDefault
+        );
+        assert_eq!(
+            kind(&format!(
+                "optimal-boot-config 1\nentry a\n{k}\ncmdline x optimal.safe=1\n"
+            )),
+            ErrorKind::SafeDefault
         );
         assert_eq!(
             kind(&format!(

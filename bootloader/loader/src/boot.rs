@@ -2,18 +2,21 @@
 
 use crate::console::{self, Hex, boot_services, runtime_services, system_table};
 use crate::efi::{self, ucs2};
-use crate::fs::Volume;
+use crate::fs::{self, Volume};
 use crate::memory::{self, PAGE, Pages};
+use crate::slots::{self, Chosen, Place};
 use crate::tpm::{self, Tpm};
 use crate::{
-    LOADER_SVN, MIN_CONFIG_SVN, NAME, TRUSTED_KEYS, VERSION, fatal, gop, hw, menu, println, slots,
+    LOADER_SVN, MIN_CONFIG_SVN, NAME, TRUSTED_KEYS, VERSION, fatal, gop, hw, menu, println,
 };
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::ptr;
 use optimal_boot_core::acpi::PhysRead;
+use optimal_boot_core::bootstate::{Slot, Why};
 use optimal_boot_core::memmap::{self, EfiRegion, Override};
 use optimal_boot_core::protocol as lp;
 use optimal_boot_core::rng::Drbg;
@@ -32,11 +35,75 @@ macro_rules! fail {
     ($($arg:tt)*) => { return Err(fatal(format_args!($($arg)*))) };
 }
 
+/// A file read from the boot volume.
 struct Loaded {
-    path: String,
-    string: String,
     pages: Pages,
     size: u64,
+}
+
+impl Loaded {
+    /// Reads `path` and checks it against the config's hash.
+    fn read(vol: &Volume, path: &str, want: &[u8; 64], max: u64) -> Result<Loaded, String> {
+        let (pages, size) = vol
+            .read(path, max)
+            .map_err(|e| format!("{path}: {}", e.describe()))?;
+        let f = Loaded { pages, size };
+        if !sig::ct_eq(&sig::sha512(f.data()), want) {
+            f.pages.free();
+            return Err(format!(
+                "{path}: SHA-512 does not match the signed config (file changed or damaged)"
+            ));
+        }
+        Ok(f)
+    }
+    fn data(&self) -> &[u8] {
+        // SAFETY: `pages` is ours, identity mapped and holds at least
+        // `size` bytes; nothing writes it while this borrow lives.
+        unsafe { core::slice::from_raw_parts(self.pages.phys as *const u8, self.size as usize) }
+    }
+    fn file(&self) -> File {
+        File {
+            phys: self.pages.phys,
+            len: self.pages.len() as u64,
+            size: self.size,
+        }
+    }
+}
+
+/// The files of one config entry, all matching its hashes.
+struct Files {
+    /// The entry's index in the config.
+    entry: usize,
+    kernel: Loaded,
+    modules: Vec<Loaded>,
+}
+
+impl Files {
+    fn load(vol: &Volume, cfg: &config::Config, entry: usize) -> Result<Files, String> {
+        let e = cfg.entry(entry);
+        let k = e.kernel();
+        let mut files = Files {
+            entry,
+            kernel: Loaded::read(vol, k.path, &k.sha512, MAX_KERNEL)?,
+            modules: Vec::new(),
+        };
+        for m in e.modules() {
+            match Loaded::read(vol, m.file.path, &m.file.sha512, MAX_MODULE) {
+                Ok(f) => files.modules.push(f),
+                Err(why) => {
+                    files.free();
+                    return Err(why);
+                }
+            }
+        }
+        Ok(files)
+    }
+    fn free(self) {
+        self.kernel.pages.free();
+        for m in self.modules {
+            m.pages.free();
+        }
+    }
 }
 
 /// Reads `<dir>/optimal-boot.conf` and its `.sig` and checks the signature
@@ -65,6 +132,208 @@ fn read_signed_config(vol: &Volume, dir: &str) -> Result<(&'static [u8], usize),
     )
     .map_err(|e| format!("{cfg_path}: {}", e.describe()))?;
     Ok((cfg_bytes, key))
+}
+
+/// Parses a config onto the heap. Not inlined, so the copy on the stack is
+/// gone when it returns.
+#[inline(never)]
+fn parse_boxed(bytes: &'static [u8]) -> Result<Box<config::Config<'static>>, config::ConfigError> {
+    config::parse(bytes).map(Box::new)
+}
+
+/// A config with a valid signature that parses.
+struct Picked {
+    dir: &'static str,
+    /// Its index in `Chosen::dirs`.
+    dir_index: usize,
+    bytes: &'static [u8],
+    key: usize,
+    /// On the heap: a parsed config is about 27 KiB, a boot can hold several,
+    /// and UEFI promises only 128 KiB of stack (2.3.4).
+    cfg: Box<config::Config<'static>>,
+}
+
+impl Picked {
+    fn read(vol: &Volume, dir: &'static str, dir_index: usize) -> Result<Picked, String> {
+        let (bytes, key) = read_signed_config(vol, dir)?;
+        let cfg = parse_boxed(bytes).map_err(|e| {
+            format!(
+                "{dir}/optimal-boot.conf line {}: {}",
+                e.line,
+                e.kind.describe()
+            )
+        })?;
+        Ok(Picked {
+            dir,
+            dir_index,
+            bytes,
+            key,
+            cfg,
+        })
+    }
+
+    /// Whether the default entry's kernel and modules are all present and
+    /// match the config's hashes.
+    fn files_match(&self, vol: &Volume) -> bool {
+        match Files::load(vol, &self.cfg, self.cfg.default) {
+            Ok(f) => {
+                f.free();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// The floor on a machine without a TPM (`floorvar::authority`).
+fn floor_variable(recorded: bool) -> svn::Authority {
+    let mut buf = [0u8; 64];
+    let (attrs, s, size) = slots::read_floor_var(&mut buf);
+    let read = match s {
+        efi::NOT_FOUND => floorvar::Read::Missing,
+        efi::SUCCESS if size <= buf.len() => floorvar::Read::Present {
+            attrs,
+            data: &buf[..size],
+        },
+        _ => floorvar::Read::Failed,
+    };
+    floorvar::authority(read, recorded)
+}
+
+/// The second stage of a floor raise without a TPM (`floorvar::raise`):
+/// settles the pending request, if there is one. The variable is written and
+/// read back before the request is cleared, so a power cut in between is
+/// settled by the next boot. Returns the floor's source from here on.
+fn raise_floor(vol: &Volume, chosen: &mut Chosen, authority: svn::Authority) -> svn::Authority {
+    let Some(n) = chosen.request() else {
+        return authority;
+    };
+    let images = [
+        Place::Slot(Slot::A),
+        Place::Slot(Slot::B),
+        Place::Recovery(0),
+        Place::Recovery(1),
+    ]
+    .map(|p| {
+        Picked::read(vol, p.dir(), p.dir_index())
+            .ok()
+            .map(|p| p.cfg.svn)
+    });
+    match floorvar::raise(n, authority, images) {
+        floorvar::Raise::Wait => authority,
+        floorvar::Raise::Done => {
+            chosen.clear_request();
+            authority
+        }
+        floorvar::Raise::Drop => {
+            println!(
+                "Floor: WARNING: not raised to {n}: an image is older or its config does not verify"
+            );
+            chosen.clear_request();
+            authority
+        }
+        floorvar::Raise::Write { replace } => {
+            let raised = svn::Authority::Variable(n);
+            if slots::write_floor_var(n, replace) && floor_variable(false) == raised {
+                println!("Floor: raised to {n}");
+                chosen.clear_request();
+                raised
+            } else {
+                println!("Floor: WARNING: the floor variable could not be written; not raised");
+                floor_variable(false)
+            }
+        }
+    }
+}
+
+/// The best image to boot in place of this boot's choice, with the choice
+/// changed to it. An image only counts if its config is at or above the
+/// floor, its files match its hashes and its slot can boot now.
+///
+/// `newer_than`: only a config above this SVN will do, because it sets the
+/// floor (`svn::counts_configs`). Others do not have their files read.
+/// None: the choice could not boot, and `failed` are the directories ruled
+/// out so far. Then a slot comes before a recovery copy, except that the
+/// newest comes first when the configs themselves set the floor.
+fn next_image(
+    vol: &Volume,
+    chosen: &Chosen,
+    authority: svn::Authority,
+    newer_than: Option<u64>,
+    failed: &[&str],
+) -> Option<(Chosen, Picked)> {
+    let mut found: Vec<(Place, Picked)> = chosen
+        .places()
+        .into_iter()
+        .filter(|place| !failed.contains(&place.dir()))
+        .filter_map(|place| {
+            Some((
+                place,
+                Picked::read(vol, place.dir(), place.dir_index()).ok()?,
+            ))
+        })
+        .filter(|(_, p)| {
+            newer_than.is_none_or(|n| p.cfg.svn > n)
+                && svn::admits(
+                    svn::floor(MIN_CONFIG_SVN, authority, Some(p.cfg.svn)),
+                    p.cfg.svn,
+                )
+        })
+        .collect();
+    // Stable, so a slot comes before a recovery copy of the same SVN.
+    let slots_first = !svn::counts_configs(authority);
+    found.sort_by_key(|(place, p)| {
+        (
+            slots_first && matches!(place, Place::Recovery(_)),
+            core::cmp::Reverse(p.cfg.svn),
+        )
+    });
+    let why = if newer_than.is_some() {
+        Why::Newer
+    } else {
+        Why::Unusable
+    };
+    found
+        .into_iter()
+        .filter(|(_, p)| p.files_match(vol))
+        .find_map(|(place, p)| Some((chosen.redirect(place, why)?, p)))
+}
+
+/// Checks an image against the floor, shows the menu and loads the chosen
+/// entry's files, or says why the image cannot boot.
+fn load_image(
+    vol: &Volume,
+    p: &Picked,
+    chosen: &Chosen,
+    authority: svn::Authority,
+) -> Result<Files, String> {
+    let cfg = &p.cfg;
+    let cfg_path = format!("{}/optimal-boot.conf", p.dir);
+    println!(
+        "Config: {cfg_path} ({}), signature valid (key {})",
+        chosen.label,
+        Hex(&sig::key_id(&TRUSTED_KEYS[p.key])[..8])
+    );
+    // Without a counter or variable, this is the newest config that can
+    // boot, so it sets the floor (`next_image`).
+    let floor = svn::floor(MIN_CONFIG_SVN, authority, Some(cfg.svn));
+    if !svn::admits(floor, cfg.svn) {
+        return Err(format!(
+            "{cfg_path}: config SVN {} is below the floor {} ({}); reinstall from signed media",
+            cfg.svn,
+            floor.value,
+            floor.rule.describe()
+        ));
+    }
+    println!(
+        "SVN: loader {LOADER_SVN}, config {}, floor {} ({})",
+        cfg.svn,
+        floor.value,
+        floor.rule.describe()
+    );
+    let entry = menu::choose(cfg, chosen.after_failure());
+    println!("Booting: {}", cfg.entry(entry).title);
+    Files::load(vol, cfg, entry)
 }
 
 fn read_var_u8(name: &[u16]) -> Option<u8> {
@@ -447,69 +716,46 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
     );
 
     // ---- The signed config ----
+    let loader_copy = fs::loader_copy(image);
+    println!(
+        "Loader: {}",
+        match loader_copy {
+            lp::LOADER_COPY_A => "copy A",
+            lp::LOADER_COPY_B => "copy B",
+            lp::LOADER_COPY_FALLBACK => "the fallback copy in EFI/BOOT",
+            _ => "not one of the installed copies",
+        }
+    );
     let vol = match Volume::open(image) {
         Ok(v) => v,
         Err(e) => fail!("{}", e.describe()),
     };
     // The slot (and the state write that uses one of its tries) comes
     // before any config is read.
-    let chosen = slots::choose(&vol);
+    let mut chosen = slots::choose(&vol);
     // One directory, or the two recovery copies: the newest valid config.
-    let mut best: Option<(&'static str, &'static [u8], usize, u64)> = None;
+    let mut best: Option<Picked> = None;
     let mut first_err: Option<String> = None;
-    for &dir in chosen.dirs {
-        match read_signed_config(&vol, dir) {
-            Ok((bytes, key)) => match config::parse(bytes) {
-                Ok(c) => {
-                    if best.is_none_or(|b| c.svn > b.3) {
-                        best = Some((dir, bytes, key, c.svn));
-                    }
+    for (dir_index, &dir) in chosen.dirs.iter().enumerate() {
+        match Picked::read(&vol, dir, dir_index) {
+            Ok(p) => {
+                if best.as_ref().is_none_or(|b| p.cfg.svn > b.cfg.svn) {
+                    best = Some(p);
                 }
-                Err(e) => {
-                    first_err.get_or_insert(format!(
-                        "{dir}/optimal-boot.conf line {}: {}",
-                        e.line,
-                        e.kind.describe()
-                    ));
-                }
-            },
+            }
             Err(m) => {
                 first_err.get_or_insert(m);
             }
         }
     }
-    let Some((cfg_dir, cfg_bytes, key_index, _)) = best else {
-        fail!("{}", first_err.unwrap_or_default());
-    };
-    let cfg_path = format!("{cfg_dir}/optimal-boot.conf");
-    let key_id = sig::key_id(&TRUSTED_KEYS[key_index]);
-    println!(
-        "Config: {cfg_path} ({}), signature valid (key {})",
-        chosen.label,
-        Hex(&key_id[..8])
-    );
+    let mut candidate = best.ok_or(first_err.unwrap_or_default());
 
-    // The first PCR 8 event: the loader's SVN and the key that signed the
-    // config, so a policy sees both before anything the config says.
-    let tpm = Tpm::find();
-    let mut measured_ok = true;
-    if let Some(t) = &tpm {
-        let mut ev = [0u8; 128];
-        let n = svn::event_text(LOADER_SVN, &key_id, &mut ev);
-        let text = core::str::from_utf8(&ev[..n]).unwrap_or("");
-        measured_ok &= t.measure(tpm::PCR_CONFIG, text.as_bytes(), text);
-    }
-
-    let cfg = match config::parse(cfg_bytes) {
-        Ok(c) => c,
-        Err(e) => fail!("{cfg_path} line {}: {}", e.line, e.kind.describe()),
-    };
-
-    // ---- Anti-rollback, before any file the config names is read ----
+    // ---- Anti-rollback, before any file the config names is booted ----
     // The TPM counter and its base, at fixed handles with fixed attribute
     // rules (core/src/tpmnv.rs). Nothing the loader state says can lower
     // the floor: the recorded SRK name only turns "not set up" into
     // "cleared" (the same rule) and adds a warning.
+    let tpm = Tpm::find();
     let (srk_rec, srk_len) = slots::recorded_srk_name();
     let srk_rec = &srk_rec[..srk_len];
     let authority = match &tpm {
@@ -520,19 +766,7 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
         }
         // No TPM (B2): the floor variable, non-volatile and
         // boot-services-only, so the OS cannot write it.
-        None => {
-            let mut buf = [0u8; 64];
-            let (attrs, s, size) = slots::read_floor_var(&mut buf);
-            let read = match s {
-                efi::NOT_FOUND => floorvar::Read::Missing,
-                efi::SUCCESS if size <= buf.len() => floorvar::Read::Present {
-                    attrs,
-                    data: &buf[..size],
-                },
-                _ => floorvar::Read::Failed,
-            };
-            floorvar::authority(read, !srk_rec.is_empty())
-        }
+        None => floor_variable(!srk_rec.is_empty()),
     };
     if authority == svn::Authority::None(svn::NoAuthority::VariableBad) {
         println!(
@@ -564,73 +798,94 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
             "TPM: WARNING: the storage root key differs from the one recorded: the TPM was cleared or the record was changed"
         );
     }
-    // For the newest-config rule, the configs counted are this boot's
-    // candidates (one slot, or both recovery copies), so the newest present
-    // is the chosen one.
-    let floor = svn::floor(MIN_CONFIG_SVN, authority, Some(cfg.svn));
-    if !svn::admits(floor, cfg.svn) {
-        fail!(
-            "{cfg_path}: config SVN {} is below the floor {} ({}); reinstall from signed media",
-            cfg.svn,
-            floor.value,
-            floor.rule.describe()
-        );
+    // With neither a counter nor a variable, the newest config that can boot
+    // sets the floor, wherever it is. If that is not this boot's choice, the
+    // choice is below the floor and the newest one boots instead.
+    if svn::counts_configs(authority)
+        && let Ok(p) = &candidate
+        && let Some(next) = next_image(&vol, &chosen, authority, Some(p.cfg.svn), &[])
+    {
+        (chosen, candidate) = (next.0, Ok(next.1));
     }
-    println!(
-        "SVN: loader {LOADER_SVN}, config {}, floor {} ({})",
-        cfg.svn,
-        floor.value,
-        floor.rule.describe()
-    );
+    // An image that cannot boot (damaged, or below the floor) gives way to
+    // the next one that can. Each round rules out a directory, so this ends.
+    let mut failed: Vec<&'static str> = Vec::new();
+    let mut first_failure: Option<String> = None;
+    let (picked, files) = loop {
+        let why = match candidate {
+            Ok(p) => match load_image(&vol, &p, &chosen, authority) {
+                Ok(files) => break (p, files),
+                Err(m) => {
+                    failed.push(p.dir);
+                    m
+                }
+            },
+            Err(m) => {
+                failed.extend(chosen.dirs);
+                m
+            }
+        };
+        if !chosen.places().is_empty() {
+            println!("Image: WARNING: {why}");
+        }
+        first_failure.get_or_insert(why);
+        let Some(next) = next_image(&vol, &chosen, authority, None, &failed) else {
+            fail!("{}", first_failure.unwrap_or_default());
+        };
+        (chosen, candidate) = (next.0, Ok(next.1));
+    };
+    let Picked {
+        dir: cfg_dir,
+        dir_index,
+        bytes: cfg_bytes,
+        key: key_index,
+        cfg,
+    } = picked;
+    let entry = cfg.entry(files.entry);
+    // Safe mode leaves the tries and the floor alone.
+    let authority = if entry.is_safe() {
+        chosen.safe_mode();
+        authority
+    } else if tpm.is_none() {
+        raise_floor(&vol, &mut chosen, authority)
+    } else {
+        // The kernel raises the TPM's counter.
+        authority
+    };
+    let mut boot_slot = chosen.booted(dir_index);
+    boot_slot.loader_copy = loader_copy;
+    boot_slot.stored_floor = svn::stored(authority);
+    let kref = entry.kernel();
 
+    // ---- Measurements, only of the image that boots ----
+    // The first PCR 8 event: the loader's SVN and the key that signed the
+    // config, so a policy sees both before anything the config says.
+    let mut measured_ok = true;
     if let Some(t) = &tpm {
+        let mut ev = [0u8; 128];
+        let n = svn::event_text(LOADER_SVN, &sig::key_id(&TRUSTED_KEYS[key_index]), &mut ev);
+        let text = core::str::from_utf8(&ev[..n]).unwrap_or("");
+        measured_ok &= t.measure(tpm::PCR_CONFIG, text.as_bytes(), text);
         measured_ok &= t.measure(
             tpm::PCR_CONFIG,
             cfg_bytes,
-            &format!("optimal-boot config {cfg_path}"),
+            &format!("optimal-boot config {cfg_dir}/optimal-boot.conf"),
         );
-    }
-
-    let entry = cfg.entry(menu::choose(&cfg));
-    println!("Booting: {}", entry.title);
-    if let Some(t) = &tpm {
         let desc = format!("optimal-boot entry {} cmdline {}", entry.id, entry.cmdline);
         measured_ok &= t.measure(tpm::PCR_CONFIG, desc.as_bytes(), &desc);
+        measured_ok &= t.measure(
+            tpm::PCR_IMAGES,
+            files.kernel.data(),
+            &format!("optimal-boot kernel {}", kref.path),
+        );
+        for (m, f) in entry.modules().zip(&files.modules) {
+            measured_ok &= t.measure(
+                tpm::PCR_IMAGES,
+                f.data(),
+                &format!("optimal-boot module {}", m.file.path),
+            );
+        }
     }
-
-    // ---- Every file, verified against the config's hashes ----
-    let mut load =
-        |path: &str, want: &[u8; 64], max: u64, what: &str| -> Result<(Pages, u64), efi::Status> {
-            let (mut pages, size) = match vol.read(path, max) {
-                Ok(f) => f,
-                Err(e) => fail!("{path}: {}", e.describe()),
-            };
-            let data = &pages.bytes()[..size as usize];
-            if !sig::ct_eq(&sig::sha512(data), want) {
-                fail!("{path}: SHA-512 does not match the signed config (file changed or damaged)");
-            }
-            if let Some(t) = &tpm {
-                measured_ok &= t.measure(
-                    tpm::PCR_IMAGES,
-                    data,
-                    &format!("optimal-boot {what} {path}"),
-                );
-            }
-            Ok((pages, size))
-        };
-    let kref = entry.kernel();
-    let (kfile, ksize) = load(kref.path, &kref.sha512, MAX_KERNEL, "kernel")?;
-    let mut modules: Vec<Loaded> = Vec::new();
-    for m in entry.modules() {
-        let (pages, size) = load(m.file.path, &m.file.sha512, MAX_MODULE, "module")?;
-        modules.push(Loaded {
-            path: m.file.path.into(),
-            string: m.string.into(),
-            pages,
-            size,
-        });
-    }
-    drop(load);
     match (&tpm, measured_ok) {
         (Some(t), true) if t.sha256_active => println!("TPM: measured into PCR 8 and 9"),
         (Some(_), true) => {
@@ -650,23 +905,17 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
         t_init,
         kaslr: cfg.kaslr,
         resolution: cfg.resolution,
+        boot_slot,
         cmdline: entry.cmdline,
         kernel_path: kref.path,
-        kernel: File {
-            phys: kfile.phys,
-            len: kfile.len() as u64,
-            size: ksize,
-        },
-        modules: modules
-            .into_iter()
-            .map(|m| Module {
-                file: File {
-                    phys: m.pages.phys,
-                    len: m.pages.len() as u64,
-                    size: m.size,
-                },
-                path: m.path,
-                string: m.string,
+        kernel: files.kernel.file(),
+        modules: entry
+            .modules()
+            .zip(&files.modules)
+            .map(|(m, f)| Module {
+                file: f.file(),
+                path: m.file.path.into(),
+                string: m.string.into(),
             })
             .collect(),
         media: Media {

@@ -30,11 +30,21 @@ pub fn wait_key(ms: u64) -> Option<efi::InputKey> {
     None
 }
 
-pub fn choose(cfg: &Config) -> usize {
+/// How long the menu waits when it is only shown to offer safe mode.
+const OFFER_SECONDS: u32 = 5;
+
+/// `after_failure`: an earlier boot seems to have failed, so a config with a
+/// safe-mode entry gets a menu even if it asks for none.
+pub fn choose(cfg: &Config, after_failure: bool) -> usize {
     while read_key().is_some() {} // drop keys pressed before the menu
     let mut sel = cfg.default;
     let n = cfg.entry_count();
-    if cfg.timeout == 0 || n == 0 {
+    let safe = cfg.entries().find(|e| e.is_safe());
+    let timeout = match (cfg.timeout, safe) {
+        (0, Some(_)) if after_failure => OFFER_SECONDS,
+        (t, _) => t,
+    };
+    if timeout == 0 || n == 0 {
         return sel;
     }
     let show = |sel: usize| {
@@ -43,13 +53,19 @@ pub fn choose(cfg: &Config) -> usize {
         }
     };
     println!();
+    if let (Some(e), true) = (safe, after_failure) {
+        println!(
+            "An earlier start did not finish. If this one fails too, choose \"{}\".",
+            e.title
+        );
+    }
     show(sel);
-    let mut left_ms = cfg.timeout as u64 * 1000;
+    let mut left_ms = timeout as u64 * 1000;
     let mut counting = true;
     print!(
         "Booting \"{}\" in {} s (any key stops)",
         cfg.entry(sel).title,
-        cfg.timeout
+        timeout
     );
     loop {
         if let Some(k) = read_key() {
@@ -77,7 +93,7 @@ pub fn choose(cfg: &Config) -> usize {
                 println!();
                 return sel;
             }
-            if left_ms.is_multiple_of(1000) && left_ms != cfg.timeout as u64 * 1000 {
+            if left_ms.is_multiple_of(1000) && left_ms != timeout as u64 * 1000 {
                 print!(" {}", left_ms / 1000);
             }
             left_ms -= 10;

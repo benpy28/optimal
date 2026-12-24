@@ -35,6 +35,9 @@
 //! the real SetVariable is put back (the OS may call it at runtime, after
 //! our image's memory is gone).
 //!
+//! `hang` stops the CPU at the end of the ExitBootServices hook, so a
+//! loader update that hangs there can be tested.
+//!
 //! Never shipped: it exists only to test loaders and the kernel.
 
 #![no_std]
@@ -111,9 +114,12 @@ enum Quirk {
     /// SetVariable on Optimal Boot's vendor GUID fails with
     /// EFI_OUT_OF_RESOURCES until ExitBootServices.
     SetvarFail,
+    /// The machine hangs right after ExitBootServices, as under a broken
+    /// loader or kernel.
+    Hang,
 }
 
-const ALL: [(Quirk, &str); 18] = [
+const ALL: [(Quirk, &str); 19] = [
     (Quirk::Pic, "pic"),
     (Quirk::Ioapic, "ioapic"),
     (Quirk::Lapic, "lapic"),
@@ -132,6 +138,7 @@ const ALL: [(Quirk, &str); 18] = [
     (Quirk::AcpiMcfgMissing, "acpi-mcfg-missing"),
     (Quirk::AcpiMcfgSplit, "acpi-mcfg-split"),
     (Quirk::SetvarFail, "setvar-fail"),
+    (Quirk::Hang, "hang"),
 ];
 
 /// Optimal Boot's vendor GUID (`loader/src/slots.rs`).
@@ -461,6 +468,13 @@ extern "efiapi" fn hooked_exit_boot_services(image: efi::Handle, key: usize) -> 
     if s == efi::SUCCESS && !st.applied {
         st.applied = true;
         apply(st);
+        if st.quirks & bit(Quirk::Hang) != 0 {
+            let _ = write!(Serial, "OPTIMAL-QUIRK: hanging after ExitBootServices\r\n");
+            loop {
+                // SAFETY: halting is always allowed in ring 0.
+                unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+            }
+        }
     }
     s
 }
@@ -635,6 +649,7 @@ fn apply(st: &State) {
     ] {
         ok[q as usize] = has(q) && done;
     }
+    ok[Quirk::Hang as usize] = has(Quirk::Hang);
     ok[Quirk::SetvarFail as usize] = has(Quirk::SetvarFail) && st.setvar_refused > 0;
 
     let _ = write!(out, "\r\nOPTIMAL-QUIRK: applied:");
@@ -649,9 +664,9 @@ fn apply(st: &State) {
             let _ = write!(out, " {n}");
         }
     }
-    let hardware = ALL
-        .iter()
-        .any(|(q, n)| has(*q) && !n.starts_with("acpi-") && *q != Quirk::SetvarFail);
+    let hardware = ALL.iter().any(|(q, n)| {
+        has(*q) && !n.starts_with("acpi-") && !matches!(q, Quirk::SetvarFail | Quirk::Hang)
+    });
     let _ = write!(out, "\r\n");
     if has(Quirk::SetvarFail) {
         let _ = write!(
