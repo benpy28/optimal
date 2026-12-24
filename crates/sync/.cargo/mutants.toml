@@ -1,0 +1,6 @@
+# cargo-mutants settings for optimal-sync.
+#
+# Excluded on purpose: src/model.rs is only built with `--cfg loom`, for the
+# models. Whether it still finds bugs is what the seeded ones in proofs.toml
+# check.
+exclude_globs = ["src/model.rs"]

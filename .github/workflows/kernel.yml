@@ -161,6 +161,58 @@ jobs:
       - name: Kani proofs
         run: cargo kani
 
+  sync-tests:
+    # optimal-sync, the kernel's locks: host tests, the same under Miri
+    # (undefined behaviour and aliasing), and mutation tests. Then every loom
+    # model in proofs.toml, whichever crate it is in, and each again with its
+    # seeded bugs in the code.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: crates/sync
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint and kernel-target build
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add x86_64-unknown-none
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release --target x86_64-unknown-none
+
+      - name: Unit tests
+        run: cargo test --release
+
+      - name: The same under Miri
+        env:
+          MIRIFLAGS: "-Zmiri-tree-borrows"
+        run: |
+          rustup toolchain install nightly-2026-08-21 --profile minimal --component miri,rust-src
+          cargo +nightly-2026-08-21 miri test --test host
+
+      - name: Lint the loom models
+        run: |
+          for crate in sync time mm; do
+            (cd "../$crate" && RUSTFLAGS="--cfg loom" cargo clippy --release --test loom -- -D warnings)
+          done
+
+      - name: loom models, and the seeded bugs they have to find
+        run: ../../scripts/loom-tests.py
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutation tests (any surviving mutant fails the job)
+        run: |
+          code=0
+          cargo mutants -j 4 --timeout 60 || code=$?
+          echo "cargo-mutants exit code $code"
+          cat mutants.out/missed.txt
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+          [ ! -s mutants.out/missed.txt ]
+
   mm-mutation-tests:
     # Deliberately breaks the code in hundreds of small ways (cargo-mutants);
     # every break must make a test fail or hang. Equivalent mutants are

@@ -15,6 +15,8 @@ optimal-ucode = { path = "../crates/ucode" }
 optimal-acpi = { path = "../crates/acpi" }
 # Interrupt controller logic (APIC modes, register encodings, routing), tested on the host.
 optimal-apic = { path = "../crates/apic" }
+# Locks and one-time initialisation, checked with loom on the host.
+optimal-sync = { path = "../crates/sync" }
 # Clocks, frequencies and calibration maths, tested on the host.
 optimal-time = { path = "../crates/time" }
 # PCI configuration-space addressing, header decoding and enumeration, tested on the host.

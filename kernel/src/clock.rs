@@ -16,9 +16,9 @@
 //! finds it unstable, [`switch`] moves the clock to its fallback, the
 //! reference it was watched against (the HPET, else the PM timer),
 //! continuing from where the TSC's timeline was. The Timeline, frequency
-//! and which counter is in use are therefore kept in a seqlock ([`Live`]):
-//! a reader copies them and retries if a change overlapped, so reads stay
-//! lock-free.
+//! and which counter is in use therefore change together, in an
+//! optimal_time::live::Live: a reader copies them and retries if a change
+//! overlapped, so reads stay lock-free.
 //!
 //! Monotonic: the Timeline is (optimal_time::timeline), the extended
 //! count is as long as it is read once per wrap, the TSC is read with
@@ -33,101 +33,15 @@
 //! bring-up), their TSCs must be checked to be in step with this one
 //! before the TSC may stay the clock; that check belongs with SMP.
 
-use core::sync::atomic::{AtomicU64, Ordering, fence};
-
 use optimal_time::counter::Extend;
-use optimal_time::freq::{Freq, Scale};
+use optimal_time::freq::Freq;
+use optimal_time::live::Live;
 use optimal_time::select::{Clock, Reference};
 use optimal_time::timeline::Timeline;
 
 use crate::arch::cpu;
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{self, IrqSpinLock, Once};
 use crate::time::{Counter, Time};
-
-/// The clock's Timeline and frequency, and which source is in use,
-/// behind a sequence count: odd while a write is in progress. The writers
-/// ([`rebase`], [`switch`]) run with interrupts off and hold [`WRITER`]; a
-/// reader that saw the count odd, or changed, reads again. Every field is
-/// an atomic, so an overlapping read is a stale value to throw away, never
-/// undefined behaviour.
-struct Live {
-    seq: AtomicU64,
-    /// 0 while the first source runs, 1 once [`switch`] moved to the
-    /// fallback (for good).
-    which: AtomicU64,
-    base_ticks: AtomicU64,
-    base_ns: AtomicU64,
-    mult: AtomicU64,
-    shift: AtomicU64,
-    num: AtomicU64,
-    den: AtomicU64,
-}
-
-impl Live {
-    fn new(t: Timeline, f: Freq) -> Live {
-        Live {
-            seq: AtomicU64::new(0),
-            which: AtomicU64::new(0),
-            base_ticks: AtomicU64::new(t.base_ticks),
-            base_ns: AtomicU64::new(t.base_ns),
-            mult: AtomicU64::new(t.scale.mult),
-            shift: AtomicU64::new(u64::from(t.scale.shift)),
-            num: AtomicU64::new(f.num()),
-            den: AtomicU64::new(f.den()),
-        }
-    }
-
-    /// Run `f` on a consistent copy of the fields.
-    fn read<R>(&self, f: impl Fn(&Live) -> R) -> R {
-        loop {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if s1 & 1 == 0 {
-                let r = f(self);
-                // Orders the field loads above before the second load of
-                // the count (the standard seqlock reader).
-                fence(Ordering::Acquire);
-                if self.seq.load(Ordering::Relaxed) == s1 {
-                    return r;
-                }
-            }
-            core::hint::spin_loop();
-        }
-    }
-
-    /// The fields as they are: only inside [`Live::read`].
-    fn fields(&self) -> Timeline {
-        Timeline {
-            base_ticks: self.base_ticks.load(Ordering::Relaxed),
-            base_ns: self.base_ns.load(Ordering::Relaxed),
-            scale: Scale {
-                mult: self.mult.load(Ordering::Relaxed),
-                shift: self.shift.load(Ordering::Relaxed) as u32,
-            },
-        }
-    }
-
-    fn timeline(&self) -> Timeline {
-        self.read(Live::fields)
-    }
-
-    fn freq(&self) -> Freq {
-        let (n, d) = self.read(|l| (l.num.load(Ordering::Relaxed), l.den.load(Ordering::Relaxed)));
-        Freq::new(n, d).expect("only valid frequencies are stored")
-    }
-
-    /// Only with [`WRITER`] held and the count odd ([`rebase`], [`switch`]).
-    fn write_fields(&self, t: Timeline, f: Freq) {
-        self.base_ticks.store(t.base_ticks, Ordering::Relaxed);
-        self.base_ns.store(t.base_ns, Ordering::Relaxed);
-        self.mult.store(t.scale.mult, Ordering::Relaxed);
-        self.shift
-            .store(u64::from(t.scale.shift), Ordering::Relaxed);
-        self.num.store(f.num(), Ordering::Relaxed);
-        self.den.store(f.den(), Ordering::Relaxed);
-    }
-}
-
-static WRITER: IrqSpinLock<()> = IrqSpinLock::new(());
 
 /// A counter the clock can keep time with.
 struct Source {
@@ -155,20 +69,18 @@ impl Source {
 struct State {
     /// The source at start-up, then the one [`switch`] falls back to.
     sources: [Option<Source>; 2],
-    live: Live,
+    live: Live<sync::Cpu>,
 }
 
 impl State {
-    /// The source in use; only inside [`Live::read`], or once it can no
-    /// longer change.
-    fn source(&self, which: u64) -> &Source {
-        self.sources[which as usize]
+    fn source(&self, fallback: bool) -> &Source {
+        self.sources[usize::from(fallback)]
             .as_ref()
             .expect("only an existing source is in use")
     }
 
     fn current(&self) -> &Source {
-        self.source(self.live.read(|l| l.which.load(Ordering::Relaxed)))
+        self.source(self.live.fallback())
     }
 }
 
@@ -235,25 +147,16 @@ pub fn now_ns() -> u64 {
     let Some(s) = STATE.get() else {
         return 0;
     };
-    // A wide source is read and converted inside the retry: a reading
-    // taken after a rebase or a switch is never converted with the
-    // Timeline from before it (which could give more nanoseconds than the
-    // new one does a moment later). A narrow one is only ever in use for
-    // good (at start-up, or after the one switch), so its Timeline no
-    // longer changes.
-    let which = s.live.read(|l| {
-        let which = l.which.load(Ordering::Relaxed);
-        let src = s.source(which);
-        match src.narrow {
-            None => Ok(l.fields().ns(raw(src))),
-            Some(_) => Err(which),
-        }
+    let wide = s.live.ns(|fallback| {
+        let src = s.source(fallback);
+        src.narrow.is_none().then(|| raw(src))
     });
-    let which = match which {
-        Ok(ns) => return ns,
-        Err(w) => w,
-    };
-    let src = s.source(which);
+    if let Some(ns) = wide {
+        return ns;
+    }
+    // A narrow source is only ever in use for good (at start-up, or after
+    // the one switch), so its Timeline no longer changes.
+    let src = s.current();
     let ext = src.narrow.as_ref().expect("a narrow source");
     let mut e = ext.lock();
     // A PM timer read that two neighbours never confirm (100 tries)
@@ -263,7 +166,7 @@ pub fn now_ns() -> u64 {
         Some(r) => e.update(r),
         None => e.total(),
     };
-    s.live.timeline().ns(total)
+    s.live.now().timeline.ns(total)
 }
 
 fn raw(s: &Source) -> u64 {
@@ -287,7 +190,7 @@ pub fn housekeeping_ns() -> Option<u64> {
 /// The clock's frequency now: the TSC's after the refinement, if it
 /// changed it, or the fallback's after a switch.
 pub fn freq() -> Option<Freq> {
-    STATE.get().map(|s| s.live.freq())
+    STATE.get().map(|s| s.live.now().freq)
 }
 
 /// Take a new frequency for the TSC from now on (crate::time::refine).
@@ -295,28 +198,21 @@ pub fn freq() -> Option<Freq> {
 /// Refused (false) unless the clock is the TSC.
 pub fn rebase(freq: Freq) -> bool {
     let Some(s) = STATE.get() else { return false };
-    let _w = WRITER.lock();
-    if !matches!(s.current().kind, Clock::Tsc | Clock::TscNotInvariant) {
+    // Only the first source can be the TSC, and Live refuses the fallback.
+    if !matches!(s.source(false).kind, Clock::Tsc | Clock::TscNotInvariant) {
         return false;
     }
-    let old = s.live.timeline();
-    let seq = s.live.seq.load(Ordering::Relaxed);
-    s.live.seq.store(seq + 1, Ordering::Relaxed);
-    // The rebase point is read after the count turned odd: any reader
-    // whose TSC reading came later sees the odd count and retries, so no
-    // reading past the rebase point is converted with the old Timeline.
-    cpu::mfence();
-    let at = tsc();
-    let new = old.rebase(at, freq);
-    s.live.write_fields(new, freq);
-    s.live.seq.store(seq + 2, Ordering::Release);
-    true
+    s.live.rebase(freq, || {
+        // The TSC is not read before the odd count can be seen.
+        cpu::mfence();
+        tsc()
+    })
 }
 
 /// What the clock would fall back to ([`switch`]), while it has not.
 pub fn fallback() -> Option<Clock> {
     let s = STATE.get()?;
-    if s.live.read(|l| l.which.load(Ordering::Relaxed)) != 0 {
+    if s.live.fallback() {
         return None;
     }
     s.sources[1].as_ref().map(|f| f.kind)
@@ -331,44 +227,27 @@ pub fn fallback() -> Option<Clock> {
 /// reading.
 pub fn switch(floor_ns: u64) -> Option<u64> {
     let s = STATE.get()?;
-    let _w = WRITER.lock();
-    if s.live.which.load(Ordering::Relaxed) != 0 {
-        return None;
-    }
     let fb = s.sources[1].as_ref()?;
-    let old = s.live.timeline();
-    let seq = s.live.seq.load(Ordering::Relaxed);
-    s.live.seq.store(seq + 1, Ordering::Relaxed);
-    // As in rebase: the last TSC reading the old Timeline converts is
-    // taken after the count turned odd, so every reader's TSC reading
-    // before it gives at most what the new timeline starts at.
-    cpu::mfence();
-    let at = tsc();
-    let Some(r) = fb.counter.raw() else {
-        s.live.seq.store(seq + 2, Ordering::Release);
-        return None;
-    };
-    let base_ns = old.ns(at).max(floor_ns);
-    let new = match &fb.narrow {
-        None => Timeline {
-            base_ticks: r,
-            base_ns,
-            scale: fb.freq.scale(),
-        },
-        Some(ext) => {
-            // No reader uses the extension before `which` says so.
-            *ext.lock() = Extend::new(fb.bits, r);
-            Timeline {
-                base_ticks: 0,
-                base_ns,
-                scale: fb.freq.scale(),
+    s.live.switch(|old| {
+        // As in rebase.
+        cpu::mfence();
+        let at = tsc();
+        let r = fb.counter.raw()?;
+        let base_ticks = match &fb.narrow {
+            None => r,
+            Some(ext) => {
+                // No reader uses the extension before Live says so.
+                *ext.lock() = Extend::new(fb.bits, r);
+                0
             }
-        }
-    };
-    s.live.write_fields(new, fb.freq);
-    s.live.which.store(1, Ordering::Relaxed);
-    s.live.seq.store(seq + 2, Ordering::Release);
-    Some(base_ns)
+        };
+        let timeline = Timeline {
+            base_ticks,
+            base_ns: old.ns(at).max(floor_ns),
+            scale: fb.freq.scale(),
+        };
+        Some((timeline, fb.freq))
+    })
 }
 
 /// Which clock is running.
@@ -379,9 +258,14 @@ pub fn kind() -> Option<Clock> {
 /// The clock's counter, with its frequency now, for calibrating other
 /// counters against the clock itself.
 pub fn counter() -> Option<Counter<'static>> {
-    STATE.get().map(|s| match s.current().counter {
-        Counter::TscAt(_) => Counter::TscAt(s.live.freq()),
-        c => c,
+    STATE.get().map(|s| {
+        // The counter and its frequency from one read: the clock may fall
+        // back between two.
+        let now = s.live.now();
+        match s.source(now.fallback).counter {
+            Counter::TscAt(_) => Counter::TscAt(now.freq),
+            c => c,
+        }
     })
 }
 
@@ -395,10 +279,11 @@ pub fn tsc_raw() -> Option<u64> {
 /// While the clock is a 64-bit counter: its time at the reading `raw`.
 pub fn ns_at(raw: u64) -> Option<u64> {
     let s = STATE.get()?;
-    s.current()
+    let now = s.live.now();
+    s.source(now.fallback)
         .narrow
         .is_none()
-        .then(|| s.live.timeline().ns(raw))
+        .then(|| now.timeline.ns(raw))
 }
 
 #[cfg(feature = "ktest")]

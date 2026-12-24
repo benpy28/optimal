@@ -34,7 +34,7 @@ Every target states its level, and the scorecard reports it exactly.
 | **P** proved, unbounded | holds for all inputs and all sequences of operations (Verus) |
 | **P+B** proved over a model | P over an abstract model of the code, with the model's refinement to the real code checked by Kani up to a recorded bound |
 | **B** bounded | holds for all inputs up to a stated bound (Kani, with the bound recorded) |
-| **M** model-checked concurrency | all interleavings of a stated small configuration explored up to a recorded preemption bound (loom) |
+| **M** model-checked concurrency | the interleavings of a stated small configuration that loom's search tries, up to a recorded preemption bound; what that search leaves out is listed in `proofs.toml` |
 | **T** tested only | property tests, fuzzing and randomised schedules (shuttle), no proof |
 
 A target that is level T or B today says so; it is never described as
@@ -119,7 +119,7 @@ form.
   Verus proves functional properties of safe code; it does not prove the
   absence of undefined behaviour in `unsafe` code (target 3a). Verus's own
   rustc version is recorded in `proofs.toml`.
-- **loom** (MIT): exhaustive interleaving checks of concurrent code compiled
+- **loom** (MIT): systematic interleaving checks of concurrent code compiled
   for the host, with the preemption bound of each model recorded in
   `proofs.toml`; this is level M. Data shared with interrupt handlers is
   declared through loom's cell and atomic types under `cfg(loom)`, so loom
@@ -133,7 +133,21 @@ form.
   single-CPU interrupt re-entry models (the LAPIC timer and the clocksource
   watchdog handlers preempting the code they share data with) and the
   target 1 walker thread, whose model has the cover state "the walker
-  changed an A/D bit"; multi-CPU models start in Phase 2. **shuttle**
+  changed an A/D bit"; multi-CPU models start in Phase 2. As built (1c):
+  the kernel's `IrqSpinLock`, `Once` and sequence lock are in `crates/sync`,
+  and the clock that the timer's handler changes under its readers
+  (refinement and fallback) is in `crates/time/src/live.rs`, both shipped and
+  modelled from the same source; everything else those two handlers share
+  with ordinary code is behind `IrqSpinLock`, `Once` or a lone atomic. A
+  handler is a thread that needs the CPU, which the interrupted code holds
+  while its interrupts are off. `unmap` and `protect` replace an entry in one
+  `swap` and return its accessed and dirty bits; there is no per-page record
+  to move the dirty bit to until the page cache lands, so for now the
+  callers get it. `scripts/loom-tests.py` runs the models and the seeded bugs
+  of `proofs.toml` on every change. loom's search is not complete even with
+  no preemption bound (`proofs.toml`, "What loom leaves out"), so level M
+  here means every interleaving loom tries, not every one there is.
+  **shuttle**
   (Apache-2.0) explores randomised schedules of larger configurations; that
   is level T. It starts in Phase 2.
 - **Miri**: runs the host test suite of every pure tier-0 crate and reports

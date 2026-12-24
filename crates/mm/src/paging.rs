@@ -21,6 +21,10 @@ pub const WRITABLE: u64 = 1 << 1;
 pub const USER: u64 = 1 << 2;
 pub const WRITE_THROUGH: u64 = 1 << 3;
 pub const CACHE_DISABLE: u64 = 1 << 4;
+/// The CPU sets this in every entry it uses.
+pub const ACCESSED: u64 = 1 << 5;
+/// And this in a leaf entry before it writes through it.
+pub const DIRTY: u64 = 1 << 6;
 pub const HUGE: u64 = 1 << 7;
 pub const GLOBAL: u64 = 1 << 8;
 pub const NO_EXECUTE: u64 = 1 << 63;
@@ -42,7 +46,12 @@ pub const MAX_PHYS: u64 = 1 << 52;
 /// address.
 pub trait TableMemory {
     fn read(&self, table: u64, index: usize) -> u64;
+    /// Write an entry that is not present, so nothing else changes it.
     fn write(&mut self, table: u64, index: usize, value: u64);
+    /// Write an entry and return what it was, as one step: the CPU sets
+    /// accessed and dirty bits in present entries whenever it likes, and one
+    /// set between a read and a write would be lost.
+    fn swap(&mut self, table: u64, index: usize, value: u64) -> u64;
     /// A zero-filled, 4 KiB-aligned frame for a new table, or None if memory
     /// is exhausted.
     fn alloc_table(&mut self) -> Option<u64>;
@@ -172,6 +181,34 @@ pub enum MapError {
     OutOfMemory,
     /// Nothing mapped there, or mapped with a different page size.
     NotMapped,
+}
+
+/// What the CPU did through an entry, since it was put there or last
+/// changed: it sets the accessed bit before it first uses an entry and the
+/// dirty bit before it first writes through it. Whoever keeps track of a
+/// page's contents has to take this over, since the entry no longer has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct Used {
+    pub accessed: bool,
+    pub dirty: bool,
+}
+
+impl Used {
+    fn of(entry: u64) -> Used {
+        Used {
+            accessed: entry & ACCESSED != 0,
+            dirty: entry & DIRTY != 0,
+        }
+    }
+}
+
+/// A mapping that is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unmapped {
+    /// The physical address it led to.
+    pub phys: u64,
+    pub used: Used,
 }
 
 /// Result of looking up one virtual address.
@@ -317,14 +354,14 @@ impl AddressSpace {
     }
 
     /// Remove the mapping of the page at `virt` (which must be the start of a
-    /// page of `size`). Returns the physical address it mapped. The caller
-    /// must flush the TLB for that page.
+    /// page of `size`). Returns what it mapped, and what the CPU did
+    /// through it. The caller must flush the TLB for that page.
     pub fn unmap<M: TableMemory>(
         &self,
         mem: &mut M,
         virt: u64,
         size: PageSize,
-    ) -> Result<u64, MapError> {
+    ) -> Result<Unmapped, MapError> {
         if !virt.is_multiple_of(size.bytes()) {
             return Err(MapError::Misaligned);
         }
@@ -332,20 +369,24 @@ impl AddressSpace {
         if level != size.level() {
             return Err(MapError::NotMapped);
         }
-        let e = mem.read(table, i);
-        mem.write(table, i, 0);
-        Ok(e & leaf_addr_mask(level))
+        let old = mem.swap(table, i, 0);
+        Ok(Unmapped {
+            phys: old & leaf_addr_mask(level),
+            used: Used::of(old),
+        })
     }
 
     /// Change the permissions of the page at `virt`. Same W^X and user/kernel
-    /// rules as `map`. The caller must flush the TLB for that page.
+    /// rules as `map`. Returns what the CPU did through it so far; the new
+    /// entry starts with neither bit. The caller must flush the TLB for that
+    /// page.
     pub fn protect<M: TableMemory>(
         &self,
         mem: &mut M,
         virt: u64,
         size: PageSize,
         flags: Flags,
-    ) -> Result<(), MapError> {
+    ) -> Result<Used, MapError> {
         if flags.writable && flags.executable {
             return Err(MapError::WriteAndExecute);
         }
@@ -364,8 +405,8 @@ impl AddressSpace {
         if level != 1 {
             new |= HUGE;
         }
-        mem.write(table, i, new);
-        Ok(())
+        // Only the CPU changes the entry meanwhile, and never its address.
+        Ok(Used::of(mem.swap(table, i, new)))
     }
 
     /// Visit every present leaf: (virt, Translation). For checks and tests.
@@ -462,7 +503,11 @@ mod tests {
             self.tables[(t / 4096 - 1) as usize][i]
         }
         fn write(&mut self, t: u64, i: usize, v: u64) {
+            assert_eq!(self.read(t, i) & PRESENT, 0, "in use");
             self.tables[(t / 4096 - 1) as usize][i] = v;
+        }
+        fn swap(&mut self, t: u64, i: usize, v: u64) -> u64 {
+            core::mem::replace(&mut self.tables[(t / 4096 - 1) as usize][i], v)
         }
         fn alloc_table(&mut self) -> Option<u64> {
             if self.tables.len() >= self.limit {
@@ -474,6 +519,40 @@ mod tests {
     }
 
     const K: u64 = 0xffff_8000_0000_0000;
+
+    fn unused(phys: u64) -> Unmapped {
+        let used = Used {
+            accessed: false,
+            dirty: false,
+        };
+        Unmapped { phys, used }
+    }
+
+    /// The CPU's bits, set by hand, at each page size. The new entry of a
+    /// protect starts with neither.
+    #[test]
+    fn accessed_and_dirty_are_handed_over() {
+        let mut m = Mem::new(4);
+        let a = AddressSpace::new(&mut m).unwrap();
+        // The leaf's table: the third below the top, the second, the first.
+        for (size, table) in [
+            (PageSize::Size1G, 0x2000),
+            (PageSize::Size2M, 0x3000),
+            (PageSize::Size4K, 0x4000),
+        ] {
+            a.map(&mut m, K, 0, size, Flags::READ_WRITE).unwrap();
+            for (bits, accessed, dirty) in [(0x20, true, false), (0x60, true, true)] {
+                let used = Used { accessed, dirty };
+                m.tables[table / 4096 - 1][0] |= bits;
+                assert_eq!(a.protect(&mut m, K, size, Flags::READ_WRITE), Ok(used));
+                assert_eq!(m.read(table as u64, 0) & 0x60, 0);
+                m.tables[table / 4096 - 1][0] |= bits;
+                assert_eq!(a.unmap(&mut m, K, size), Ok(Unmapped { phys: 0, used }));
+                a.map(&mut m, K, 0, size, Flags::READ_WRITE).unwrap();
+            }
+            a.unmap(&mut m, K, size).unwrap();
+        }
+    }
 
     #[test]
     fn map_translate_unmap() {
@@ -493,7 +572,7 @@ mod tests {
         assert_eq!(a.translate(&m, K + 0x6000), None);
         assert_eq!(
             a.unmap(&mut m, K + 0x5000, PageSize::Size4K),
-            Ok(0x1234_5000)
+            Ok(unused(0x1234_5000))
         );
         assert_eq!(a.translate(&m, K + 0x5000), None);
     }
@@ -588,7 +667,8 @@ mod tests {
             a.protect(&mut m, K, PageSize::Size4K, wx),
             Err(MapError::WriteAndExecute)
         );
-        a.protect(&mut m, K, PageSize::Size4K, Flags::READ_WRITE)
+        let _ = a
+            .protect(&mut m, K, PageSize::Size4K, Flags::READ_WRITE)
             .unwrap();
         assert_eq!(a.translate(&m, K).unwrap().flags, Flags::READ_WRITE);
     }
@@ -844,7 +924,7 @@ mod tests {
             a.map(&mut m, K + 0x1000, 0, PageSize::Size4K, wx),
             Err(MapError::WriteAndExecute)
         );
-        a.protect(&mut m, K, PageSize::Size4K, Flags::READ).unwrap();
+        let _ = a.protect(&mut m, K, PageSize::Size4K, Flags::READ).unwrap();
         assert_eq!(m.read(0x4000, 0), 0x5001);
         let mut leaves = 0;
         a.for_each_leaf(&m, |_, t| {
@@ -983,7 +1063,8 @@ mod tests {
         let a = AddressSpace::new(&mut m).unwrap();
         a.map(&mut m, K, 0x60_0000, PageSize::Size2M, Flags::READ)
             .unwrap();
-        a.protect(&mut m, K, PageSize::Size2M, Flags::READ_WRITE)
+        let _ = a
+            .protect(&mut m, K, PageSize::Size2M, Flags::READ_WRITE)
             .unwrap();
         // P | W | PS | XD, same frame.
         assert_eq!(m.read(0x3000, 0), (1 << 63) | 0x60_0083);
@@ -994,7 +1075,8 @@ mod tests {
         );
         a.map(&mut m, K + (1 << 30), 0x8000, PageSize::Size4K, Flags::READ)
             .unwrap();
-        a.protect(&mut m, K + (1 << 30), PageSize::Size4K, Flags::READ_EXECUTE)
+        let _ = a
+            .protect(&mut m, K + (1 << 30), PageSize::Size4K, Flags::READ_EXECUTE)
             .unwrap();
         let t = a.translate(&m, K + (1 << 30)).unwrap();
         assert_eq!(
@@ -1116,7 +1198,7 @@ mod tests {
                         let r = a.unmap(&mut m, virt, size);
                         match model.get(&virt) {
                             Some(&(p, s, _)) if s == size => {
-                                prop_assert_eq!(r, Ok(p));
+                                prop_assert_eq!(r, Ok(unused(p)));
                                 model.remove(&virt);
                             }
                             _ => prop_assert_eq!(r, Err(MapError::NotMapped)),
@@ -1126,7 +1208,7 @@ mod tests {
                         let r = a.protect(&mut m, virt, size, flags);
                         match (rights, model.get_mut(&virt)) {
                             (Err(e), _) => prop_assert_eq!(r, Err(e)),
-                            (Ok(()), Some(e)) if e.1 == size => { prop_assert_eq!(r, Ok(())); e.2 = flags; }
+                            (Ok(()), Some(e)) if e.1 == size => { prop_assert_eq!(r, Ok(unused(0).used)); e.2 = flags; }
                             _ => prop_assert_eq!(r, Err(MapError::NotMapped)),
                         }
                     }
@@ -1175,6 +1257,8 @@ mod proofs {
         writes: usize,
         used: usize,
         limit: usize,
+        /// What the last swap returned.
+        swapped: u64,
     }
 
     impl Mem {
@@ -1183,6 +1267,12 @@ mod proofs {
             // Touching a table that was never allocated is a bug.
             assert!(n != 0 && n <= self.used && t % 4096 == 0, "not a table");
             assert!(i < 512, "index out of range");
+        }
+        fn put(&mut self, t: u64, i: usize, v: u64) {
+            self.check_table(t, i);
+            assert!(self.writes < WRITES, "write log full: raise WRITES");
+            self.log[self.writes] = (t, i, v);
+            self.writes += 1;
         }
     }
 
@@ -1200,10 +1290,21 @@ mod proofs {
             0
         }
         fn write(&mut self, t: u64, i: usize, v: u64) {
-            self.check_table(t, i);
-            assert!(self.writes < WRITES, "write log full: raise WRITES");
-            self.log[self.writes] = (t, i, v);
-            self.writes += 1;
+            assert!(
+                self.read(t, i) & PRESENT == 0,
+                "a plain write to an entry in use"
+            );
+            self.put(t, i, v);
+        }
+        /// The CPU may have set either bit in a present entry by now.
+        fn swap(&mut self, t: u64, i: usize, v: u64) -> u64 {
+            let mut old = self.read(t, i);
+            if old & PRESENT != 0 {
+                old |= kani::any::<u64>() & (ACCESSED | DIRTY);
+            }
+            self.put(t, i, v);
+            self.swapped = old;
+            old
         }
         fn alloc_table(&mut self) -> Option<u64> {
             if self.used >= self.limit {
@@ -1222,6 +1323,7 @@ mod proofs {
             writes: 0,
             used: 0,
             limit,
+            swapped: 0,
         }
     }
 
@@ -1305,7 +1407,10 @@ mod proofs {
             let _ = a.map(&mut m, v2, p2, s2, f2);
             let probe: u64 = kani::any();
             let before = a.translate(&m, probe);
-            assert!(a.unmap(&mut m, v1, s1) == Ok(p1));
+            let old = a.unmap(&mut m, v1, s1).unwrap();
+            assert!(old.phys == p1);
+            assert!(old.used.dirty == (m.swapped & DIRTY != 0));
+            assert!(old.used.accessed == (m.swapped & ACCESSED != 0));
             let inside = probe >= v1 && probe - v1 < s1.bytes();
             if inside {
                 assert!(a.translate(&m, probe).is_none());
@@ -1329,7 +1434,9 @@ mod proofs {
             let t = a.translate(&m, v).unwrap();
             assert!(t.phys == p);
             assert!(!(t.flags.writable && t.flags.executable));
-            if r.is_ok() {
+            if let Ok(used) = r {
+                assert!(used.dirty == (m.swapped & DIRTY != 0));
+                assert!(used.accessed == (m.swapped & ACCESSED != 0));
                 assert!(t.flags == nf);
             } else {
                 assert!(t.flags == f);

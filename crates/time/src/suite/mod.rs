@@ -9,6 +9,7 @@ mod errata;
 mod freq;
 mod hpet;
 mod lapic;
+mod live;
 mod oneshot;
 mod pit_pm;
 mod refine;
