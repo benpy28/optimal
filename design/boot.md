@@ -218,10 +218,22 @@ hangs; choosing the second entry boots the old slot.
 Mitigations depend on the microcode revision, so microcode loads first:
 
 - The loader passes the vendor microcode blob as a module, hash pinned in the
-  signed config like everything else.
+  signed config like everything else. The module line's string is
+  `microcode`, and there is at most one. The blob is Intel's update files
+  one after another, then AMD's containers one after another; in that order,
+  because inside a container an Intel update can't be told from a patch.
 - The kernel applies it on the boot CPU before choosing any mitigation, on
   every other CPU before it runs anything (Phase 2), and again after resume
   from sleep (Phase 10).
+- It picks the newest update for the CPU's exact signature (and, on Intel,
+  platform) that is newer than what runs, and reads the revision back. An
+  update that is damaged, faults or is not taken leaves the CPU as it was,
+  with a warning. AMD's newer patches need firmware with the fix for
+  AMD-SB-7033 first; on older firmware the newest patch the CPU accepts is
+  used, and the log says a firmware update is needed.
+- Under a hypervisor the kernel loads nothing and draws nothing from the
+  revision: both are the host's.
+- The module stays in memory after boot, for the other CPUs and for resume.
 - The loaded revision is logged and shown on the scorecard. If the revision
   is older than the one the mitigation table needs, the kernel picks the
   safer software mitigation and says so.

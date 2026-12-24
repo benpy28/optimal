@@ -43,6 +43,13 @@ pub struct Plan {
     pub dsdt: u64,
     /// PCIe configuration space for the first bus of the first MCFG entry.
     pub ecam: u64,
+    /// (address, length) of the first MCFG, and the RSDT (0 if none).
+    pub mcfg: (u64, u32),
+    pub rsdt: u64,
+    /// The replacement MCFG `plan` built for `mcfg_split`, and the ECAM
+    /// base it splits.
+    pub mcfg_new: u64,
+    pub mcfg_base: u64,
 }
 
 /// Which ACPI edits to make; see `Quirk` in main.rs for what each does.
@@ -56,6 +63,8 @@ pub struct Want {
     pub fadt_checksum: bool,
     pub xsdt_signature: bool,
     pub rsdp_ext_checksum: bool,
+    pub mcfg_missing: bool,
+    pub mcfg_split: bool,
 }
 
 impl Want {
@@ -75,9 +84,18 @@ const FADT_X_DSDT: usize = 140;
 const HPET_ADDRESS: usize = 44;
 /// MADT entries start after the header and two 32-bit fields.
 const MADT_ENTRIES: usize = 44;
+/// MCFG entries start after the header and 8 reserved bytes; each is 16
+/// bytes (PCI Firmware Specification 3.3, section 4.1.2).
+const MCFG_ENTRIES: usize = 44;
+/// Root table entries start after the 36-byte header.
+const ROOT_ENTRIES: usize = 36;
+/// The MCFG `mcfg_split` builds: three entries.
+pub const MCFG_SPLIT_LEN: u32 = (MCFG_ENTRIES + 3 * 16) as u32;
 
 /// Finds what the requested edits need. `Err` names what is missing.
-pub fn plan(rsdp: Option<u64>, want: Want) -> Result<Plan, &'static str> {
+/// `scratch` is a page of ACPI reclaimable memory below 4 GiB, for the
+/// MCFG `mcfg_split` builds (0 when that word is not asked for).
+pub fn plan(rsdp: Option<u64>, want: Want, scratch: u64) -> Result<Plan, &'static str> {
     let mem = Identity;
     let rsdp = rsdp.ok_or("no RSDP in the UEFI configuration table")?;
     let a = Acpi::new(&mem, rsdp).ok_or("the RSDP is unusable")?;
@@ -157,7 +175,100 @@ pub fn plan(rsdp: Option<u64>, want: Want) -> Result<Plan, &'static str> {
     if want.hpet_misaligned {
         p.hpet = need(b"HPET", "there is no HPET table")?;
     }
+    if want.mcfg_missing || want.mcfg_split {
+        p.mcfg = need(b"MCFG", "there is no MCFG")?;
+        p.rsdt = a.rsdt.unwrap_or(0);
+        p.xsdt = a.xsdt.unwrap_or(0);
+        // Every root table there is must list it, or the edit would leave
+        // the OS a way to the old table.
+        for (root, wide) in [(p.rsdt, false), (p.xsdt, true)] {
+            if root != 0 {
+                let (_, n, _) =
+                    root_hits(root, wide, p.mcfg.0).ok_or("a root table is unreadable")?;
+                if n != 1 {
+                    return Err("a root table does not list the MCFG exactly once");
+                }
+            }
+        }
+    }
+    if want.mcfg_split {
+        let (m, len) = p.mcfg;
+        if len as usize != MCFG_ENTRIES + 16 {
+            return Err("the MCFG does not have exactly one entry");
+        }
+        let e = m + MCFG_ENTRIES as u64;
+        let base = mem.u64(e).ok_or("MCFG unreadable")?;
+        let seg = mem.u16(e + 8).ok_or("MCFG unreadable")?;
+        let (sb, eb) = (
+            mem.u8(e + 10).ok_or("MCFG unreadable")?,
+            mem.u8(e + 11).ok_or("MCFG unreadable")?,
+        );
+        if base == 0 || (seg, sb, eb) != (0, 0, 255) {
+            return Err("the MCFG entry is not segment 0 buses 0-255");
+        }
+        if scratch == 0 || scratch >= 1 << 32 {
+            return Err("no page below 4 GiB for the new MCFG");
+        }
+        // The header and reserved bytes of the firmware's table, then:
+        // buses 128-255 first (out of order), buses 0-127 of the same ECAM,
+        // and segment 1 buses 0-255 at the same base: an alias of segment
+        // 0 that an OS must refuse, or it finds every function twice.
+        let mut t = [0u8; MCFG_SPLIT_LEN as usize];
+        if !mem.read(m, &mut t[..MCFG_ENTRIES]) {
+            return Err("MCFG unreadable");
+        }
+        t[4..8].copy_from_slice(&MCFG_SPLIT_LEN.to_le_bytes());
+        for (i, (seg, sb, eb)) in [(0u16, 128u8, 255u8), (0, 0, 127), (1, 0, 255)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = MCFG_ENTRIES + 16 * i;
+            t[at..at + 8].copy_from_slice(&base.to_le_bytes());
+            t[at + 8..at + 10].copy_from_slice(&seg.to_le_bytes());
+            t[at + 10] = sb;
+            t[at + 11] = eb;
+        }
+        fix_checksum(&mut t);
+        // SAFETY: `scratch` is a page main() allocated for this, identity
+        // mapped while boot services run; the table fits in it.
+        let page = unsafe { table(scratch, MCFG_SPLIT_LEN) };
+        if !put(page, 0, &t) {
+            return Err("the new MCFG did not read back");
+        }
+        (p.mcfg_new, p.mcfg_base) = (scratch, base);
+    }
     Ok(p)
+}
+
+/// The entries of the root table at `root` that point at `target`: the
+/// byte offset of the first, how many there are, and the table's length.
+/// Entries are 4 bytes (RSDT) or 8 (`wide`, XSDT). `None` if the table
+/// can't be read.
+fn root_hits(root: u64, wide: bool, target: u64) -> Option<(usize, usize, u32)> {
+    let mem = Identity;
+    let len = mem.u32(root + 4)?;
+    let w = if wide { 8 } else { 4 };
+    if (len as usize) < ROOT_ENTRIES {
+        return None;
+    }
+    let mut first = 0;
+    let mut n = 0;
+    let mut at = ROOT_ENTRIES;
+    while at + w <= len as usize {
+        let v = if wide {
+            mem.u64(root + at as u64)?
+        } else {
+            u64::from(mem.u32(root + at as u64)?)
+        };
+        if v == target {
+            if n == 0 {
+                first = at;
+            }
+            n += 1;
+        }
+        at += w;
+    }
+    Some((first, n, len))
 }
 
 /// The table at `phys`, `len` bytes, as a mutable slice.
@@ -205,6 +316,8 @@ pub struct Done {
     pub fadt_checksum: bool,
     pub xsdt_signature: bool,
     pub rsdp_ext_checksum: bool,
+    pub mcfg_missing: bool,
+    pub mcfg_split: bool,
     pub apic_ids: (u8, u8),
     pub last_kind: u8,
 }
@@ -263,6 +376,48 @@ pub fn apply(p: &Plan, want: Want) -> Done {
             d.dsdt_in_ecam = ok;
         } else {
             d.dsdt_clash = ok;
+        }
+    }
+    if want.mcfg_missing || want.mcfg_split {
+        // In each root table, the MCFG's entry is taken out (the later
+        // entries move up, the length shrinks) or pointed at the new MCFG.
+        let mut ok = true;
+        for (root, wide) in [(p.rsdt, false), (p.xsdt, true)] {
+            if root == 0 {
+                continue;
+            }
+            let w = if wide { 8 } else { 4 };
+            let Some((at, 1, len)) = root_hits(root, wide, p.mcfg.0) else {
+                ok = false;
+                continue;
+            };
+            // SAFETY: see the top of this function.
+            let t = unsafe { table(root, len) };
+            if want.mcfg_missing {
+                let new_len = len - w as u32;
+                let mut moved = true;
+                for i in at..new_len as usize {
+                    let b = t[i + w];
+                    moved &= put(t, i, &[b]);
+                }
+                ok &= moved && put(t, 4, &new_len.to_le_bytes());
+                let t = &mut t[..new_len as usize];
+                fix_checksum(t);
+                ok &= sum(t) == 0;
+            } else {
+                let v = p.mcfg_new.to_le_bytes();
+                ok &= put(t, at, &v[..w]);
+                fix_checksum(t);
+                ok &= sum(t) == 0;
+            }
+        }
+        // Independent check with the bootloader core's reader, through the
+        // root table an OS prefers: no MCFG at all, or only the new one.
+        let found = Acpi::new(&mem, p.rsdp).and_then(|a| a.find(b"MCFG"));
+        if want.mcfg_missing {
+            d.mcfg_missing = ok && found.is_none();
+        } else {
+            d.mcfg_split = ok && found == Some((p.mcfg_new, MCFG_SPLIT_LEN));
         }
     }
     // Checksum breaks last, after every content edit has fixed its own.

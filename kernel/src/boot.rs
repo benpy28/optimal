@@ -5,8 +5,8 @@ use limine::BaseRevision;
 use limine::paging;
 use limine::request::{
     BootloaderInfoRequest, ExecutableAddressRequest, ExecutableCmdlineRequest, FramebufferRequest,
-    HhdmRequest, MemoryMapRequest, PagingModeRequest, RequestsEndMarker, RequestsStartMarker,
-    RsdpRequest,
+    HhdmRequest, MemoryMapRequest, ModuleRequest, PagingModeRequest, RequestsEndMarker,
+    RequestsStartMarker, RsdpRequest,
 };
 
 #[used]
@@ -41,6 +41,12 @@ pub static EXECUTABLE_ADDRESS: ExecutableAddressRequest = ExecutableAddressReque
 #[used]
 #[unsafe(link_section = ".requests")]
 pub static RSDP: RsdpRequest = RsdpRequest::new();
+
+/// Files loaded beside the kernel. The only one it knows is the CPU
+/// microcode, marked by its string (crate::bootinfo).
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static MODULES: ModuleRequest = ModuleRequest::new();
 
 /// 4-level paging, asked for explicitly: the kernel's page tables are
 /// 4-level until LA57 support lands.

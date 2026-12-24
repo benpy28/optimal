@@ -4,6 +4,7 @@
 mod dmar;
 mod fadt;
 mod hpet;
+mod ivrs;
 mod madt;
 mod mcfg;
 mod reach;

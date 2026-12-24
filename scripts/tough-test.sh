@@ -169,6 +169,9 @@ boot_ok() {
     else
         rest="${expect#boot:}"
     fi
+    if [[ "$rest" != *"microcode:"* ]]; then
+        rest="$rest && ^microcode: .*; 0 warnings\$"
+    fi
     if [[ "$rest" != *"interrupts:"* ]]; then
         rest="$rest && ^interrupts: on; 0 warnings\$"
     fi
@@ -187,11 +190,15 @@ boot_ok() {
     if [[ "$rest" != *"pci:"* ]]; then
         rest="$rest && ^pci: (ecam, |legacy ports ).*; 0 warnings\$"
     fi
+    if [[ "$rest" != *"iommu: "* ]]; then
+        rest="$rest && ^iommu: none .*; 0 warnings\$"
+    fi
     while :; do
         re="${rest%% && *}"
         if ! grep -qE -- "$re" "$log"; then
             echo "EXPECTED a line matching: $re"
-            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|time|timer|refine|watchdog|tscfake|pci|OPTIMAL-QUIRK)" "$log"
+            grep "^microcode" "$log"
+            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|time|timer|refine|watchdog|tscfake|pci|iommu|OPTIMAL-QUIRK)" "$log"
             return 1
         fi
         [ "$re" = "$rest" ] && return 0
@@ -706,6 +713,72 @@ scenario "pci-topology" "$PCI_TOPO_EXPECT" "$ISO" bios q35 512M 2 30 kvm -- "${P
 has_uefi && scenario "pci-topology-uefi" "$PCI_TOPO_EXPECT" "$ISO" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
 # No MCFG (the pc machine): the legacy ports, with its 6 default functions.
 scenario "pci-pc-legacy-ports" "boot:^acpi: .*; 0 warnings\$ && ^pci: legacy ports \(no usable MCFG\), segment 0 buses 0-255; 6 functions, 0 bridges; 0 warnings\$" "$ISO" bios pc 512M 2 30 kvm
+# IOMMUs (step 1c4b): QEMU's Intel unit, plain and with every option the
+# kernel will have to handle (x2APIC interrupt destinations, scalable mode,
+# 48-bit tables, caching mode), and its AMD unit, each covering every
+# function and the I/O APIC, alone and on the PCI topology above. KVM must
+# leave the I/O APIC to QEMU (kernel-irqchip=split) for interrupt remapping,
+# and QEMU offers x2APIC destinations (eim) only under KVM.
+IOMMU_OK='0 reserved ranges, 0 scopes for absent devices; .*; 0 warnings'
+intel() { echo "boot:^acpi: .* DMAR .*; 0 warnings\$ && ^iommu 0: at 0xfed90000, segment 0, $1 functions; $2; firmware left translation off, interrupt remapping off, protected memory off\$ && ^iommu: vt-d, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$"; }
+amd() { echo "boot:^acpi: .* IVRS .*; 0 warnings\$ && ^iommu 0: at 0xfed80000, segment 0, $1 functions; .*; firmware left it off\$ && ^iommu: amd-vi, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$"; }
+Q35_SPLIT=q35,kernel-irqchip=split
+VTD_PLAIN='version 1\.0, 39-bit addresses, 3 levels, legacy mode, interrupt remapping yes \(x2APIC no\), queued invalidation yes, coherent no, caching mode no'
+VTD_ALL='version [0-9.]+, 48-bit addresses, 3/4 levels, scalable mode, interrupt remapping yes \(x2APIC yes\), queued invalidation yes, coherent (yes|no), caching mode yes'
+scenario "iommu-intel" "$(intel 6 "$VTD_PLAIN")" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off
+scenario "iommu-intel-all" "$(intel 6 "$VTD_ALL")" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=on,x-scalable-mode=on,aw-bits=48,caching-mode=on
+scenario "iommu-intel-topology" "$(intel 18 "$VTD_PLAIN")" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${PCI_TOPO[@]}"
+has_uefi && scenario "iommu-intel-uefi" "$(intel 6 "$VTD_PLAIN")" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off
+scenario "iommu-amd" "$(amd 6)" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on
+scenario "iommu-amd-topology" "$(amd 18)" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${PCI_TOPO[@]}"
+has_uefi && scenario "iommu-amd-uefi" "$(amd 6)" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on
+
+# MCFG quirks from the firmware-quirk injector (step 1c4a2), on the same
+# topology. With the MCFG taken out of both root tables, q35 must fall back
+# to the legacy ports and still find all 18 functions (the scan reads only
+# the first 256 bytes). With segment 0's range split in two out of order
+# (buses 128-255, then 0-127) plus a segment 1 entry aliasing segment 0's
+# ECAM, the split must be used as one range and the alias refused, or
+# every function would be found twice; bus 129 is reached through the
+# second entry. The ktests check that segment 1 reads as nothing.
+if has_uefi && [ -f "$QUIRK_EFI" ]; then
+    quirk_img pci-mcfg-missing acpi-mcfg-missing
+    scenario "pci-mcfg-missing" "boot:$(quirk_lines acpi-mcfg-missing) && ^acpi: XSDT rev 2, [0-9]+ tables \[FACP APIC HPET WAET( BGRT)? DSDT\]; .*; 0 warnings\$ && ^pci: legacy ports \(no usable MCFG\), segment 0 buses 0-255; 18 functions, 7 bridges; 0 warnings\$ && ^pci 0000:81:00.0 1af4:1041 " "$QDIR/pci-mcfg-missing.img" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
+    quirk_img pci-mcfg-split acpi-mcfg-split
+    scenario "pci-mcfg-split" "boot:$(quirk_lines acpi-mcfg-split) && ^OPTIMAL-QUIRK: detail: MCFG at 0x[0-9a-f]+ replaced by 0x[0-9a-f]+: segment 0 buses 128-255 and 0-127, segment 1 buses 0-255, all at 0x[0-9a-f]+\$ && ^acpi: XSDT rev 2, [0-9]+ tables \[FACP APIC HPET MCFG WAET( BGRT)? DSDT\]; .*; 1 warnings\$ && ^acpi: warning: MCFG: 1 entries unusable \(zero or misaligned base, bad bus range, or overlapping\)\$ && ^pci: ecam, segment 0 buses 128-255 at 0x[0-9a-f]+ \+ 0-127 at 0x[0-9a-f]+; 18 functions, 7 bridges; 0 warnings\$ && ^pci 0000:81:00.0 1af4:1041 " "$QDIR/pci-mcfg-split.img" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
+fi
+
+# ---------------------------------------------------------------------------
+# CPU microcode (kernel/src/microcode.rs), with made-up updates from
+# scripts/microcode-test-blob.py. With the hypervisor bit hidden the kernel
+# treats the virtual CPU as a real one: it picks the update for it and
+# writes the load MSR, which QEMU and KVM ignore, so it must notice that the
+# revision did not change and carry on. (The success path runs on a model
+# CPU in the kernel's own tests.)
+UC_ISO=build/optimal-ktest-microcode.iso
+UC_INTEL=Haswell,family=6,model=60,stepping=3,-hypervisor
+UC_AMD=EPYC-Rome,-hypervisor
+uc_not_taken() { echo "^microcode: warning: update $1 was not loaded: the CPU did not take it\$"; }
+scenario "microcode-guest" "boot:^microcode: the host's \(running under a hypervisor\); 0 warnings\$" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu max
+scenario "microcode-intel-not-taken" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x21 \(update failed\); 1 warnings\$ && $(uc_not_taken 0x28)" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2100000000"
+scenario "microcode-intel-current" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x28 \(nothing newer\); 0 warnings\$" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2800000000"
+scenario "microcode-intel-no-update" "boot:^microcode: Intel 000306c4 platform 0x01, revision 0x1 \(no update for this CPU\); 0 warnings\$" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu "Haswell,family=6,model=60,stepping=4,-hypervisor,ucode-rev=0x100000000"
+scenario "microcode-no-module" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x21 \(no module\); 0 warnings\$" "$ISO" bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2100000000"
+# AMD: the newest patch needs a later base than this CPU runs, so the one
+# before it is tried, from an aligned copy (a container leaves it at an odd
+# offset).
+UC_HELD='^microcode: warning: update 0x8301090 needs microcode 0x8301080 or later from the firmware first; '
+scenario "microcode-amd-not-taken" "boot:^microcode: AMD 00830f10, revision 0x8301034 \(update failed\); 2 warnings\$ && $UC_HELD && $(uc_not_taken 0x830107c)" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu "$UC_AMD,ucode-rev=0x8301034"
+scenario "microcode-amd-held-back" "boot:^microcode: AMD 00830f10, revision 0x830107c \(newer update held back\); 1 warnings\$ && $UC_HELD" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu "$UC_AMD,ucode-rev=0x830107c"
+has_uefi && scenario "microcode-amd-uefi" "boot:^microcode: AMD 00830f10, revision 0x8301090 \(nothing newer\); 0 warnings\$" "$UC_ISO" uefi q35 512M 2 40 tcg -- -cpu "$UC_AMD,ucode-rev=0x8301090"
+# A blob cut short inside AMD's part: the Intel updates before it still count.
+scenario "microcode-cut-short" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x28 \(nothing newer\); 1 warnings\$ && ^microcode: warning: the module makes no sense from offset 0x[0-9a-f]+ on; only the 4 updates before it are used\$" build/optimal-ktest-microcode-cut.iso bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2800000000"
+scenario "microcode-two-modules" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x21 \(no module\); 1 warnings\$ && ^microcode: warning: more than one microcode module; no microcode loaded\$" build/optimal-ktest-microcode-twice.iso bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2100000000"
+# The same under KVM, whose MSR handling is its own.
+if [ "$KVM" = yes ]; then
+    scenario "microcode-intel-not-taken-kvm" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x21 \(update failed\); 1 warnings\$ && $(uc_not_taken 0x28)" "$UC_ISO" bios q35 512M 2 30 kvm -- -cpu "host,-invtsc,-tsc-deadline,vendor=GenuineIntel,family=6,model=60,stepping=3,-hypervisor,ucode-rev=0x2100000000"
+    scenario "microcode-amd-not-taken-kvm" "boot:^microcode: AMD 00830f10, revision 0x8301034 \(update failed\); 2 warnings\$ && $UC_HELD && $(uc_not_taken 0x830107c)" "$UC_ISO" bios q35 512M 2 30 kvm -- -cpu "host,-invtsc,-tsc-deadline,vendor=AuthenticAMD,family=23,model=49,stepping=0,-hypervisor,ucode-rev=0x8301034"
+fi
 
 # ---------------------------------------------------------------------------
 # Every vCPU of a 16-core VM squeezed onto one host core: vCPUs get preempted

@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 6822ce85fad53ed4ba64b168caa9d8790a440397b7878c007421be9cd45d6903 # entries_round_trip: duplicate entries [A, (0,0,0,0), A], A = (0, 2, 63, 118)
+cc 374882156243fd24869b52cfff6f179e6adc38fef57e268962de0b14e815e8df # shrinks to es = [(18446744073569042432, 2, 0, 0), (18446744073521856512, 0, 0, 45)]
+cc 18a2880f2f1c59775583b17b41397f31bb532f423d06b59e8e6393887687acf1 # shrinks to es = [(18446744073541779456, 1, 0, 0), (18446744073512419328, 0, 0, 28)], probes = [0, 0, 0, 0, 0, 0, 0, 0]

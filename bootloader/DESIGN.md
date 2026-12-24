@@ -565,14 +565,19 @@ requirements; this is how the loader meets them.
   kernel never gets marked good (three boots of B, then A), a bad flag, both
   slots failed (the newer recovery copy), both failed with the newer copy's
   config torn (the older copy), a torn
-  second variable and a newer second variable. Six mutants must each be
-  caught by a case.
+  second variable and a newer second variable. Two more cases boot through
+  the firmware-quirk injector with `setvar-fail`, which makes every
+  SetVariable on the vendor GUID return EFI_OUT_OF_RESOURCES (a full
+  variable store) until ExitBootServices and counts the refusals: slot B
+  on trial with A good boots A and leaves the state as it was, and with no
+  state at all (no slot ever good) the newer recovery copy boots. A case
+  only counts if the injector reports at least one refused write. Seven
+  mutants must each be caught by a case.
 
 **Not done yet:**
 
-- A failing state write in a boot test (needs a quirk-injector hook on
-  `SetVariable`), and a power cut during the write on a real boot (the
-  torn-write property is tested on the host).
+- A power cut during the state write on a real boot (the torn-write
+  property is tested on the host; the failing write is tested on a boot).
 - Handing the booted slot, the reason and the boot disk's GPT GUID to the
   kernel (a new Optimal-specific request), so user space can mark the slot
   good or bad.

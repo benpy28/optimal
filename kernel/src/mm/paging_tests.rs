@@ -152,6 +152,29 @@ ktest!(boot_stack_has_an_unmapped_guard_page, {
     );
 });
 
+// Two mappings in a row of the same device page (the I/O APIC's default
+// address, never RAM): each ends in an unmapped guard page, so running off
+// the end of one never reaches the next.
+ktest!(mmio_mappings_are_separated_by_a_guard_page, {
+    let info = bootinfo::get();
+    let phys = 0xFEC0_0000;
+    let a = paging::map_mmio(info, phys, 1).unwrap();
+    let b = paging::map_mmio(info, phys, 2).unwrap();
+    let c = paging::map_mmio(info, phys, 1).unwrap();
+    for (v, pages) in [(a, 1), (b, 2), (c, 1)] {
+        for i in 0..pages {
+            let t = translate(v + i * PAGE_SIZE).expect("MMIO page unmapped");
+            assert_eq!(t.phys, phys + i * PAGE_SIZE);
+            assert_eq!(t.flags.cache, Cache::Uncached);
+        }
+        assert!(
+            translate(v + pages * PAGE_SIZE).is_none(),
+            "no guard after {v:#x}"
+        );
+    }
+    assert!(b >= a + 2 * PAGE_SIZE && c >= b + 3 * PAGE_SIZE);
+});
+
 ktest!(limine_direct_map_is_gone, {
     // Limine's HHDM sits at a fixed, well-known offset: once the kernel's
     // own tables are on, nothing may be mapped there (unless the random
