@@ -43,9 +43,9 @@ struct Tally {
 struct Guard {
     /// Blocks each listed commit references.
     sets: BTreeMap<u64, BTreeSet<u64>>,
-    /// Protected commits, oldest first, by generation (`None`: a commit
-    /// made inside an operation, whose blocks could not be listed).
-    kept: VecDeque<Option<u64>>,
+    /// Protected commits, oldest first, by generation. One made inside an
+    /// operation could not be listed and is not in `sets`.
+    kept: VecDeque<u64>,
     /// Every block any listed commit referenced.
     ever: BTreeSet<u64>,
     /// The device's superblock write count when the guard was armed.
@@ -74,9 +74,10 @@ impl Guard {
         let g = h.fs().generation();
         let made = h.fs().device_mut().sb_writes - self.armed_at;
         if made > 0 {
-            // Commits made inside the operation before the last one.
-            for _ in 1..made {
-                self.kept.push_back(None);
+            // Commits made inside the operation before the last one. No
+            // failures are injected there, so no number is skipped.
+            for back in (1..made).rev() {
+                self.kept.push_back(g - back);
                 t.commits += 1;
                 t.unlisted += 1;
             }
@@ -90,7 +91,7 @@ impl Guard {
                 Err(Error::Invalid(_)) => t.unlisted += 1,
                 Err(e) => panic!("{what}: fsck failed: {e:?}"),
             }
-            self.kept.push_back(Some(g));
+            self.kept.push_back(g);
             while self.kept.len() > K + 1 {
                 self.kept.pop_front();
             }
@@ -111,7 +112,6 @@ impl Guard {
                 self.kept
                     .iter()
                     .skip(j)
-                    .flatten()
                     .any(|g| self.sets.get(g).is_some_and(|s| s.contains(&b)))
             })
             .collect();
@@ -128,7 +128,9 @@ impl Guard {
     fn mounted(&mut self, h: &mut Harness, what: &str) {
         self.verify_hits(h, what);
         let g = h.fs().generation();
-        while self.kept.back().is_some_and(|k| *k != Some(g)) {
+        // The numbers of lost commits can be used again.
+        self.sets.retain(|&k, _| k <= g);
+        while self.kept.back().is_some_and(|k| *k != g) {
             self.kept.pop_back();
         }
         assert!(!self.kept.is_empty(), "{what}: mounted unknown commit {g}");
@@ -138,7 +140,7 @@ impl Guard {
 
     fn arm(&mut self, h: &mut Harness) {
         let mut guard = BTreeSet::new();
-        for g in self.kept.iter().flatten() {
+        for g in &self.kept {
             if let Some(s) = self.sets.get(g) {
                 guard.extend(s.iter().copied());
             }
