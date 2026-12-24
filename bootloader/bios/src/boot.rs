@@ -10,6 +10,7 @@ use crate::{LOADER_SVN, MIN_CONFIG_SVN, NAME, TRUSTED_KEYS, VERSION, fatal, hw, 
 use alloc::vec::Vec;
 use optimal_boot_core::crc32::Crc32;
 use optimal_boot_core::disk::{BlockDevice, Window};
+use optimal_boot_core::eltorito;
 use optimal_boot_core::fat::{Fat, FatError, FileRef};
 use optimal_boot_core::part::{self, Mbr};
 use optimal_boot_core::rng::Drbg;
@@ -38,6 +39,7 @@ struct Header {
 
 const VOLUME_GPT: u8 = 1;
 const VOLUME_MBR: u8 = 2;
+const VOLUME_CD: u8 = 3;
 const HEADER_LEN: usize = 0x40;
 
 unsafe extern "C" {
@@ -141,6 +143,24 @@ fn open_volume(drive: u8) -> Volume {
         Err(e) => fatal(format_args!("boot disk {drive:#04x}: {e}")),
     };
     let ss = disk.sector_size();
+    if h.volume_kind == VOLUME_CD {
+        // The FAT image UEFI firmware would boot from. The FAT's own size
+        // bounds it, inside what is left of the disc.
+        let start = match eltorito::find_efi_image(&mut disk) {
+            Ok(lba) => lba,
+            Err(e) => fatal(format_args!("boot volume: {}", e.describe())),
+        };
+        println!("Boot volume: CD, UEFI boot image at LBA {start}");
+        return Volume {
+            sectors: disk.sectors().unwrap_or(u32::MAX as u64) - start,
+            disk,
+            start,
+            media: Media {
+                optical: true,
+                ..Media::default()
+            },
+        };
+    }
     let mut s0 = [0u8; 4096];
     if !disk.read(0, &mut s0[..ss]) {
         fatal(format_args!("boot disk {drive:#04x}: cannot read sector 0"));

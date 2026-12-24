@@ -13,6 +13,10 @@
 #                            4kn-gpt-primary-damaged  4kn-damaged-stage2
 #                            4kn-as-512, 512-as-4kn (the image shown to the
 #                            BIOS with the other sector size: refused)
+# CDs (El Torito):           cd (AHCI)  cd-i440fx (PIIX IDE)  cd-usb  cd-scsi
+#                            cd-fat16  cd-tampered-kernel  cd-damaged-stage2
+#                            cd-stage2-missing  cd-no-info-table
+#                            cd-no-efi-image
 # Memory and options:        tiny (128 MiB)  big (6 GiB: files above 4 GiB)
 #                            kaslr-off  menu (2 entries, 1 s countdown)
 # The handoff:               smp (8 CPUs: the APs start from below 1 MiB)
@@ -32,7 +36,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
 ALL="gpt gpt-fat16 gpt-fat12 mbr mbr-fat32 mbr-fat12 i440fx virtio nvme usb scsi
-     4kn 4kn-fat16 4kn-fat12 4kn-mbr 4kn-gpt-primary-damaged 4kn-damaged-stage2 4kn-as-512 512-as-4kn tiny big kaslr-off menu smp headless limine limine-smp
+     4kn 4kn-fat16 4kn-fat12 4kn-mbr 4kn-gpt-primary-damaged 4kn-damaged-stage2 4kn-as-512 512-as-4kn
+     cd cd-i440fx cd-usb cd-scsi cd-fat16 cd-tampered-kernel cd-damaged-stage2 cd-stage2-missing cd-no-info-table cd-no-efi-image
+     tiny big kaslr-off menu smp headless limine limine-smp
      tampered-kernel tampered-module tampered-config missing-sig foreign-config damaged-stage2 stage2-missing
      not-installed gpt-primary-damaged gpt-both-damaged svn-below svn-raised svn-raised-below"
 cases="${*:-$ALL}"
@@ -45,6 +51,7 @@ export OB_REVISION=5 OB_EXPECT_CMDLINE="conformance case=bios" OB_EXPECT_MODULES
 # One kernel per layout: each checks the boot volume's media fields.
 OB_EXPECT_VOLUME=gpt-bios scripts/build-conformance.sh "$OUT/conformance-bios-gpt"
 OB_EXPECT_VOLUME=mbr scripts/build-conformance.sh "$OUT/conformance-bios-mbr"
+OB_EXPECT_VOLUME=optical scripts/build-conformance.sh "$OUT/conformance-bios-cd"
 cargo build -q --release -p optimal-boot-sign
 
 # flip <file> <byte offset>: XOR one byte with 0x01.
@@ -55,7 +62,19 @@ f = open(sys.argv[1], 'r+b'); f.seek(int(sys.argv[2])); b = f.read(1); f.seek(in
 PY
 }
 # The boot volume inside the image (mtools offset syntax).
-vol_of() { [ "${LAYOUT:-gpt}" = mbr ] && echo "$1@@1M" || echo "$1@@2M"; }
+vol_of() {
+    case "${LAYOUT:-gpt}" in
+        mbr) echo "$1@@1M" ;;
+        cd) echo "$1@@$(iso_offset "$1" /esp.img)" ;;
+        *) echo "$1@@2M" ;;
+    esac
+}
+# iso_offset <iso> <file>: where in the image the file's bytes start.
+iso_offset() {
+    local lba
+    lba=$(xorriso -indev "$1" -find "$2" -exec report_lba -- 2>/dev/null | awk -F, '/^File data lba/ { print $2 + 0 }')
+    echo $(( lba * 2048 ))
+}
 
 status=0
 for c in $cases; do
@@ -90,6 +109,16 @@ for c in $cases; do
         4kn-damaged-stage2) SECTOR=4096; drive=("${nvme4k[@]}"); refuse="stage 2 is damaged: its CRC does not match" ;;
         4kn-as-512) SECTOR=4096; drive=(-drive format=raw,file="$img",if=none,id=d0 -device nvme,drive=d0,serial=ob0); refuse="stage 1: stage 2 missing" ;;
         512-as-4kn) drive=("${nvme4k[@]}"); refuse="stage 1: stage 2 missing" ;;
+        cd) LAYOUT=cd; drive=(-cdrom "$img"); want=("Boot volume: CD, UEFI boot image at LBA") ;;
+        cd-i440fx) LAYOUT=cd; QEMU=(-machine pc -m 512M); drive=(-cdrom "$img") ;;
+        cd-usb) LAYOUT=cd; drive=(-device qemu-xhci -drive media=cdrom,format=raw,file="$img",if=none,id=d0 -device usb-storage,drive=d0) ;;
+        cd-scsi) LAYOUT=cd; drive=(-device virtio-scsi-pci -drive media=cdrom,format=raw,file="$img",if=none,id=d0 -device scsi-cd,drive=d0) ;;
+        cd-fat16) LAYOUT=cd FAT=16; drive=(-cdrom "$img") ;;
+        cd-tampered-kernel) LAYOUT=cd; drive=(-cdrom "$img"); refuse="/boot/optimal-kernel: SHA-512 does not match the signed config" ;;
+        cd-damaged-stage2) LAYOUT=cd; drive=(-cdrom "$img"); refuse="stage 2 is damaged: its CRC does not match" ;;
+        cd-stage2-missing) LAYOUT=cd; drive=(-cdrom "$img"); refuse="CD stage 1: stage 2 missing" ;;
+        cd-no-info-table) LAYOUT=cd; EXTRA_ENV=(NO_INFO_TABLE=1); drive=(-cdrom "$img"); refuse="CD stage 1: no boot information table" ;;
+        cd-no-efi-image) LAYOUT=cd; EXTRA_ENV=(NO_EFI=1); drive=(-cdrom "$img"); refuse="the disc's boot catalog has no UEFI image" ;;
         tiny) QEMU=(-machine q35 -m 128M) ;;
         # Files are allocated from the top of RAM, so with 6 GiB they land
         # above 4 GiB, past what stage 2's boot page tables map.
@@ -127,7 +156,7 @@ for c in $cases; do
     fi
     vol=$(LAYOUT=$LAYOUT vol_of "$img")
     case "$c" in
-        tampered-kernel)
+        tampered-kernel|cd-tampered-kernel)
             mcopy -n -i "$vol" ::boot/optimal-kernel "$OUT/k.tmp"; flip "$OUT/k.tmp" 4096
             mcopy -o -i "$vol" "$OUT/k.tmp" ::boot/optimal-kernel ;;
         tampered-module)
@@ -142,6 +171,9 @@ for c in $cases; do
             mcopy -n -i "$vol" ::boot/optimal-boot.conf "$OUT/c.tmp"
             "$SIGN" sign "$OUT/foreign.secret" "$OUT/c.tmp"
             mcopy -o -i "$vol" "$OUT/c.tmp.sig" ::boot/optimal-boot.conf.sig ;;
+        # On a CD, stage 2 is one sector into the BIOS boot image.
+        cd-damaged-stage2) flip "$img" $(( $(iso_offset "$img" /bios.img) + 2048 + 0x4000 )) ;;
+        cd-stage2-missing) flip "$img" $(( $(iso_offset "$img" /bios.img) + 2048 )) ;;
         # Stage 2 is at 1 MiB (the BIOS boot partition): change a byte of its code.
         damaged-stage2|4kn-damaged-stage2) flip "$img" $(( 0x100000 + 0x4000 )) ;;
         stage2-missing) flip "$img" $(( 0x100000 )) ;;

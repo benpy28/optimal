@@ -37,7 +37,7 @@ pub struct EddSize {
 /// all-ones sectors, mean "not known". None if `recorded` is not a size an
 /// installer writes.
 pub fn edd_size(recorded: u32, reported: Option<(u16, u64)>) -> Option<EddSize> {
-    if !matches!(recorded, 512 | 4096) {
+    if !matches!(recorded, 512 | 2048 | 4096) {
         return None;
     }
     let (size, total) = reported.unwrap_or((0, 0));
@@ -264,6 +264,7 @@ mod tests {
         // The BIOS agrees: its total counts.
         assert_eq!(edd_size(512, Some((512, 1000))), ok(512, Some(1000), None));
         assert_eq!(edd_size(4096, Some((4096, 9))), ok(4096, Some(9), None));
+        assert_eq!(edd_size(2048, Some((2048, 9))), ok(2048, Some(9), None));
         // It reports another size: its total is in unknown units.
         assert_eq!(edd_size(4096, Some((512, 8000))), ok(4096, None, Some(512)));
         assert_eq!(edd_size(512, Some((4096, 9))), ok(512, None, Some(4096)));
@@ -273,7 +274,7 @@ mod tests {
         assert_eq!(edd_size(512, Some((512, 0))), ok(512, None, None));
         assert_eq!(edd_size(512, Some((512, u64::MAX))), ok(512, None, None));
         // Not a size the installer writes.
-        for bad in [0, 1, 520, 1024, 2048, 8192, 0x1_0200, u32::MAX] {
+        for bad in [0, 1, 520, 1024, 8192, 0x1_0200, u32::MAX] {
             assert_eq!(edd_size(bad, Some((512, 1000))), None, "{bad}");
         }
     }

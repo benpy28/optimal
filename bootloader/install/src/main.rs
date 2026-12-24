@@ -6,7 +6,13 @@
 //! The sector size of a block device comes from the kernel; for an image
 //! file it is 512 unless --sector-size says otherwise.
 //!
-//! Partition N (1-based) is the boot volume: the FAT file system holding
+//!   optimal-boot-install cd-image --image <optimal-boot-bios ELF> --out <file>
+//!
+//! `cd-image` writes the El Torito boot image for a CD; the ISO tool places
+//! it (`-b <file> -no-emul-boot -boot-load-size 4 -boot-info-table`), next
+//! to the UEFI boot image, which holds the config and kernel for both.
+//!
+//! For `bios`, partition N (1-based) is the boot volume: the FAT file system holding
 //! /boot/optimal-boot.conf. Stage 2 goes into the BIOS boot partition on a
 //! GPT disk (type 21686148-6449-6E6F-744E-656564454649), or into the gap
 //! between the MBR and the first partition on an MBR disk. Stage 1 goes
@@ -25,7 +31,7 @@ mod plan;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: optimal-boot-install bios --image <optimal-boot-bios ELF> --disk <path> --partition <N> [--sector-size 512|4096]"
+        "usage: optimal-boot-install bios --image <optimal-boot-bios ELF> --disk <path> --partition <N> [--sector-size 512|4096]\n       optimal-boot-install cd-image --image <optimal-boot-bios ELF> --out <file>"
     );
     ExitCode::from(2)
 }
@@ -68,8 +74,46 @@ fn device_sector_size(f: &std::fs::File) -> Result<Option<usize>, String> {
         .map_err(|e| format!("cannot read its sector size from {p}: {e} (is it a whole disk?)"))
 }
 
+fn read_stages(image: &str) -> Result<plan::Stages, ExitCode> {
+    std::fs::read(image)
+        .map_err(|e| e.to_string())
+        .and_then(|elf| plan::stages_from_elf(&elf))
+        .map_err(|e| {
+            eprintln!("{image}: {e}");
+            ExitCode::FAILURE
+        })
+}
+
+fn cd_image(args: &[String]) -> ExitCode {
+    let (mut image, mut out) = (None, None);
+    for a in args.chunks(2) {
+        match a {
+            [k, v] if k == "--image" => image = Some(v),
+            [k, v] if k == "--out" => out = Some(v),
+            _ => return usage(),
+        }
+    }
+    let (Some(image), Some(out)) = (image, out) else {
+        return usage();
+    };
+    let stages = match read_stages(image) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let bytes = plan::cd_image(&stages);
+    if let Err(e) = std::fs::write(out, &bytes) {
+        eprintln!("{out}: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!("Wrote {out}: CD boot image, {} bytes", bytes.len());
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("cd-image") {
+        return cd_image(&args[1..]);
+    }
     if args.first().map(String::as_str) != Some("bios") {
         return usage();
     }
@@ -95,19 +139,9 @@ fn main() -> ExitCode {
     let (Some(image), Some(disk_path), Some(partition)) = (image, disk, partition) else {
         return usage();
     };
-    let elf = match std::fs::read(&image) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("{image}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let stages = match plan::stages_from_elf(&elf) {
+    let stages = match read_stages(&image) {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("{image}: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(code) => return code,
     };
     let f = match OpenOptions::new().read(true).write(true).open(&disk_path) {
         Ok(f) => f,

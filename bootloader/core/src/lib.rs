@@ -11,6 +11,7 @@ pub mod devpath;
 pub mod disk;
 pub mod e820;
 pub mod elf;
+pub mod eltorito;
 pub mod fat;
 pub mod floorvar;
 #[cfg(test)]

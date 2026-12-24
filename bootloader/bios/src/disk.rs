@@ -5,6 +5,7 @@
 use crate::bios::{self, BOUNCE, BOUNCE_LEN, Regs};
 use crate::println;
 use optimal_boot_core::disk::{BlockDevice, EddSize, edd_size};
+use optimal_boot_core::eltorito::CD_SECTOR;
 
 pub struct BiosDisk {
     drive: u8,
@@ -36,6 +37,9 @@ impl BiosDisk {
     /// `recorded` is the sector size the installer wrote in stage 2's
     /// header. Stage 1 loaded this code with it, so it is what INT 13h
     /// counts in, whatever the drive parameters call says.
+    ///
+    /// A CD is not asked for the extensions: a BIOS that boots CDs must have
+    /// AH=42h for them, and it has just worked, but AH=41h may still say no.
     pub fn open(drive: u8, recorded: u32) -> Result<BiosDisk, DiskError> {
         let r = bios::int(
             0x13,
@@ -46,7 +50,8 @@ impl BiosDisk {
                 ..Default::default()
             },
         );
-        if r.carry() || r.ebx & 0xffff != 0xaa55 || r.ecx & 1 == 0 {
+        let extensions = !r.carry() && r.ebx & 0xffff == 0xaa55 && r.ecx & 1 != 0;
+        if !extensions && recorded as usize != CD_SECTOR {
             return Err(DiskError::NoExtensions);
         }
         // Drive parameters: a 0x1A-byte (EDD 1.1) result is enough for the

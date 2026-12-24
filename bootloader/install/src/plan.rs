@@ -14,10 +14,12 @@ pub trait Disk {
 /// 21686148-6449-6E6F-744E-656564454649, as GPT stores it.
 pub const BIOS_BOOT_GUID: [u8; 16] = *b"Hah!IdontNeedEFI";
 
-/// Stage 1's bytes (the 440 bytes of MBR code) and stage 2's file image.
+/// Stage 1's bytes (the 440 bytes of MBR code), the CD's stage 1 and stage
+/// 2's file image.
 #[derive(Debug)]
 pub struct Stages {
     pub stage1: Vec<u8>,
+    pub stagecd: Vec<u8>,
     pub stage2: Vec<u8>,
 }
 
@@ -33,6 +35,13 @@ const STAGE1_CHUNK: usize = 32 << 10;
 /// 0x70000 (its .bss included, which the linker script checks).
 pub const STAGE2_MAX: usize = 0x70000 - 0x8000;
 const HEADER_LEN: usize = 0x40;
+
+/// The CD's stage 1 (bios/src/stagecd.s) fills the first half of a sector.
+pub const STAGECD_LEN: usize = 1024;
+const STAGECD_COUNT_FIELD: usize = 0x40;
+const STAGECD_MAGIC: (usize, &[u8; 8]) = (0x48, b"OBCDBOOT");
+const CD_SECTOR: usize = 2048;
+const VOLUME_CD: u8 = 3;
 
 #[derive(Debug)]
 pub struct WriteOp {
@@ -56,8 +65,14 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
-/// Pulls stage 1 (the PT_LOAD at 0x7C00) and stage 2 (the one at 0x8000)
-/// out of the linked BIOS stage.
+fn is_stagecd(b: &[u8]) -> bool {
+    let (at, magic) = STAGECD_MAGIC;
+    b.get(at..at + 8) == Some(&magic[..])
+}
+
+/// Pulls stage 1 and the CD's stage 1 (the PT_LOADs at 0x7C00, told apart
+/// by the CD's magic) and stage 2 (the one at 0x8000) out of the linked
+/// BIOS stage.
 pub fn stages_from_elf(elf: &[u8]) -> Result<Stages, String> {
     if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
         return Err("not a little-endian ELF64 file".into());
@@ -75,7 +90,7 @@ pub fn stages_from_elf(elf: &[u8]) -> Result<Stages, String> {
     {
         return Err("bad program headers".into());
     }
-    let (mut s1, mut s2) = (None, None);
+    let (mut s1, mut cd, mut s2) = (None, None, None);
     for i in 0..phnum {
         let p = &elf[phoff + i * phentsize..];
         if u32_at(p, 0) != 1 {
@@ -92,18 +107,25 @@ pub fn stages_from_elf(elf: &[u8]) -> Result<Stages, String> {
             .ok_or("segment runs past the file")?
             .to_vec();
         match vaddr {
+            0x7c00 if is_stagecd(&bytes) => cd = Some(bytes),
             0x7c00 => s1 = Some(bytes),
             0x8000 => s2 = Some(bytes),
             _ => return Err(format!("unexpected segment at {vaddr:#x}")),
         }
     }
-    let (Some(stage1), Some(stage2)) = (s1, s2) else {
-        return Err("no stage 1 or stage 2 segment: is this optimal-boot-bios?".into());
+    let (Some(stage1), Some(stagecd), Some(stage2)) = (s1, cd, s2) else {
+        return Err("no stage 1, CD stage or stage 2 segment: is this optimal-boot-bios?".into());
     };
     if stage1.len() != STAGE1_LEN {
         return Err(format!(
             "stage 1 is {} bytes, not {STAGE1_LEN}",
             stage1.len()
+        ));
+    }
+    if stagecd.len() != STAGECD_LEN {
+        return Err(format!(
+            "the CD stage is {} bytes, not {STAGECD_LEN}",
+            stagecd.len()
         ));
     }
     if stage2.len() < HEADER_LEN || &stage2[0..8] != b"OBSTAGE2" || u32_at(&stage2, 0x30) != 2 {
@@ -115,7 +137,11 @@ pub fn stages_from_elf(elf: &[u8]) -> Result<Stages, String> {
             stage2.len()
         ));
     }
-    Ok(Stages { stage1, stage2 })
+    Ok(Stages {
+        stage1,
+        stagecd,
+        stage2,
+    })
 }
 
 enum Volume {
@@ -143,6 +169,20 @@ pub fn patch_stage2(
     s[0x20..0x30].copy_from_slice(&guid);
     s.resize(stage2.len().next_multiple_of(ss), 0);
     s
+}
+
+/// The El Torito "no emulation" boot image for a CD: the CD's stage 1,
+/// padded to a sector, then stage 2. The ISO tool must place it with a boot
+/// information table (which says where on the disc it is) and load size 4.
+/// Stage 2 finds the boot volume through the disc's own boot catalog.
+pub fn cd_image(st: &Stages) -> Vec<u8> {
+    let s2 = patch_stage2(&st.stage2, CD_SECTOR, VOLUME_CD, 0, 0, [0; 16]);
+    let mut out = st.stagecd.clone();
+    out[STAGECD_COUNT_FIELD..STAGECD_COUNT_FIELD + 2]
+        .copy_from_slice(&((s2.len() / CD_SECTOR) as u16).to_le_bytes());
+    out.resize(CD_SECTOR, 0);
+    out.extend_from_slice(&s2);
+    out
 }
 
 /// The sector size to install with: what the user asked for, what the kernel
@@ -327,6 +367,7 @@ mod tests {
         stage2[0x30..0x34].copy_from_slice(&2u32.to_le_bytes());
         Stages {
             stage1: vec![0x90; STAGE1_LEN],
+            stagecd: vec![0x90; STAGECD_LEN],
             stage2,
         }
     }
@@ -551,6 +592,23 @@ mod tests {
                 .unwrap_err()
                 .contains("gap after the MBR has 144 KiB")
         );
+    }
+
+    #[test]
+    fn cd_boot_image() {
+        let st = stages(150_000);
+        let b = cd_image(&st);
+        // One sector of CD stage, then 150 000 / 2048 = 73.2, so 74 of
+        // stage 2.
+        assert_eq!(b.len(), 75 * 2048);
+        assert_eq!(u16_at(&b, 0x40), 74);
+        assert_eq!(b[..0x40], [0x90; 0x40]); // the ISO tool's table goes here
+        assert_eq!(b[1024..2048], [0; 1024]);
+        let s2 = &b[2048..];
+        assert_eq!(&s2[..8], b"OBSTAGE2");
+        assert_eq!(u32_at(s2, 8), 150_000);
+        assert_eq!(u32_at(s2, 0xc), crc32(&st.stage2[0x40..]));
+        assert_eq!((s2[0x10], u32_at(s2, 0x14)), (3, 2048));
     }
 
     #[test]

@@ -220,7 +220,7 @@ APIC is not available, and the loader leaves it alone.
 `bios/` is Optimal Boot for machines without UEFI (boot tier B4 in
 boot.md). Part 1 runs everything up to a verified kernel file; part 2 hands
 over to it through the same code as the UEFI loader (`handoff/`, below).
-Still to come: TPM measurement (TCG BIOS INT 1Ah) and CDs (El Torito).
+Still to come: TPM measurement (TCG BIOS INT 1Ah).
 
 **Stage 1** (`bios/src/stage1.s`) is the 440 bytes of MBR code. It needs
 the INT 13h extensions, loads stage 2 to 0x8000 in 32 KiB requests (3 tries
@@ -306,8 +306,28 @@ Anti-rollback: the same SVN floor as the UEFI loader, checked right after
 the config is parsed and before any file it names is read.
 
 Not measured: the BIOS stage does not use the TPM yet (TCG BIOS INT 1Ah is
-a later part), and says so. Not supported yet: CD/DVD (El Torito), logical MBR partitions, and
+a later part), and says so. Not supported yet: logical MBR partitions, the
+CD image written to a USB stick (its MBR has no stage 1 yet), and
 `timeout` countdowns timed by anything but INT 15h AH=86h.
+
+**CDs** (`bios/src/stagecd.s`, `core/src/eltorito.rs`). One disc boots on
+both kinds of firmware from one copy of the files: UEFI boots the FAT image
+in the El Torito boot catalog's entry for platform 0xEF, and the BIOS entry
+is the CD's own stage 1 plus stage 2, which looks that same UEFI entry up
+in the catalog and reads the config and kernel from its FAT image. So there
+is no ISO 9660 reader. The BIOS loads the boot image's first 2048-byte
+sector; it finds the rest through the standard boot information table that
+ISO tools fill in, retries a read 6 times (a disc may still be spinning
+up), and stops with `OPTIMAL-BOOT: FATAL: CD stage 1: ...` as stage 1 does.
+The catalog's checksum, key and record order are checked, at most 256
+records are read, and an image LBA outside the disc is refused; the entry's
+16-bit sector count is ignored, because it cannot describe an image of
+32 MiB or more (UEFI 2.10, 13.3.2.1), and the FAT's own size bounds the
+volume. The AH=41h extension check is skipped for CDs, since a BIOS may
+answer it for hard disks only. The last session of a multi-session disc is
+not looked for: the boot record is read at sector 17.
+`optimal-boot-install cd-image` writes the BIOS boot image and
+`scripts/cd-image.sh` makes the disc.
 
 **Sector sizes.** 512 and 4096 bytes. The installer takes the size from the
 kernel for a block device (and refuses a `--sector-size` that disagrees); an
@@ -332,14 +352,16 @@ anything is written, and every write is read back.
 MBR disks with FAT12, FAT16 and FAT32; PIIX IDE, AHCI, virtio-blk, NVMe,
 USB and SCSI; 4 KiB-sector NVMe disks (GPT and MBR, each FAT type, a
 damaged primary GPT, a damaged stage 2, and an image shown with the wrong
-sector size, both ways); 128 MiB and 6 GiB (files above 4 GiB); KASLR off; the menu;
+sector size, both ways); CDs on AHCI, IDE, USB and SCSI (and five that must
+be refused: a tampered kernel, a damaged or missing stage 2, no boot
+information table, no UEFI image in the catalog); 128 MiB and 6 GiB (files above 4 GiB); KASLR off; the menu;
 8 CPUs; no display; and ten damage cases (tampered kernel, module and
 config, missing or foreign signature, damaged or missing stage 2, stage 1
 not installed, a damaged primary GPT, both GPTs damaged), each of which
 must stop with its own named error. Every good case boots the conformance
 kernel (built with `OB_FIRMWARE=bios`) and must pass all its checks; the
 `limine` cases boot the same kernel through Limine's BIOS stage, the
-reference. `scripts/bios-mutants.sh` checks that each of 20 deliberate
+reference. `scripts/bios-mutants.sh` checks that each of 22 deliberate
 breaks of the stage is caught by a case.
 
 ## Planned mechanisms

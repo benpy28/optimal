@@ -19,7 +19,7 @@ stage2_header:
     # The installer fills these in (see install/src/plan.rs):
     .long   0               # 0x08 image size in bytes
     .long   0               # 0x0C CRC-32 of the image from 0x40 to the end
-    .byte   0               # 0x10 volume kind: 1 = GPT, 2 = MBR
+    .byte   0               # 0x10 volume kind: 1 = GPT, 2 = MBR, 3 = CD
     .byte   0               # 0x11 MBR partition number (1-4)
     .word   0               # 0x12 reserved
     .long   0               # 0x14 the disk's sector size in bytes

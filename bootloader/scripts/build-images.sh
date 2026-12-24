@@ -2,7 +2,7 @@
 # Builds Optimal Boot and bootable test images:
 #   build/ob/esp.img      FAT EFI system partition (loader, kernel, signed config)
 #   build/ob/disk.img     GPT disk with that ESP
-#   build/ob/optimal.iso  UEFI El Torito CD image with that ESP
+#   build/ob/optimal.iso  El Torito CD image with that ESP, for UEFI and BIOS
 # Environment:
 #   KERNEL   kernel ELF to boot (default: build the repo's kernel)
 #   CMDLINE  kernel command line (default: empty)
@@ -24,6 +24,7 @@ if [ ! -f "$KEYDIR/config.secret" ]; then
     "$SIGN" keygen "$KEYDIR/config.secret" "$KEYDIR/config.pub"
 fi
 OPTIMAL_BOOT_PUBKEYS="$KEYDIR/config.pub" cargo build -q --release -p optimal-boot --target x86_64-unknown-uefi
+OPTIMAL_BOOT_PUBKEYS="$KEYDIR/config.pub" cargo build -q --release -p optimal-boot-bios --target x86_64-unknown-none
 LOADER=target/x86_64-unknown-uefi/release/optimal-boot.efi
 
 if [ -z "${KERNEL:-}" ]; then
@@ -70,8 +71,5 @@ truncate -s $(( size_mb + 2 ))M "$OUT/disk.img"
 printf 'label: gpt\nlabel-id: 0B0071A1-0000-4000-8000-00000000D15C\nstart=2048, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=0B0071A1-0000-4000-8000-0000000AA27A, name="EFI system"\n' | sfdisk -q "$OUT/disk.img" >/dev/null
 dd if="$OUT/esp.img" of="$OUT/disk.img" bs=1M seek=1 conv=notrunc status=none
 
-# El Torito CD (UEFI only for now; BIOS boot is a later stage).
-rm -rf "$STAGE/iso" && mkdir -p "$STAGE/iso"
-cp "$OUT/esp.img" "$STAGE/iso/esp.img"
-xorriso -as mkisofs -R -J -e esp.img -no-emul-boot -isohybrid-gpt-basdat -o "$OUT/optimal.iso" "$STAGE/iso" >/dev/null 2>&1
+scripts/cd-image.sh "$OUT/esp.img" target/x86_64-unknown-none/release/optimal-boot-bios "$OUT/optimal.iso"
 echo "Built $OUT/{esp.img,disk.img,optimal.iso}"

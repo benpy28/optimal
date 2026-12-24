@@ -3,6 +3,8 @@
 # Builds Optimal Boot's BIOS stage and a disk image it boots from:
 #   LAYOUT=gpt (default)  GPT: BIOS boot partition (1 MiB) + FAT boot volume
 #   LAYOUT=mbr            MBR: one FAT partition at 1 MiB, stage 2 in the gap
+#   LAYOUT=cd             a CD: the FAT boot volume as its UEFI boot image, and
+#                         the BIOS stage as its BIOS one (cd-image.sh)
 #   FAT=12|16|32          the boot volume's FAT type (default 32 on GPT, 16 on MBR)
 #   SECTOR=512|4096       the disk's sector size (default 512): partition table,
 #                         file system and installer all count in it
@@ -75,6 +77,10 @@ esac
 mcopy -s -i "$vol" "$STAGE/boot" ::/
 cp "$STAGE/boot/optimal-boot.conf" "$OUT/optimal-boot-bios.conf"
 
+if [ "$LAYOUT" = cd ]; then
+    scripts/cd-image.sh "$vol" "$STAGES" "$out"
+    exit 0
+fi
 rm -f "$out"
 mib=$(( 1048576 / SECTOR )) # sectors in 1 MiB
 # Writes the sfdisk script on stdin to the image. sfdisk itself cannot be told
@@ -98,6 +104,6 @@ case "$LAYOUT" in
         printf 'label: dos\nlabel-id: 0x0b0071a1\nstart=%d, type=%s, bootable\n' "$mib" "$type" | partition
         dd if="$vol" of="$out" bs=1M seek=1 conv=notrunc,sparse status=none
         part=1 ;;
-    *) echo "LAYOUT must be gpt or mbr"; exit 2 ;;
+    *) echo "LAYOUT must be gpt, mbr or cd"; exit 2 ;;
 esac
 "$INSTALL" bios --image "$STAGES" --disk "$out" --partition "$part" --sector-size "$SECTOR"
