@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 
 use optimal_apic::msi::{self, Message};
-use optimal_iommu::cover::{By, Source};
+use optimal_iommu::cover::{By, Interrupter, Source};
 use optimal_iommu::mem::Range;
 use optimal_mm::PAGE_SIZE;
 use optimal_pci::caps;
@@ -76,6 +76,26 @@ pub fn first(ranges: Vec<Range>) -> Allowed {
         ranges,
         refused: None,
     }
+}
+
+/// An HPET number no machine has.
+const HPET: u8 = 0xFF;
+
+/// The first edu device as the firmware's table would list it if it were
+/// the HPET with that number. QEMU's tables never list its real one.
+pub fn as_hpet() -> Option<Interrupter> {
+    let (segment, f) = devices().next()?;
+    let id = f.bdf.routing_id();
+    let source = Source { segment, id };
+    let covered = get().cover.functions.iter().find(|f| f.0 == source)?;
+    let By::Unit(unit) = covered.1 else {
+        return None;
+    };
+    Some(Interrupter {
+        handle: HPET,
+        unit,
+        source,
+    })
 }
 
 static REACHED: Once<u64> = Once::new();
@@ -430,4 +450,32 @@ ktest!(iommu_blocks_a_real_devices_forged_interrupts, {
     let own = claim();
     assert!(first.send(own.message, OWN));
     own.release();
+});
+
+// An HPET sends its own messages, claimed by its number. QEMU's HPET is in
+// no unit's scope, so edu, sending under the ID the table would give, stands
+// in for one: what is claimed arrives, from it alone, and not once it is
+// given back.
+ktest!(iommu_lets_a_listed_hpets_messages_through, {
+    let Some((segment, f)) = devices().next() else {
+        return;
+    };
+    const VECTOR: u8 = 0x92;
+    let first = Sends::new(segment, f);
+    // Behind a bridge to conventional PCI its messages carry the bridge's ID
+    // too, which no HPET's do.
+    if as_hpet().is_none() || first.sender().ids() != [f.bdf.routing_id()] {
+        return;
+    }
+    let m = level::claim_msi(VECTOR, Sender::Hpet(HPET), ignore).unwrap();
+    assert!(first.send(m.message, VECTOR));
+    if let Some((segment, f)) = devices().nth(1) {
+        assert!(!Sends::new(segment, f).send(m.message, VECTOR));
+    }
+    let message = m.message;
+    m.release();
+    assert!(!first.send(message, VECTOR));
+    // One the table does not list is refused.
+    assert!(level::claim_msi(VECTOR, Sender::Hpet(HPET - 1), ignore).is_err());
+    poll_faults();
 });

@@ -753,7 +753,7 @@ EDU=(-device edu,dma_mask=0xffffffffffffffff,addr=8 -device edu,dma_mask=0xfffff
 EDU_ON="$(dma_line 'reads and writes 0x[0-9a-f]+000-0x[0-9a-f]+fff only') && $(dma_line 'reads 0x[0-9a-f]+000-0x[0-9a-f]+fff only') && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; 0 warnings\$"
 # QEMU 8.2's AMD unit blocks without recording it, so only Intel's is read.
 EDU_BLOCKED=' && ^iommu 0: blocked [0-9a-f:.]+: .* 0x[0-9a-f]+000'
-EDU_PASS=' && ^KTEST PASS .*iommu_blocks_a_real_devices_dma$ && ^KTEST PASS .*iommu_blocks_a_real_devices_forged_interrupts$'
+EDU_PASS=' && ^KTEST PASS .*iommu_blocks_a_real_devices_dma$ && ^KTEST PASS .*iommu_blocks_a_real_devices_forged_interrupts$ && ^KTEST PASS .*iommu_lets_a_listed_hpets_messages_through$'
 VTD_SCALABLE='version [0-9.]+, 48-bit addresses, 3/4 levels, scalable mode, .*, caching mode yes'
 scenario "dma-attack-no-iommu" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 30 kvm -- "${EDU[@]}"
 scenario "dma-attack-intel" "$(intel 8 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"

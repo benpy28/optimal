@@ -414,8 +414,8 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   messages through even when it reports them blocked; its AMD unit turns
   every level-triggered interrupt it remaps into an edge, whatever RqEoi
   says, so there the kernel's own clearing of Remote IRR does the EOI's
-  work; neither unit's ACPI table names the HPET, so an HPET message
-  through a unit is untested; and no test there has shown that a missing
+  work; neither unit's ACPI table names the HPET, so messages
+  claimed for one are tested with edu in its place, not with a real HPET; and no test there has shown that a missing
   invalidation would be noticed. A boot on a real Intel and a real AMD machine has to
   confirm all of these.
   The 1c test: edu, the test device, raises an interrupt it was given,

@@ -28,7 +28,7 @@ use optimal_apic::msi::{self, Message};
 use optimal_apic::plan::IoApicStatus;
 use optimal_apic::vectors;
 use optimal_iommu::amdvi;
-use optimal_iommu::cover::{self, By, Source};
+use optimal_iommu::cover::{self, By, Interrupter, Source};
 use optimal_iommu::interrupt::{Deliver, Interrupt};
 use optimal_iommu::vtd::remap as vtd;
 
@@ -134,7 +134,7 @@ impl Sender {
         let cover = &get().cover;
         match self {
             Sender::Hpet(number) => {
-                let h = cover.hpets.iter().find(|h| h.handle == number)?;
+                let h = hpets(number).next()?;
                 Some((h.unit, vtd::Sender::Id(h.source.id)))
             }
             Sender::Function(source) => {
@@ -151,16 +151,18 @@ impl Sender {
     /// Every ID its messages may carry.
     pub fn ids(self) -> Vec<u16> {
         match self {
-            Sender::Hpet(number) => {
-                let hpets = get().cover.hpets.iter();
-                hpets
-                    .filter(|h| h.handle == number)
-                    .map(|h| h.source.id)
-                    .collect()
-            }
+            Sender::Hpet(number) => hpets(number).map(|h| h.source.id).collect(),
             Sender::Function(source) => requesters(source),
         }
     }
+}
+
+/// What the firmware's table says of the HPET with this number.
+fn hpets(number: u8) -> impl Iterator<Item = Interrupter> {
+    let all = get().cover.hpets.iter().copied();
+    #[cfg(feature = "ktest")]
+    let all = all.chain(super::edu::as_hpet());
+    all.filter(move |h| h.handle == number)
 }
 
 /// A unit that is on.
