@@ -225,6 +225,19 @@ rolled-back one after the bump returned.
   tables load lazily. Allocation is next-fit for large contiguous runs.
 - **Delayed allocation**: file data and tree nodes get disk addresses only
   when written, which keeps files and tree nodes contiguous.
+- **Read-around for tree nodes** (`src/readahead.rs`): a node that has to
+  come from the device is read together with its siblings that lie in the
+  same aligned span (up to 32 blocks) of its metadata chunk, in one
+  request. The siblings wait **sealed** in a small pool (an eighth of
+  `cache_nodes` blocks, 4 MiB by default) and are opened against their
+  parent's MAC only when something asks for them, so an unused one costs no
+  cryptography, and a damaged or stale one falls back to the ordinary read
+  of both copies and its repair. The span doubles while at least 1 in 4 of
+  the siblings read is used, halves below 1 in 16, and closes after a
+  failed read, so a drive that is slow to give up on a bad area is not
+  asked for a long read first each time. Recovery and scrub read both
+  copies of each node themselves and don't use it. Tree nodes only: the
+  space map and chunk table still load one block per request.
 
 ## Duplicated metadata
 
@@ -698,6 +711,12 @@ the heaviest testing in the project:
   overwrites a live block, and writes again to a region that just failed).
 - One KDF for every internal subkey: BLAKE3 `derive_key`.
 
+- Siblings read around a tree node are kept sealed and checked on use.
+  Rejected: verifying and decoding them at once into the node cache (pays
+  for blocks nobody asks for, and pushes out nodes in use); reading only
+  siblings in consecutive blocks (small commits leave them close together
+  but not packed, and a few extra blocks cost less than another request).
+
 ## Compliance with the storage design
 
 Every requirement `design/storage.md` places on this file system, and the
@@ -739,11 +758,11 @@ the file system track is done.
 ## Not done yet (tracked, in order)
 
 1. Benchmarks against ext4: the interim host-side set is done
-   ([BENCHMARKS.md](BENCHMARKS.md)). Open from it: numbers on a drive whose
-   flushes cost something, a scrub that reads copy 1 first, a large-fsync
-   workload, tree-leaf readahead for cold scans (cold stat and random-read
-   tails lose), one-block batches for a lone small fsync, and a metadata
-   dirty limit so the `syncfs` bound covers metadata.
+   ([BENCHMARKS.md](BENCHMARKS.md)). Tree-node read-around for cold scans is
+   done (see Data structures). Open: numbers on a drive whose flushes cost
+   something, a scrub that reads copy 1 first, a large-fsync workload,
+   one-block batches for a lone fsync of less than a block of changes, and
+   a metadata dirty limit so the `syncfs` bound covers metadata.
 2. In-place data for large fsyncs if those benchmarks call for it.
 3. Kani proofs for the space map, chunk table and tree invariants. Done
    (K1): the space map's geometry (`levels_for` is the smallest cover; the

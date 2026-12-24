@@ -6,6 +6,7 @@ use crate::device::{BLOCK_SIZE, BlockDevice};
 use crate::error::{Error, Result};
 use crate::io::{Block, CopyMode, Io, zero_block};
 use crate::ptr::BlockPtr;
+use crate::readahead::ReadAhead;
 use crate::space::Space;
 use crate::superblock::{
     self, Body, Header, KEYSLOTS, KeySlot, SUITE_PLAIN, SUITE_XCHACHA20POLY1305,
@@ -331,6 +332,10 @@ pub struct MountOptions {
     pub fsck_on_mount: bool,
 }
 
+/// Blocks read around tree nodes and not used yet are kept up to this
+/// fraction of [`MountOptions::cache_nodes`] (4 MiB by default).
+const AHEAD_SHARE: usize = 8;
+
 /// No extra time hold by default: the storage design promises fallback
 /// within K = 8 commits, and the VFS rate-limits full commits (fsync bursts
 /// go to the intent log), so 8 commits already span several seconds. A
@@ -618,6 +623,7 @@ impl<D: BlockDevice> Filesystem<D> {
             io,
             space,
             cache: NodeCache::new(8192),
+            ahead: ReadAhead::new(8192 / AHEAD_SHARE),
             latest_snap_gen: 0,
             dead_pending: Vec::new(),
             log: Vec::new(),
@@ -885,6 +891,7 @@ impl<D: BlockDevice> Filesystem<D> {
                     io,
                     space,
                     cache: NodeCache::new(opts.cache_nodes),
+                    ahead: ReadAhead::new(opts.cache_nodes / AHEAD_SHARE),
                     latest_snap_gen: body.latest_snap_gen,
                     dead_pending: Vec::new(),
                     log: Vec::new(),
@@ -1195,6 +1202,7 @@ impl<D: BlockDevice> Filesystem<D> {
     /// nodes go to the device (cold-cache benchmarks, fault tests).
     pub fn drop_caches(&mut self) {
         self.store.cache.clear();
+        self.store.ahead.clear();
     }
 
     /// A file's extents as (first physical block, blocks), in file order

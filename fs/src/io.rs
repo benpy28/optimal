@@ -25,6 +25,10 @@ pub struct IoStats {
     pub read_requests: u64,
     pub write_requests: u64,
     pub flushes: u64,
+    /// Tree nodes read along with a neighbour (read-around), and how many
+    /// of them were then used.
+    pub nodes_ahead: u64,
+    pub nodes_ahead_used: u64,
     /// Metadata copies that failed to verify while the other copy was good.
     pub bad_copies: u64,
     /// Bad copies repaired (moved to a fresh place by the next commit).
@@ -127,6 +131,19 @@ impl<D: BlockDevice> Io<D> {
         let mut b = zero_block();
         self.read_raw(phys, &mut b[..])?;
         Ok(b)
+    }
+
+    /// Reads `n` consecutive blocks from `phys` in one request, raw, for
+    /// read-around. `None` if the range or the read is bad: the caller then
+    /// reads the one block it needs the ordinary way.
+    pub fn read_range(&mut self, phys: u64, n: u64) -> Option<Vec<u8>> {
+        let end = phys.checked_add(n)?;
+        if phys == 0 || end > self.num_blocks() {
+            return None;
+        }
+        let mut buf = alloc::vec![0; n as usize * BLOCK_SIZE];
+        self.read_raw(phys, &mut buf).ok()?;
+        Some(buf)
     }
 
     /// Reads a duplicated block whose two copies live at physical `p0` and
