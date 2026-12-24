@@ -234,7 +234,10 @@ pub fn exception_name(vector: u64) -> &'static str {
 
 fn crash(f: &InterruptFrame) -> ! {
     use crate::println;
-    println!();
+    // It may have been in the middle of a line.
+    crate::serial::write_byte(b'\r');
+    crate::serial::write_byte(b'\n');
+    crate::console::crash();
     println!(
         "OPTIMAL: EXCEPTION {} (vector {})",
         exception_name(f.vector),
