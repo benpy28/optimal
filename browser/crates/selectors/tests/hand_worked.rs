@@ -176,12 +176,32 @@ fn namespaces() {
     );
     assert_eq!(ns_of(1), Namespace::Any);
     assert_eq!(ns_of(2), Namespace::None);
-    // The default namespace doesn't apply to attributes (6.4).
+    // The default namespace doesn't apply to attributes (6.4), but does to
+    // the element: a compound selector without a type selector still wants
+    // it (5.3).
     let l = parse_selector("[a]", &ns).unwrap();
-    let Simple::Attribute(a) = &l.0[0].first.compound[0] else {
+    let [Simple::DefaultNamespace(url), Simple::Attribute(a)] = &l.0[0].first.compound[..] else {
         panic!()
     };
+    assert_eq!(&**url, "http://www.w3.org/2000/svg");
     assert_eq!(a.ns, Namespace::None);
+    // It isn't written out, and has no specificity.
+    for src in [
+        "[a]",
+        ".a > .b",
+        "::before",
+        "&",
+        ":not(.a)",
+        "::slotted(.a)",
+    ] {
+        let l = parse_selector(src, &ns).unwrap();
+        assert_eq!(l.to_string(), src);
+        let plain = parse_selector(src, &Namespaces::new()).unwrap();
+        assert_eq!(
+            l.0[0].specificity(Specificity::ZERO),
+            plain.0[0].specificity(Specificity::ZERO)
+        );
+    }
     // A later declaration of a prefix replaces the earlier one.
     ns.declare("x", "urn:y");
     let l = parse_selector("x|a", &ns).unwrap();

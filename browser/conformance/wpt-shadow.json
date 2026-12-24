@@ -1,0 +1,160 @@
+{
+  "skipped": [
+    {
+      "reason": "Needs @font-face, @keyframes, @import, style sheet links or titles, constructed style sheets or container queries.",
+      "files": [
+        "css-shadow/font-face-001.html",
+        "css-shadow/font-face-002.html",
+        "css-shadow/font-face-003.html",
+        "css-shadow/font-face-004.html",
+        "css-shadow/font-face-005.html",
+        "css-shadow/font-face-006.html",
+        "css-shadow/font-face-007.html",
+        "css-shadow/font-face-008.html",
+        "css-shadow/font-face-009.html",
+        "css-shadow/keyframes-001.html",
+        "css-shadow/keyframes-002.html",
+        "css-shadow/keyframes-003.html",
+        "css-shadow/keyframes-004.html",
+        "css-shadow/keyframes-005.html",
+        "css-shadow/keyframes-006.html",
+        "css-shadow/shadow-at-import.html",
+        "css-shadow/shadow-disabled-sheet-001.html",
+        "css-shadow/shadow-host-style-sharing.html",
+        "css-shadow/shadow-link-rel-stylesheet.html",
+        "css-shadow/shadow-multiple-links.html",
+        "css-shadow/stylesheet-title-002.html"
+      ]
+    },
+    {
+      "reason": "Checks animations, SVG references, box layout or the presence of a crash, not which elements a selector matches.",
+      "files": [
+        "css-shadow/css-scoping-shadow-nested-slot-display-override.html",
+        "css-shadow/part/animation-part.html",
+        "css-shadow/same-rules-bug-2044746.html",
+        "css-shadow/scoped-reference-animation-001.html",
+        "css-shadow/scoped-reference-animation-002.html",
+        "css-shadow/shadow-reassign-dynamic-006.html",
+        "css-shadow/slot-non-html-display-value.html",
+        "css-shadow/slotted-text-with-flex.html",
+        "css-shadow/svg-id-ref-001.html"
+      ]
+    },
+    {
+      "reason": "Uses :has-slotted() with an argument, which isn't in the pinned specifications.",
+      "files": [
+        "css-shadow/has-slotted-functional-001.tentative.html",
+        "css-shadow/has-slotted-functional-002.tentative.html",
+        "css-shadow/has-slotted-functional-003.tentative.html",
+        "css-shadow/has-slotted-functional-004.tentative.html",
+        "css-shadow/has-slotted-functional-005.tentative.html",
+        "css-shadow/has-slotted-functional-006.tentative.html",
+        "css-shadow/has-slotted-functional-007.tentative.html",
+        "css-shadow/has-slotted-functional-changing-001.tentative.html",
+        "css-shadow/has-slotted-functional-changing-002.tentative.html",
+        "css-shadow/has-slotted-functional-changing-003.tentative.html",
+        "css-shadow/has-slotted-functional-changing-004.tentative.html",
+        "css-shadow/has-slotted-functional-flattened-001.tentative.html",
+        "css-shadow/has-slotted-functional-flattened-002.tentative.html",
+        "css-shadow/has-slotted-functional-flattened-003.tentative.html",
+        "css-shadow/has-slotted-functional-flattened-004.tentative.html",
+        "css-shadow/has-slotted-functional-flattened-005.tentative.html",
+        "css-shadow/has-slotted-functional-flattened-006.tentative.html"
+      ]
+    },
+    {
+      "reason": "Parsing, serialization and script interface tests: no matching.",
+      "files": [
+        "css-shadow/host-context-parsing.html",
+        "css-shadow/host-parsing.html",
+        "css-shadow/idlharness.html",
+        "css-shadow/part/part-name-idl.html",
+        "css-shadow/part/pseudo-classes-after-part.html",
+        "css-shadow/part/pseudo-elements-after-part.html",
+        "css-shadow/part/serialization.html",
+        "css-shadow/slotted-parsing.html"
+      ]
+    },
+    {
+      "reason": "Needs events, focus, hover or animation frames.",
+      "files": [
+        "css-shadow/css-scoping-shadow-dynamic-remove-style-detached.html",
+        "css-shadow/hover-invalidates-slotted-descendant.html",
+        "css-shadow/part/interaction-with-nested-pseudo-class.html",
+        "css-shadow/part/invalidation-part-pseudo.html",
+        "css-shadow/part/part-after-combinator-invalidation.html"
+      ]
+    },
+    {
+      "reason": "Its script has functions or loops that the test's interpreter doesn't follow; the random and hand-worked tests cover the same cases.",
+      "files": [
+        "css-shadow/has-slotted-changing-002.html",
+        "css-shadow/has-slotted-manual-assignment.html",
+        "css-shadow/has-slotted-query-selector.html",
+        "css-shadow/shadow-cascade-order-001.html",
+        "css-shadow/slotted-with-pseudo-element.html"
+      ]
+    }
+  ],
+  "covered": {
+    "css-shadow/css-scoping-shadow-assigned-node-with-before-after.html": [
+      "background of div",
+      "background of my-host"
+    ],
+    "css-shadow/css-scoping-shadow-host-with-before-after.html": [
+      "background of my-host"
+    ],
+    "css-shadow/css-scoping-shadow-slot-display-override.html": [
+      "background of my-host"
+    ],
+    "css-shadow/css-scoping-shadow-slot-fallback.html": [
+      "background of div.red",
+      "background of my-host"
+    ],
+    "css-shadow/css-scoping-shadow-slot-style.html": [
+      "background of my-host",
+      "background of my-non-host"
+    ],
+    "css-shadow/css-scoping-shadow-slotted-nested.html": [
+      "background of outer-host"
+    ],
+    "css-shadow/host-descendant-003.html": [
+      "background of my-host.host"
+    ],
+    "css-shadow/shadow-assign-dynamic-001.html": [
+      "background of div.host"
+    ],
+    "css-shadow/host-nested-001.html": [
+      "background of div.host"
+    ],
+    "css-shadow/shadow-host-with-before-after.html": [
+      "background of div.host1",
+      "background of div.host2",
+      "background of div.host3",
+      "background of div.host4"
+    ],
+    "css-shadow/slotted-has-001.html": [
+      "background of slot"
+    ],
+    "css-shadow/slotted-has-002.html": [
+      "background of slot"
+    ],
+    "css-shadow/slotted-has-003.html": [
+      "background of slot"
+    ],
+    "css-shadow/slotted-has-004.html": [
+      "background of slot"
+    ]
+  },
+  "errata": {
+    "reason": "selectors-4, \"Featureless Elements\": a default namespace does not prevent a match (\"except for the existence of the default namespace\"), and :is(), :where() and :not() leave a subject without a type selector alone (4.2, 4.3). The test expects an implied universal selector, which it says no featureless element matches.",
+    "cases": [
+      "FOREIGN :is(:host)",
+      "FOREIGN :where(:host)",
+      "FOREIGN :not(:not(:host))",
+      "HOSTS_OWN :is(:host)",
+      "HOSTS_OWN :where(:host)",
+      "HOSTS_OWN :not(:not(:host))"
+    ]
+  }
+}

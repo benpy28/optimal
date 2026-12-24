@@ -65,6 +65,15 @@ fetch_sparse wpt-css https://github.com/web-platform-tests/wpt.git 6852422b49e7d
 # matching runs.
 fetch_sparse wpt-dom https://github.com/web-platform-tests/wpt.git 6852422b49e7dc8037d7f130ee07cf991fb73f05 dom/nodes/selectors.js dom/nodes/ParentNode-querySelector-All.js dom/nodes/ParentNode-querySelector-All-content.html dom/nodes/ParentNode-querySelector-All-content.xht
 
+# web-platform-tests again, at the same commit: the :lang(), shadow tree and
+# featureless element tests, which the selectors crate runs.
+fetch_sparse wpt-selectors https://github.com/web-platform-tests/wpt.git 6852422b49e7dc8037d7f130ee07cf991fb73f05 css/selectors/i18n css/selectors/selectors-4 css/css-shadow 'css/selectors/featureless-*'
+
+# The IANA Language Subtag Registry, from Unicode CLDR's copy (iana.org serves
+# only the latest one, so it can't be pinned). tools/gen_lang_table.py makes
+# crates/selectors/src/lang_table.rs from it.
+fetch_sparse language-subtag-registry https://github.com/unicode-org/cldr.git c8f03665aafde887915b11c43f249acab9af3758 tools/cldr-code/src/main/resources/org/unicode/cldr/util/data/language-subtag-registry
+
 # romainmenke/css-tokenizer-tests (MIT): the CSS tokenizer suite.
 fetch css-tokenizer-tests https://github.com/romainmenke/css-tokenizer-tests.git 0db1d128d02f0e3e38c9271f377eb8d70f280813
 

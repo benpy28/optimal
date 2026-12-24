@@ -115,6 +115,8 @@ matching prefix.
 |---|---|---|---|
 | web-platform-tests `css/selectors/parsing` | 6852422 | 352 / 352 | every `test_valid_selector`, `test_invalid_selector` and related call, read from the files' JavaScript; each run through "parse a selector" and as a style rule's prelude (the two must agree), and each valid serialization parsed again (it must give itself back) |
 | web-platform-tests `dom/nodes` (Selectors API) | 6852422 | 941 / 941 | `selectors.js` against `ParentNode-querySelector-All-content.html` parsed with `optimal-html`, set up as `ParentNode-querySelector-All.js` does (namespaced elements, clones, appended divs), in the document, element, detached element and fragment contexts: every `querySelectorAll` case, the invalid selectors, `null`/`undefined` tag names and `*` in tree order |
+| web-platform-tests `css/selectors/i18n/css3-selectors-lang-*`, `css/selectors/selectors-4/lang-*` | 6852422 | 104 / 104 | each `offsetWidth` assert, "must be green" reference test and `querySelectorAll` count, through a cascade just big enough for them; 12 with errata |
+| web-platform-tests `css/css-shadow` (with `part`), `css/selectors/featureless-*`, `css/css-nesting/host-nesting-*` | 6852422 | 273 / 273 | 153 files: the `assert_*` calls that follow a straight-line script, each reference test's "a green box and no red", and the two featureless tables, through a small script reader and cascade; 6 with errata |
 
 Four files are left out because their features are Selectors Level 5 or
 tentative: `parse-heading.html` (`:heading`), the two
@@ -157,14 +159,50 @@ matching every element through one `MatchSession` in reverse and in
 rotated order (caches filled from elsewhere first) must agree too. The
 scaling test also times matching: linear on wide trees for 12 hostile
 selectors, and linear on one run of up to 320,000 siblings and one chain of
-up to 320,000 ancestors for 14 selectors that make each element look at all
+up to 320,000 ancestors for 20 selectors that make each element look at all
 of its earlier siblings or ancestors unless earlier answers are reused
-(`~`, `:nth-*()` with and without `of S`, `:*-of-type`, descendant chains),
-in tree order and in reverse. Without the caches the first of them does not
-finish in 5 minutes. `:has()` over a deep chain is still pinned at
-quadratic: it has no cache yet. `:lang()` checks that
-tags and ranges are well-formed (RFC 5646) but not yet that they are valid
-or canonical, which needs the IANA subtag registry.
+(`~`, `:nth-*()` with and without `of S`, `:*-of-type`, descendant chains,
+and `:has()` with descendant and sibling combinators), in tree order and in
+reverse. Without the caches the first of them does not finish in 5 minutes.
+A second random test aims at `:has()`, with relative selectors of up to four
+compound selectors.
+
+`:lang()` compares canonical extlang forms (RFC 5646 4.5), with data from the
+IANA Language Subtag Registry of 2026-11-30 (Unicode CLDR's copy, pinned).
+`crates/selectors/tests/lang.rs` checks the generated tables and the code
+against a literal model that reads the registry itself, on every record and
+on random tags. [`wpt-lang-errata.json`](wpt-lang-errata.json) records 12
+cases: selectors-4 7.2 makes ill-formed ranges and tags (`fr-x`, `x`) match
+nothing, and canonicalizes both sides, where the tests apply extended
+filtering alone. An unregistered subtag still matches, although 7.2 also
+says that tags that aren't valid match nothing: its own example says
+`:lang(qq)` could match with `qq` unregistered, 24 of these test files need
+`lang=xx` to match, and a subtag registered after a release would otherwise
+stop matching in it. The conditions on validity that don't depend on the
+registry (no repeated variant or singleton, one extlang at most) apply.
+
+In the shadow tree tests, the harness attaches declarative shadow roots
+itself (our HTML parser doesn't make them yet). [`wpt-shadow.json`](wpt-shadow.json)
+lists every file that is left out with the reason: features outside
+selectors (`@font-face`, animations, constructed style sheets), parsing and
+script interface tests, scripts with functions, loops or events, and the
+tentative functional `:has-slotted()`. A file that isn't listed must run.
+Its 6 errata are for `featureless-007.html`, which expects a default
+namespace to keep `:is(:host)`, `:where(:host)` and `:not(:not(:host))` from
+matching the host; selectors-4 says that it does not prevent the match.
+
+`crates/selectors/tests/shadow_differential.rs` runs the literal model on
+random documents with nested shadow trees, named slots, fallback content and
+exported parts: each selector is taken as the document's and as each shadow
+tree's, against every element there, with fresh and shared caches, with and
+without scoping roots and nesting, and `::slotted()` and `::part()` against
+every element of every tree. The model reads the flattened slottables and
+the part element map off their definitions. `:scope` with no scoping root
+matches nothing in a shadow tree: css-shadow-1's list of what matches the
+host leaves it out and `scope-pseudo-in-shadow.html` tests that, though
+selectors-4 8.4 makes it equivalent to `:host`. Pseudo-elements after
+`::slotted()` and `::part()`, and those that `exportparts` forwards, are left
+to the cascade.
 
 ## Cascade
 

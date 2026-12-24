@@ -11,8 +11,10 @@
 use super::tree::{HTML, Kind, Tree};
 use optimal_selectors::{
     AttrCase, AttrMatcher, Combinator, Forgiving, ForgivingItem, Namespace, PseudoClass,
-    PseudoClassKeyword as K, RelativeSelector, Selector, SelectorList, Simple, Unit, lang_matches,
+    PseudoClassKeyword as K, PseudoElement, RelativeSelector, Selector, SelectorList, Simple, Unit,
+    lang_matches,
 };
+use std::collections::{HashMap, HashSet};
 
 /// The scoping root: none, an element, or the tree's root node (virtual).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,18 +24,41 @@ pub enum RefScope {
     Root(usize),
 }
 
+/// How the elements are seen (see `View` in the crate).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RefView {
+    /// In the tree of the selectors.
+    Tree,
+    /// From inside `:host()`, `:host-context()` or `::slotted()`: an element
+    /// like any other, which isn't a shadow host.
+    Light,
+    /// By the pseudo-classes after `::slotted()` or `::part()`.
+    Pseudo,
+}
+
 pub struct Model<'t> {
     pub t: &'t Tree,
+    /// The host of the shadow tree the selectors are in.
+    pub host: Option<usize>,
+    pub view: RefView,
     pub scope: RefScope,
     pub quirks: bool,
     pub nesting: Vec<SelectorList>,
 }
 
-const VIRTUAL: usize = usize::MAX;
+/// The featureless root of the tree: a virtual scoping root, or the shadow
+/// host seen from its shadow tree.
+pub const VIRTUAL: usize = usize::MAX;
 
 impl Model<'_> {
+    /// The shadow host, where the selectors can see it as one.
+    fn host(&self) -> Option<usize> {
+        self.host.filter(|_| self.view == RefView::Tree)
+    }
+
     /// The parent for matching: the parent element, or the virtual root
-    /// when it is the scoping root and the parent is not an element.
+    /// when the parent is the scoping root or the shadow root, and not an
+    /// element.
     fn parent(&self, n: usize) -> Option<usize> {
         if n == VIRTUAL {
             return None;
@@ -42,10 +67,8 @@ impl Model<'_> {
         if self.t.is_element(p) {
             return Some(p);
         }
-        match self.scope {
-            RefScope::Root(r) if r == p => Some(VIRTUAL),
-            _ => None,
-        }
+        let shadow_root = self.host().map(|h| self.t.shadow_roots[&h]);
+        (self.scope == RefScope::Root(p) || shadow_root == Some(p)).then_some(VIRTUAL)
     }
 
     fn element_siblings(&self, n: usize) -> Vec<usize> {
@@ -134,38 +157,191 @@ impl Model<'_> {
             return false;
         }
         if n == VIRTUAL {
-            // Featureless: every simple selector must be allowed to match,
-            // and :has() needs another one beside it.
-            return u.compound.iter().all(|s| self.on_virtual(s))
-                && u.compound
-                    .iter()
-                    .any(|s| !matches!(s, Simple::PseudoClass(PseudoClass::Has(_))));
+            return self.allowed(&u.compound) && u.compound.iter().all(|s| self.on_virtual(s));
         }
         u.compound.iter().all(|s| self.simple(s, n))
     }
 
-    fn on_virtual(&self, s: &Simple) -> bool {
+    /// Whether a compound selector is allowed to match the featureless root:
+    /// every simple selector must be, and one of them must not be `:has()`.
+    fn allowed(&self, compound: &[Simple]) -> bool {
+        compound.iter().all(|s| self.simple_allowed(s))
+            && compound.iter().any(|s| {
+                !matches!(
+                    s,
+                    Simple::PseudoClass(PseudoClass::Has(_)) | Simple::DefaultNamespace(_)
+                )
+            })
+    }
+
+    /// A complex selector is allowed to match what its last compound
+    /// selector is allowed to.
+    fn complex_allowed(&self, s: &Selector) -> bool {
+        let subject = s.rest.last().map_or(&s.first, |(_, u)| u);
+        subject.pseudos.is_empty() && self.allowed(&subject.compound)
+    }
+
+    fn simple_allowed(&self, s: &Simple) -> bool {
         match s {
-            Simple::PseudoClass(PseudoClass::Keyword(K::Scope)) => true,
-            Simple::Nesting => match self.nesting.split_last() {
-                None => true,
-                Some((last, outer)) => self.outer(outer).list(last, VIRTUAL),
+            Simple::DefaultNamespace(_) => true,
+            Simple::PseudoClass(pc) => match pc {
+                PseudoClass::Keyword(K::Scope) => self.virtual_is_scope(),
+                PseudoClass::Keyword(K::Host)
+                | PseudoClass::Host(_)
+                | PseudoClass::HostContext(_) => self.host().is_some(),
+                PseudoClass::Has(_) => true,
+                PseudoClass::Is(f) | PseudoClass::Where(f) => {
+                    f.0.iter()
+                        .any(|i| matches!(i, ForgivingItem::Valid(s) if self.complex_allowed(s)))
+                }
+                PseudoClass::Not(l) => l.0.iter().any(|s| self.complex_allowed(s)),
+                _ => false,
             },
-            Simple::PseudoClass(PseudoClass::Is(f) | PseudoClass::Where(f)) => {
-                self.forgiving(f, VIRTUAL)
-            }
-            Simple::PseudoClass(PseudoClass::Has(r)) => self.has(r, VIRTUAL),
+            Simple::Nesting => match self.nesting.split_last() {
+                None => self.virtual_is_scope(),
+                Some((last, outer)) => {
+                    let outer = self.outer(outer);
+                    last.0.iter().any(|s| outer.complex_allowed(s))
+                }
+            },
             _ => false,
         }
     }
 
-    fn outer(&self, outer: &[SelectorList]) -> Model<'_> {
-        Model {
-            t: self.t,
-            scope: self.scope,
-            quirks: self.quirks,
-            nesting: outer.to_vec(),
+    fn virtual_is_scope(&self) -> bool {
+        match self.scope {
+            RefScope::None => false,
+            RefScope::Element(e) => self.host() == Some(e),
+            RefScope::Root(_) => true,
         }
+    }
+
+    /// Whether `s`, which is allowed to, matches the featureless root. A
+    /// selector in an argument that isn't allowed to match doesn't.
+    fn on_virtual(&self, s: &Simple) -> bool {
+        match s {
+            Simple::DefaultNamespace(_) => true,
+            Simple::Nesting => match self.nesting.split_last() {
+                None => true,
+                Some((last, outer)) => self.outer(outer).list(last, VIRTUAL),
+            },
+            Simple::PseudoClass(pc) => match pc {
+                PseudoClass::Keyword(K::Scope | K::Host) => true,
+                PseudoClass::Host(arg) => self.light(arg, self.host().unwrap()),
+                PseudoClass::HostContext(arg) => {
+                    let mut at = self.host();
+                    while let Some(n) = at {
+                        if self.light(arg, n) {
+                            return true;
+                        }
+                        // The shadow-including parent that is an element.
+                        at = self.t.nodes[n].parent.and_then(|p| {
+                            match self.t.shadow_hosts.get(&p) {
+                                Some(&h) => Some(h),
+                                None => self.t.is_element(p).then_some(p),
+                            }
+                        });
+                    }
+                    false
+                }
+                PseudoClass::Is(f) | PseudoClass::Where(f) => self.forgiving(f, VIRTUAL),
+                PseudoClass::Not(l) => !self.list(l, VIRTUAL),
+                PseudoClass::Has(r) => self.has(r, VIRTUAL),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn with(&self, view: RefView, nesting: &[SelectorList]) -> Model<'_> {
+        Model {
+            view,
+            nesting: nesting.to_vec(),
+            ..*self
+        }
+    }
+
+    fn light(&self, compound: &[Simple], n: usize) -> bool {
+        let light = self.with(RefView::Light, &self.nesting);
+        compound.iter().all(|s| light.simple(s, n))
+    }
+
+    fn outer(&self, outer: &[SelectorList]) -> Model<'_> {
+        self.with(self.view, outer)
+    }
+
+    /// Whether `n` is represented by a `::slotted()` or `::part()` that a
+    /// selector of `l` ends with.
+    pub fn slotted_or_part(&self, l: &SelectorList, n: usize) -> bool {
+        l.0.iter().any(|sel| {
+            let mut originating = sel.clone();
+            let subject = originating
+                .rest
+                .last_mut()
+                .map_or(&mut originating.first, |(_, u)| u);
+            if subject.pseudos.len() != 1 {
+                return false;
+            }
+            let pseudo = subject.pseudos.pop().unwrap();
+            let represents = match &pseudo.element {
+                // The elements assigned, after flattening, to a slot that
+                // the selector before the pseudo-element matches.
+                PseudoElement::Slotted(arg) => {
+                    let root = self.t.shadow_roots[&self.host().unwrap()];
+                    self.t.subtree(root).into_iter().any(|slot| {
+                        self.t.is_shadow_slot(slot)
+                            && !self.t.slottables(slot).is_empty()
+                            && self.t.flattened_slottables(slot).contains(&n)
+                            && self.light(arg, n)
+                            && self.complex(&originating, slot, None)
+                    })
+                }
+                PseudoElement::Part(names) => {
+                    let root = self.host().map_or(0, |h| self.t.shadow_roots[&h]);
+                    self.t.shadow_roots.keys().any(|&h| {
+                        let at = if self.host() == Some(h) {
+                            VIRTUAL
+                        } else if self.t.root_of(h) == root {
+                            h
+                        } else {
+                            return false;
+                        };
+                        let map = self.part_element_map(h);
+                        names
+                            .iter()
+                            .all(|name| map.get(&**name).is_some_and(|s| s.contains(&n)))
+                            && self.complex(&originating, at, None)
+                    })
+                }
+                _ => false,
+            };
+            let after = self.with(RefView::Pseudo, &self.nesting);
+            represents && pseudo.classes.iter().all(|pc| after.pc(pc, n))
+        })
+    }
+
+    /// "Calculate the part element map" of a shadow root, from its host.
+    fn part_element_map(&self, host: usize) -> HashMap<String, HashSet<usize>> {
+        let mut map: HashMap<String, HashSet<usize>> = HashMap::new();
+        for el in self.t.subtree(self.t.shadow_roots[&host]) {
+            for name in self
+                .t
+                .attr(el, "", "part")
+                .unwrap_or("")
+                .split_ascii_whitespace()
+            {
+                map.entry(name.into()).or_default().insert(el);
+            }
+            if self.t.shadow_roots.contains_key(&el) {
+                let inner = self.part_element_map(el);
+                for (from, to) in part_name_map(self.t.attr(el, "", "exportparts").unwrap_or("")) {
+                    for &x in inner.get(&from).into_iter().flatten() {
+                        map.entry(to.clone()).or_default().insert(x);
+                    }
+                }
+            }
+        }
+        map
     }
 
     fn forgiving(&self, f: &Forgiving, n: usize) -> bool {
@@ -215,6 +391,7 @@ impl Model<'_> {
                 Self::ns_ok(want, ns) && name == local
             }
             Simple::Universal { ns: want, .. } => Self::ns_ok(want, ns),
+            Simple::DefaultNamespace(want) => &**want == ns,
             Simple::Id(id) => self.t.attr(n, "", "id").is_some_and(|v| same(v, id)),
             Simple::Class(c) => self
                 .t
@@ -340,6 +517,41 @@ impl Model<'_> {
     }
 
     fn pc(&self, pc: &PseudoClass, n: usize) -> bool {
+        // css-pseudo-4 section 5: what never matches an element-backed
+        // pseudo-element.
+        if self.view == RefView::Pseudo {
+            let name = SelectorList(vec![Selector {
+                first: Unit {
+                    compound: vec![Simple::PseudoClass(pc.clone())],
+                    pseudos: vec![],
+                },
+                rest: vec![],
+            }])
+            .to_string();
+            let name = name.split('(').next().unwrap();
+            if [
+                ":root",
+                ":empty",
+                ":first-child",
+                ":last-child",
+                ":only-child",
+                ":first-of-type",
+                ":last-of-type",
+                ":only-of-type",
+                ":nth-child",
+                ":nth-last-child",
+                ":nth-of-type",
+                ":nth-last-of-type",
+                ":has",
+                ":scope",
+                ":host",
+                ":host-context",
+            ]
+            .contains(&name)
+            {
+                return false;
+            }
+        }
         match pc {
             PseudoClass::Keyword(k) => match k {
                 K::Root => self.is_root(n),
@@ -362,7 +574,10 @@ impl Model<'_> {
                     .iter()
                     .chain(&self.following(n))
                     .any(|&x| self.same_type(x, n)),
-                K::Host | K::HasSlotted => false,
+                K::Host => false,
+                K::HasSlotted => {
+                    !self.t.slottables(n).is_empty() && !self.t.flattened_slottables(n).is_empty()
+                }
                 // The tree's own states.
                 other => {
                     optimal_selectors::Element::state(&super::tree::El::new(self.t, n), *other)
@@ -425,4 +640,21 @@ impl Model<'_> {
                 .any(|&x| self.complex(&r.selector, x, Some((anchor, r.combinator))))
         })
     }
+}
+
+/// "Rules for parsing a list of part mappings": (inner, outer) names.
+fn part_name_map(list: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for mapping in list.split(',') {
+        let parts: Vec<Vec<&str>> = mapping
+            .split(':')
+            .map(|p| p.split_ascii_whitespace().collect())
+            .collect();
+        match &parts[..] {
+            [a] if a.len() == 1 => out.push((a[0].into(), a[0].into())),
+            [a, b] if a.len() == 1 && b.len() == 1 => out.push((a[0].into(), b[0].into())),
+            _ => {}
+        }
+    }
+    out
 }
