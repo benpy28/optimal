@@ -1,0 +1,16 @@
+[package]
+name = "optimal-sync"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "The Optimal kernel's locks: a spin lock that keeps interrupts off, one-time initialisation, and a sequence lock. Its interleavings with an interrupt handler are explored with loom."
+
+[dependencies]
+
+# Explores the interleavings of threads (MIT). Only in builds with
+# `--cfg loom`, never in the kernel.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

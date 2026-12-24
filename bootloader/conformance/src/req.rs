@@ -142,6 +142,7 @@ req!(PERF, 6, Feature::BootloaderPerformance, 0, [0; 4]);
 req!(TSC, 6, Feature::TscFrequency, 0, [0; 4]);
 req!(ENTROPY, 7, Feature::Entropy, 0, [ENTROPY_COUNT, 0, 0, 0]);
 req!(DTB, 6, Feature::Dtb, 0, [0; 4]);
+req!(BOOT_SLOT, 6, Feature::OptimalBootSlot, 0, [0; 4]);
 #[used]
 #[unsafe(link_section = ".requests")]
 pub static MP: Raw<7> = if WANT_MP {

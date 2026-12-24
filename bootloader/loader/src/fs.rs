@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
 use optimal_boot_core::devpath;
+use optimal_boot_core::protocol as lp;
 
 pub struct Volume {
     root: *mut efi::FileProtocol,
@@ -196,6 +197,20 @@ fn volume_info(device: efi::Handle) -> VolumeInfo {
         v.gpt_disk_uuid = gpt_disk_uuid(&path[..vol.disk_prefix]).unwrap_or_default();
     }
     v
+}
+
+/// Which copy of the loader `image` is (`lp::LOADER_COPY_*`), from the path
+/// the firmware loaded it from.
+pub fn loader_copy(image: efi::Handle) -> u64 {
+    let Some(li) = protocol::<efi::LoadedImage>(image, &efi::LOADED_IMAGE_GUID) else {
+        return lp::LOADER_COPY_OTHER;
+    };
+    // SAFETY: the firmware's loaded image protocol for our own image.
+    let path = unsafe { (*li).file_path };
+    if path.is_null() {
+        return lp::LOADER_COPY_OTHER;
+    }
+    device_path_bytes(path).map_or(lp::LOADER_COPY_OTHER, devpath::loader_copy)
 }
 
 /// The bytes of a firmware device path's first instance, End node included,

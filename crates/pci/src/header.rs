@@ -20,6 +20,16 @@ pub const CARDBUS_CAPS_POINTER: u16 = 0x14;
 /// Status bit 4 (dword bit 20): the function has a capability list.
 const STATUS_CAP_LIST: u32 = 1 << 20;
 
+/// The command register's bits the kernel uses (low half of the dword at
+/// [`COMMAND_STATUS`]).
+pub mod command {
+    /// The function answers at its memory BARs.
+    pub const MEMORY: u16 = 1 << 1;
+    /// BME: the function may send requests of its own (DMA, MSIs); on a
+    /// bridge, it passes requests up from the buses below.
+    pub const BUS_MASTER: u16 = 1 << 2;
+}
+
 /// Vendor and device IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Id {
@@ -61,6 +71,20 @@ impl Class {
             prog_if: (dword >> 8) as u8,
             revision: dword as u8,
         }
+    }
+}
+
+impl Class {
+    /// A USB host controller firmware can run a legacy keyboard on: serial
+    /// bus controller, USB, with the UHCI, OHCI, EHCI or xHCI interface.
+    /// (USB4 host routers and USB device-mode controllers are the same
+    /// subclass with other interfaces.)
+    pub fn is_usb_host(self) -> bool {
+        (self.class, self.subclass) == (0x0C, 0x03)
+            && matches!(self.prog_if, 0x00 | 0x10 | 0x20 | 0x30)
+    }
+    pub fn is_display(self) -> bool {
+        self.class == 0x03
     }
 }
 

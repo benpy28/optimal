@@ -14,7 +14,7 @@
 //! every single write point of a workload.
 
 use crate::device::{BLOCK_SIZE, BlockDevice, IoError, check_range};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -97,6 +97,9 @@ pub struct Faults {
     /// from 0) in `[.0, .0 + .1)` fail: a transient read error. Two in a
     /// row defeat a metadata read's second copy.
     pub fail_reads: Option<(u64, u64)>,
+    /// Failed writes to `bad_blocks` leave each block torn on the media:
+    /// the first half new, the rest old.
+    pub failed_writes_tear: bool,
     /// Reads `fail_reads` picks return damaged data instead of an error
     /// (a flipped bit: a checksum failure, not an I/O error).
     pub fail_reads_corrupt: bool,
@@ -124,10 +127,45 @@ pub struct CrashDevice {
     pub lying_flush: bool,
     /// When set, every write request's (first block, blocks) is appended.
     pub trace: Option<Vec<(u64, u64)>>,
+    /// Blocks no write may touch (the copy-on-write guard test fills it
+    /// with every block a protected commit references).
+    pub guard: BTreeSet<u64>,
+    /// Blocks of `guard` that writes were issued to, in order, each with
+    /// the `sb_writes` count when it was issued.
+    pub guard_hits: Vec<(u64, u64)>,
+    /// Commits that landed so far, so a test can tell which commit's
+    /// transaction a write belonged to: runs of writes to the superblock
+    /// slots in which a flush worked before any write failed. (A failure
+    /// after that flush costs the commit a copy, no more.)
+    pub sb_writes: u64,
+    sb_run: SbRun,
     rng: Rng,
 }
 
+/// Where a run of consecutive superblock writes stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SbRun {
+    /// The last write was not to a superblock slot.
+    None,
+    /// Written, not flushed yet.
+    Written,
+    /// Flushed: a commit.
+    Landed,
+    /// A write failed before any flush worked: no commit.
+    Failed,
+}
+
 impl CrashDevice {
+    /// Follows the run of superblock writes: one was issued, and `ok` or
+    /// not.
+    fn note_sb_write(&mut self, ok: bool) {
+        self.sb_run = match (self.sb_run, ok) {
+            (SbRun::Landed, _) => SbRun::Landed,
+            (SbRun::Failed, _) | (_, false) => SbRun::Failed,
+            (SbRun::None | SbRun::Written, true) => SbRun::Written,
+        };
+    }
+
     pub fn new(blocks: u64, seed: u64) -> Self {
         CrashDevice {
             durable: vec![0; blocks as usize * BLOCK_SIZE],
@@ -142,6 +180,10 @@ impl CrashDevice {
             faults: Faults::default(),
             lying_flush: false,
             trace: None,
+            guard: BTreeSet::new(),
+            guard_hits: Vec::new(),
+            sb_writes: 0,
+            sb_run: SbRun::None,
             rng: Rng::new(seed),
         }
     }
@@ -316,9 +358,19 @@ impl BlockDevice for CrashDevice {
         if let Some(t) = &mut self.trace {
             t.push((block, n));
         }
+        let sb = block < 2 || block + n > self.blocks - 2;
+        if !sb {
+            self.sb_run = SbRun::None;
+        }
+        let at = self.sb_writes;
+        self.guard_hits
+            .extend(self.guard.range(block..block + n).map(|&b| (b, at)));
         if self.faults.fail_write_at == Some(index) {
             if self.faults.fail_write_persists {
                 self.faults.bad_blocks.extend(block..block + n);
+            }
+            if sb {
+                self.note_sb_write(false);
             }
             return Err(IoError::Failed);
         }
@@ -330,6 +382,18 @@ impl BlockDevice for CrashDevice {
                 .next()
                 .is_some()
         {
+            if sb {
+                self.note_sb_write(false);
+            }
+            if self.faults.failed_writes_tear {
+                for i in 0..n {
+                    let src = i as usize * BLOCK_SIZE;
+                    let dst = (block + i) as usize * BLOCK_SIZE;
+                    self.volatile.remove(&(block + i));
+                    self.durable[dst..dst + BLOCK_SIZE / 2]
+                        .copy_from_slice(&buf[src..src + BLOCK_SIZE / 2]);
+                }
+            }
             return Err(IoError::Failed);
         }
         if self.faults.write_error_one_in > 0 && self.rng.chance(1, self.faults.write_error_one_in)
@@ -343,6 +407,9 @@ impl BlockDevice for CrashDevice {
                     .or_default()
                     .push(buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].to_vec());
             }
+            if sb {
+                self.note_sb_write(false);
+            }
             return Err(IoError::Failed);
         }
         for i in 0..n {
@@ -351,6 +418,9 @@ impl BlockDevice for CrashDevice {
                 .entry(block + i)
                 .or_default()
                 .push(src.to_vec());
+        }
+        if sb {
+            self.note_sb_write(true);
         }
         Ok(())
     }
@@ -366,6 +436,10 @@ impl BlockDevice for CrashDevice {
                 self.volatile.clear();
             }
             return Err(IoError::Failed);
+        }
+        if self.sb_run == SbRun::Written {
+            self.sb_run = SbRun::Landed;
+            self.sb_writes += 1;
         }
         if self.lying_flush {
             return Ok(());

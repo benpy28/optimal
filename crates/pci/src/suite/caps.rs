@@ -263,6 +263,7 @@ fn express_hand_worked() {
     assert_eq!(
         e,
         Express {
+            offset: 0x40,
             port_type: port_type::ROOT_PORT,
             ari_forwarding: false
         }
@@ -277,6 +278,7 @@ fn express_hand_worked() {
     assert_eq!(
         e,
         Express {
+            offset: 0x40,
             port_type: port_type::DOWNSTREAM,
             ari_forwarding: false
         }

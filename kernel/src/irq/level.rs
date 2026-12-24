@@ -33,6 +33,7 @@
     )
 )]
 
+use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use optimal_apic::eoi::{self, Method, Mode, Outcome};
@@ -40,9 +41,10 @@ use optimal_apic::ioapic::{self, Delivery, Redirection};
 use optimal_apic::plan::{IoApicStatus, NotRouted};
 use optimal_apic::vectors;
 
-use super::{Controllers, HANDLERS, IOAPIC_LOCK, controllers};
+use super::{Controllers, HANDLERS, IOAPIC_LOCK, change_pin, controllers};
 use crate::arch::apic::{IoApicRegs, Lapic};
 use crate::arch::idt::InterruptFrame;
+use crate::iommu;
 use crate::sync::IrqSpinLock;
 
 /// Extra reads after an EOI register write or a toggle before the next
@@ -82,6 +84,9 @@ pub enum ClaimError {
     NotRouted(NotRouted),
     /// claim_isa: the ISA IRQ is edge-triggered.
     NotLevel { irq: u8 },
+    /// The IOMMU that would have to let the interrupt through can't be told
+    /// to (the reason is in the log).
+    Remapping,
 }
 
 /// The pin's Remote IRR is set and nothing clears it, so it is masked.
@@ -360,17 +365,8 @@ pub fn claim_edge(gsi: u32, vector: u8, handler: super::Handler) -> Result<Edge,
         masked: false,
         destination,
     };
-    let regs = c.ioapics[ioapic].expect("a used I/O APIC is mapped");
-    let masked = Redirection {
-        masked: true,
-        ..entry
-    };
-    {
-        let _g = IOAPIC_LOCK.lock();
-        for (reg, val) in masked.writes(pin).expect("pins are below MAX_PINS") {
-            regs.write(reg, val);
-        }
-    }
+    let plan_entry = optimal_apic::plan::unrouted(destination);
+    change_pin(c, ioapic, pin, plan_entry, entry).map_err(refused)?;
     HANDLERS[v].store(handler as usize, Ordering::SeqCst);
     EDGE_LOWS[v].store(entry.encode().0, Ordering::SeqCst);
     EDGES[v].store(line_word(ioapic, pin), Ordering::SeqCst);
@@ -380,8 +376,14 @@ pub fn claim_edge(gsi: u32, vector: u8, handler: super::Handler) -> Result<Edge,
         pin,
         vector,
         entry,
-        plan_entry: optimal_apic::plan::unrouted(destination),
+        plan_entry,
     })
+}
+
+/// Log why an IOMMU did not do what a claim needs.
+fn refused(why: String) -> ClaimError {
+    crate::println!("iommu: warning: interrupt not remapped: {why}");
+    ClaimError::Remapping
 }
 
 impl Edge {
@@ -404,14 +406,8 @@ impl Edge {
         {
             let _g = IOAPIC_LOCK.lock();
             write_low(regs, self.pin, self.entry.encode().0 | ioapic::MASKED);
-            let back = Redirection {
-                masked: true,
-                ..self.plan_entry
-            };
-            for (reg, val) in back.writes(self.pin).expect("pins are below MAX_PINS") {
-                regs.write(reg, val);
-            }
         }
+        give_back(self.ioapic, self.pin, self.entry, self.plan_entry);
         let v = usize::from(self.vector);
         EDGES[v].store(0, Ordering::SeqCst);
         EDGE_LOWS[v].store(0, Ordering::SeqCst);
@@ -427,20 +423,25 @@ pub struct Msi {
     pub message: optimal_apic::msi::Message,
     /// That CPU's APIC ID.
     pub apic_id: u32,
+    route: iommu::Route,
 }
 
-/// Claim `vector` (0x40 to 0xED, as [`claim_edge`]) for an MSI to the
-/// boot CPU, with `handler` run for each interrupt. Nothing is routed
+/// Claim `vector` (0x40 to 0xED, as [`claim_edge`]) for an MSI from
+/// `sender` to the boot CPU, with `handler` run for each interrupt. An
+/// IOMMU that remaps interrupts lets this one through from `sender` alone.
+/// Nothing is routed
 /// through an I/O APIC, so there is no pin to claim, mask or EOI: the
 /// local APIC gets its EOI after the handler, as for any handler-table
 /// vector.
-pub fn claim_msi(vector: u8, handler: super::Handler) -> Result<Msi, ClaimError> {
+pub fn claim_msi(
+    vector: u8,
+    sender: iommu::Sender,
+    handler: super::Handler,
+) -> Result<Msi, ClaimError> {
     let c = controllers().ok_or(ClaimError::Off)?;
     if !(vectors::DEVICE_FIRST..vectors::UNROUTED).contains(&vector) {
         return Err(ClaimError::NotDeviceVector(vector));
     }
-    let message =
-        optimal_apic::msi::fixed_edge(c.lapic_id, vector).map_err(|_| ClaimError::NoDestination)?;
     let _g = CLAIM.lock();
     let v = usize::from(vector);
     if HANDLERS[v].load(Ordering::SeqCst) != 0
@@ -449,11 +450,13 @@ pub fn claim_msi(vector: u8, handler: super::Handler) -> Result<Msi, ClaimError>
     {
         return Err(ClaimError::VectorBusy(vector));
     }
+    let (message, route) = iommu::route_msi(sender, vector, c.lapic_id).map_err(refused)?;
     HANDLERS[v].store(handler as usize, Ordering::SeqCst);
     Ok(Msi {
         vector,
         message,
         apic_id: c.lapic_id,
+        route,
     })
 }
 
@@ -461,6 +464,9 @@ impl Msi {
     /// Give the vector up. The device must have stopped sending first.
     pub fn release(self) {
         let _c = CLAIM.lock();
+        if let Err(why) = iommu::unroute_msi(self.route, self.vector) {
+            let _ = refused(why);
+        }
         HANDLERS[usize::from(self.vector)].store(0, Ordering::SeqCst);
     }
 }
@@ -477,6 +483,15 @@ pub fn edge_entry(ioapic: usize, pin: u8) -> Option<Redirection> {
         .map(|v| Redirection::decode(EDGE_LOWS[v].load(Ordering::SeqCst), 0).entry)
 }
 
+/// A masked pin goes back to the plan's entry. If the IOMMU can't be told,
+/// the pin stays masked as it is.
+fn give_back(ioapic: usize, pin: u8, entry: Redirection, plan_entry: Redirection) {
+    let c = controllers().expect("a line exists only while interrupts are on");
+    if let Err(why) = change_pin(c, ioapic, pin, entry, plan_entry) {
+        let _ = refused(why);
+    }
+}
+
 /// CLAIM is held.
 fn install(c: &Controllers, line: Line, handler: LevelHandler) -> Result<Line, ClaimError> {
     let v = usize::from(line.vector);
@@ -488,11 +503,9 @@ fn install(c: &Controllers, line: Line, handler: LevelHandler) -> Result<Line, C
         masked: true,
         ..line.entry
     };
+    change_pin(c, line.ioapic, line.pin, line.plan_entry, line.entry).map_err(refused)?;
     {
         let _g = IOAPIC_LOCK.lock();
-        for (reg, val) in masked.writes(line.pin).expect("pins are below MAX_PINS") {
-            regs.write(reg, val);
-        }
         // Whatever Remote IRR the pin had is cleared now, while masked.
         settle(regs, line.pin, masked, c.eoi_register[line.ioapic]);
     }
@@ -543,10 +556,8 @@ impl Line {
                 ..self.plan_entry
             };
             settle(regs, self.pin, back, c.eoi_register[self.ioapic]);
-            for (reg, val) in back.writes(self.pin).expect("pins are below MAX_PINS") {
-                regs.write(reg, val);
-            }
         }
+        give_back(self.ioapic, self.pin, self.entry, self.plan_entry);
         LINES[v].store(0, Ordering::SeqCst);
         FNS[v].store(0, Ordering::SeqCst);
         LOWS[v].store(0, Ordering::SeqCst);

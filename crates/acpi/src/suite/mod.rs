@@ -2,8 +2,10 @@
 //! comments), random and corrupted tables, and reference-model round trips.
 
 mod dmar;
+mod external;
 mod fadt;
 mod hpet;
+mod ivrs;
 mod madt;
 mod mcfg;
 mod reach;

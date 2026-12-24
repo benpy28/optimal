@@ -11,7 +11,7 @@ use optimal_mm::PAGE_SIZE;
 use optimal_mm::frames::{Buddy, FrameMeta, FreeError};
 use optimal_mm::zones::{self, Range, Zone};
 
-use crate::bootinfo::{BootInfo, Kind, MAX_MAP_ENTRIES};
+use crate::bootinfo::{BootInfo, Kind, MAX_MAP_ENTRIES, Microcode};
 use crate::sync::IrqSpinLock;
 
 /// Most zones supported. QEMU and ordinary PCs need one to three.
@@ -159,11 +159,16 @@ pub fn move_direct_map(new_offset: u64) {
     }
 }
 
-/// Hand the bootloader's reclaimable memory to the allocators. Call once,
+/// Hand the bootloader's reclaimable memory to the allocators, except the
+/// CPU microcode module, which Limine may have put there. Call once,
 /// after `move_direct_map`, when nothing reads Limine's responses, page
 /// tables or stack any more. Returns the bytes added.
 pub fn reclaim_bootloader_memory(info: &BootInfo) -> u64 {
-    reclaim(info, Kind::BootloaderReclaimable, None)
+    let keep = match info.microcode {
+        Microcode::At { phys, len } => Some((phys, phys + len)),
+        _ => None,
+    };
+    reclaim(info, Kind::BootloaderReclaimable, keep)
 }
 
 /// Hand ACPI reclaimable memory to the allocators, except the pages of

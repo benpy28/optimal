@@ -26,6 +26,7 @@ pub mod errata;
 pub mod freq;
 pub mod hpet;
 pub mod lapic;
+pub mod live;
 pub mod oneshot;
 pub mod pit;
 pub mod pm;

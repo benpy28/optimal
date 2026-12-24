@@ -49,6 +49,20 @@ for c in ("info status", "info registers", "screendump " + log + ".ppm"):
 PY
 }
 
+# monitor_send <monitor socket> <command>: what QEMU answers is not read; the
+# log shows whether it worked.
+monitor_send() {
+    python3 - "$1" "$2" <<'PY'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.settimeout(5)
+s.recv(4096)  # The prompt: QEMU listens now.
+s.sendall(sys.argv[2].encode() + b"\n")
+time.sleep(0.3)
+PY
+}
+
 # Optional knobs, set by the caller before run_qemu (all default to empty):
 #   QEMU_EXTRA=(...)   extra QEMU arguments (CPU model, NUMA layout, ...)
 #   QEMU_ACCEL=(...)   replaces the accelerator, e.g. (-accel tcg) for a slow CPU
@@ -58,7 +72,14 @@ PY
 #                      QEMU's peak resident memory on the host went over N MiB
 #                      (for big guests backed lazily: the guest must not make
 #                      the host back memory it never needed)
+#   QEMU_SEND=("<pattern>=><command>" ...)  QEMU monitor commands, in order,
+#                      each sent once the log has a line matching its pattern
+#   QEMU_HOSTILE=<options>  run on QEMU 10.2 (scripts/fetch-qemu.sh) with
+#                      scripts/hostile-device.py attached, where these JSON
+#                      members say, e.g. '"addr":"8"'
 QEMU_EXTRA=()
+QEMU_SEND=()
+QEMU_HOSTILE=""
 QEMU_WRAP=()
 QEMU_ACCEL=("${ACCEL[@]}")
 OVMF_SECBOOT=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd
@@ -103,17 +124,35 @@ run_qemu() {
     # overlay so a run can never change it; anything else is a CD.
     local media=(-cdrom "$iso")
     [[ "$iso" == *.img ]] && media=(-drive "format=raw,file=$iso,snapshot=on")
-    "${QEMU_WRAP[@]}" qemu-system-x86_64 "${QEMU_ACCEL[@]}" -M "$machine" -m "$mem" -smp "$smp" \
+    local program=qemu-system-x86_64 hostile="" device=()
+    if [ -n "$QEMU_HOSTILE" ]; then
+        program=build/qemu-10.2/qemu
+        python3 scripts/hostile-device.py "$log.dev" >"$log.device" 2>&1 &
+        hostile=$!
+        for _ in $(seq 100); do
+            grep -q listening "$log.device" && break
+            sleep 0.1
+        done
+        device=(-device "{\"driver\":\"vfio-user-pci\",\"socket\":{\"path\":\"$log.dev\",\"type\":\"unix\"},$QEMU_HOSTILE}")
+    fi
+    "${QEMU_WRAP[@]}" "$program" "${QEMU_ACCEL[@]}" -M "$machine" -m "$mem" -smp "$smp" \
         "${media[@]}" -display none -serial "file:$log" -no-reboot "${fw_args[@]}" \
         -monitor "unix:$log.mon,server,nowait" -d guest_errors,cpu_reset \
-        "${QEMU_EXTRA[@]}" >"$log.qemu" 2>&1 &
+        "${QEMU_EXTRA[@]}" "${device[@]}" >"$log.qemu" 2>&1 &
     local qemu=$!
-    local waited=0 done=no
+    local waited=0 done=no sent=0 send
     while kill -0 "$qemu" 2>/dev/null && [ "$waited" -lt $((timeout * 10)) ]; do
         if clean_log "$log" | grep -qaE "$DONE_PATTERN"; then
             sleep 0.5 # let the rest of the report land
             done=yes
             break
+        fi
+        if [ "$sent" -lt "${#QEMU_SEND[@]}" ]; then
+            send="${QEMU_SEND[$sent]}"
+            if clean_log "$log" | grep -qaE -- "${send%%=>*}"; then
+                monitor_send "$log.mon" "${send#*=>}"
+                sent=$((sent + 1))
+            fi
         fi
         sleep 0.1
         waited=$((waited + 1))
@@ -130,12 +169,20 @@ run_qemu() {
     fi
     kill "$qemu" 2>/dev/null
     wait "$qemu" 2>/dev/null
+    if [ -n "$hostile" ]; then
+        kill "$hostile" 2>/dev/null
+        wait "$hostile" 2>/dev/null
+    fi
     # Firmware and Limine draw text with terminal escape codes, one character
     # at a time; store plain text so every check can grep it.
     clean_log "$log" >"$log.txt" && mv "$log.txt" "$log"
     # Keep QEMU's own complaints (bad option, unsupported feature) with the log.
     if [ -s "$log.qemu" ]; then
         { echo "--- qemu stderr ---"; cat "$log.qemu"; } >>"$log"
+    fi
+    if [ -n "$hostile" ]; then
+        { echo "--- hostile device ---"; cat "$log.device"; } >>"$log"
+        rm -f "$log.device" "$log.dev"
     fi
     if [ -n "${QEMU_MAX_RSS_MB:-}" ]; then
         if [ -z "$peak_kb" ]; then

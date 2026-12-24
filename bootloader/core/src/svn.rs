@@ -114,6 +114,26 @@ pub fn floor(min: u64, authority: Authority, highest_present: Option<u64>) -> Fl
     }
 }
 
+/// Whether configs on the ESP set the floor (`Rule::HighestPresent`): the
+/// loader then has to look at every one that can boot, not only its choice.
+pub fn counts_configs(authority: Authority) -> bool {
+    match authority {
+        Authority::TpmCounter { counter, base } => counter < base,
+        Authority::Variable(_) => false,
+        Authority::None(_) => true,
+    }
+}
+
+/// The floor a counter or variable holds, without the built-in minimum or
+/// the configs on the ESP; 0 with neither.
+pub fn stored(authority: Authority) -> u64 {
+    match authority {
+        Authority::TpmCounter { counter, base } => counter.saturating_sub(base),
+        Authority::Variable(v) => v,
+        Authority::None(_) => 0,
+    }
+}
+
 /// A config below the floor is refused before any file it names is read.
 pub fn admits(floor: Floor, config_svn: u64) -> bool {
     config_svn >= floor.value

@@ -83,6 +83,11 @@ scenario() {
         skipped=$((skipped + 1))
         return 0
     fi
+    if [ -n "$QEMU_HOSTILE" ] && [ ! -x build/qemu-10.2/qemu ]; then
+        echo "SKIP: $name (scripts/fetch-qemu.sh not run)"
+        skipped=$((skipped + 1))
+        return 0
+    fi
     QEMU_EXTRA=("$@")
     if [ "$accel" = tcg ] || [ "$KVM" = no ]; then
         QEMU_ACCEL=(-accel "tcg,thread=multi")
@@ -154,10 +159,14 @@ scenario() {
     QEMU_EXTRA=()
     QEMU_ACCEL=("${ACCEL[@]}")
     QEMU_WRAP=()
+    QEMU_SEND=()
 }
 
 has_uefi() { [ -n "$OVMF" ]; }
 
+# Bus mastering is off on every bridge and function, but for what a
+# scenario says is left on.
+DMA_ALL_OFF='^dma: .*; left on: 0 functions, 0 bridges above them, 0 exposed; 0 warnings$'
 # boot_ok <log> <expect>: the kernel test suite passed in full, and the ACPI
 # expectations hold (see the top of this file). Prints what is missing.
 boot_ok() {
@@ -168,6 +177,9 @@ boot_ok() {
         rest='^acpi: (XSDT|RSDT) rev .*; 0 warnings$'
     else
         rest="${expect#boot:}"
+    fi
+    if [[ "$rest" != *"microcode:"* ]]; then
+        rest="$rest && ^microcode: .*; 0 warnings\$"
     fi
     if [[ "$rest" != *"interrupts:"* ]]; then
         rest="$rest && ^interrupts: on; 0 warnings\$"
@@ -187,11 +199,18 @@ boot_ok() {
     if [[ "$rest" != *"pci:"* ]]; then
         rest="$rest && ^pci: (ecam, |legacy ports ).*; 0 warnings\$"
     fi
+    if [[ "$rest" != *"iommu: "* ]]; then
+        rest="$rest && ^iommu: none .*; 0 warnings\$"
+    fi
+    if [[ "$rest" != *"dma: "* ]]; then
+        rest="$rest && $DMA_ALL_OFF"
+    fi
     while :; do
         re="${rest%% && *}"
         if ! grep -qE -- "$re" "$log"; then
             echo "EXPECTED a line matching: $re"
-            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|time|timer|refine|watchdog|tscfake|pci|OPTIMAL-QUIRK)" "$log"
+            grep "^microcode" "$log"
+            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|iommudirt|time|timer|refine|watchdog|tscfake|pci|iommu|dma|OPTIMAL-QUIRK)" "$log"
             return 1
         fi
         [ "$re" = "$rest" ] && return 0
@@ -706,6 +725,167 @@ scenario "pci-topology" "$PCI_TOPO_EXPECT" "$ISO" bios q35 512M 2 30 kvm -- "${P
 has_uefi && scenario "pci-topology-uefi" "$PCI_TOPO_EXPECT" "$ISO" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
 # No MCFG (the pc machine): the legacy ports, with its 6 default functions.
 scenario "pci-pc-legacy-ports" "boot:^acpi: .*; 0 warnings\$ && ^pci: legacy ports \(no usable MCFG\), segment 0 buses 0-255; 6 functions, 0 bridges; 0 warnings\$" "$ISO" bios pc 512M 2 30 kvm
+# IOMMUs (step 1c4b): QEMU's Intel unit, plain and with every option the
+# kernel will have to handle (x2APIC interrupt destinations, scalable mode,
+# 48-bit tables, caching mode), and its AMD unit, each covering every
+# function and the I/O APIC, alone and on the PCI topology above. KVM must
+# leave the I/O APIC to QEMU (kernel-irqchip=split) for interrupt remapping,
+# and QEMU offers x2APIC destinations (eim) only under KVM.
+IOMMU_OK='0 reserved ranges, 0 scopes for absent devices; 0 warnings'
+UNITS_ON='^iommu: blocking DMA with 1 of 1 units; 0 devices reach memory reserved for them; 0 warnings$'
+# Then interrupts go through it: the 15 ISA lines' pins and nothing else.
+REMAPS='^iommu: remapping interrupts with 1 of 1 units; 15 I/O APIC pins let through; (8|32)-bit APIC IDs$'
+intel() { echo "boot:^acpi: .* DMAR .*; 0 warnings\$ && ^iommu 0: at 0xfed90000, segment 0, $1 functions; $2; firmware left translation off, interrupt remapping off, protected memory off\$ && ^iommu: vt-d, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$ && $REMAPS && ${3:-$UNITS_ON}"; }
+amd() { echo "boot:^acpi: .* IVRS .*; 0 warnings\$ && ^iommu 0: at 0xfed80000, segment 0, $1 functions; .*; firmware left it off\$ && ^iommu: amd-vi, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$ && $REMAPS && ${2:-$UNITS_ON} && ^dma: 0000:[0-9a-f:.]+ left on: it is an IOMMU\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings\$"; }
+dma_line() { echo "^iommu: 0000:[0-9a-f:.]+ $1\$"; }
+Q35_SPLIT=q35,kernel-irqchip=split
+VTD_PLAIN='version 1\.0, 39-bit addresses, 3 levels, legacy mode, interrupt remapping yes \(x2APIC no\), queued invalidation yes, coherent no, caching mode no'
+VTD_ALL='version [0-9.]+, 48-bit addresses, 3/4 levels, scalable mode, interrupt remapping yes \(x2APIC yes\), queued invalidation yes, coherent (yes|no), caching mode yes'
+scenario "iommu-intel" "$(intel 6 "$VTD_PLAIN")" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off
+scenario "iommu-intel-all" "$(intel 6 "$VTD_ALL")" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=on,x-scalable-mode=on,aw-bits=48,caching-mode=on
+scenario "iommu-intel-topology" "$(intel 18 "$VTD_PLAIN")" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${PCI_TOPO[@]}"
+has_uefi && scenario "iommu-intel-uefi" "$(intel 6 "$VTD_PLAIN")" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off
+scenario "iommu-amd" "$(amd 6)" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on
+scenario "iommu-amd-topology" "$(amd 18)" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${PCI_TOPO[@]}"
+has_uefi && scenario "iommu-amd-uefi" "$(amd 6)" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on
+# A device that really does DMA (QEMU's edu, driven by a kernel test): its
+# write arrives with no IOMMU, and with one it reaches two pages it was
+# given and is blocked from the rest, on Intel (legacy and scalable mode)
+# and AMD, and behind a bridge whose ID its requests carry. A second one,
+# given nothing, reaches nothing. Then a display controller,
+# which may only read the framebuffer in RAM, beside a USB controller with
+# nothing reserved for it.
+EDU=(-device edu,dma_mask=0xffffffffffffffff,addr=8 -device edu,dma_mask=0xffffffffffffffff,addr=9)
+EDU_ON="$(dma_line 'reads and writes 0x[0-9a-f]+000-0x[0-9a-f]+fff only') && $(dma_line 'reads 0x[0-9a-f]+000-0x[0-9a-f]+fff only') && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; 0 warnings\$"
+# QEMU 8.2's AMD unit blocks without recording it, so only Intel's is read.
+EDU_BLOCKED=' && ^iommu 0: blocked [0-9a-f:.]+: .* 0x[0-9a-f]+000'
+EDU_PASS=' && ^KTEST PASS .*iommu_blocks_a_real_devices_dma$ && ^KTEST PASS .*iommu_blocks_a_real_devices_forged_interrupts$ && ^KTEST PASS .*iommu_lets_a_listed_hpets_messages_through$ && ^KTEST PASS .*dma_driver_moves_data_through_its_buffers$ && ^KTEST PASS .*dma_driver_reaches_nothing_it_gave_back$ && ^KTEST PASS .*dma_driver_addresses_fit_the_device$'
+VTD_SCALABLE='version [0-9.]+, 48-bit addresses, 3/4 levels, scalable mode, .*, caching mode yes'
+scenario "dma-attack-no-iommu" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 30 kvm -- "${EDU[@]}"
+scenario "dma-attack-intel" "$(intel 8 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"
+has_uefi && scenario "dma-attack-intel-uefi" "$(intel 8 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"
+scenario "dma-attack-intel-scalable" "$(intel 8 "$VTD_SCALABLE" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off,x-scalable-mode=on,aw-bits=48,caching-mode=on "${EDU[@]}"
+scenario "dma-attack-intel-behind-bridge" "$(intel 9 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2
+scenario "dma-attack-amd" "$(amd 8 "$EDU_ON")$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
+has_uefi && scenario "dma-attack-amd-uefi" "$(amd 8 "$EDU_ON")$EDU_PASS" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
+# QEMU 8.2's AMD unit takes a device behind a bridge for 00:00.0, so what
+# is given to one can't be shown there, only that nothing gets through.
+scenario "dma-attack-amd-behind-bridge" "$(amd 10 "$EDU_ON")$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on -device edu,dma_mask=0xffffffffffffffff,addr=8 -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2
+# The test DMA driver: a device behind a hotplug-capable root port with no
+# IOMMU, and two behind one bridge to conventional PCI, which share an ID
+# and so a domain.
+scenario "dma-driver-root-port" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 40 kvm -- -device pcie-root-port,id=rp,chassis=9,slot=9 -device edu,dma_mask=0xffffffffffffffff,bus=rp
+# Hotplug ports with no IOMMU (kernel/src/dma/ports.rs): a device that was
+# there at boot works, is pulled out and put back, and one is put in an empty
+# port; both ports end up closed. QEMU hands slots to the kernel only with
+# its ACPI hotplug off.
+EDU_DEVICE=edu,dma_mask=0xffffffffffffffff
+QEMU_SEND=('^hotplug: now pull$=>device_del e' "^hotplug: now put back\$=>device_add $EDU_DEVICE,id=e,bus=rp"
+    "^hotplug: now fill\$=>device_add $EDU_DEVICE,id=f,bus=rq" '^hotplug: now empty it$=>device_del f')
+scenario "dma-hotplug-swap" "boot:^iommu: none .*; 0 warnings\$ && ^dma: 2 hotplug ports without an IOMMU, 0 closed; && ^dma: port 0000:00:03\.0 closed: its slot changed since boot; && ^dma: port 0000:00:04\.0 closed: its slot changed since boot; && ^hotplug: passed\$" build/optimal-ktest-hotplug.iso bios q35 512M 2 40 kvm -- -global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-root-port,id=rq,chassis=8,slot=8 -device "$EDU_DEVICE,id=e,bus=rp"
+QEMU_SEND=()
+# Where the firmware's AML names an external port, every hotplug port counts
+# as one: a device there at boot is refused too, and one below a port with no
+# hotplug isn't.
+scenario "dma-hotplug-external" "boot:^iommu: none .*; 0 warnings\$ && ^dma: port 0000:00:03\.0 closed: it may lead out of the case; no DMA && ^dma: 1 hotplug ports without an IOMMU, 1 closed;$EDU_PASS && ^KTEST PASS .*dma_closed_ports_stay_closed\$" "$ISO" bios q35 512M 2 40 kvm -- -acpitable "file=$AQ/ssdt-external.bin" -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-root-port,id=rq,chassis=8,slot=8,hotplug=off -device "$EDU_DEVICE,bus=rp" -device "$EDU_DEVICE,bus=rq"
+BRIDGED=(-device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2 -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=3)
+scenario "dma-driver-intel-one-bridge" "$(intel 10 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off "${BRIDGED[@]}"
+# Devices that can reach each other without passing the unit share a domain
+# (optimal_pci::acs): below a switch whose root port has no ACS, and the
+# functions of one device. Devices below two root ports each have their own.
+# (QEMU's switch ports have no ACS; with it: the crate's tests.)
+SPLIT_SWITCH=(-device x3130-upstream,id=up,bus=rp
+    -device xio3130-downstream,id=dn1,bus=up,chassis=2,slot=1
+    -device xio3130-downstream,id=dn2,bus=up,chassis=3,slot=2
+    -device edu,dma_mask=0xffffffffffffffff,bus=dn1 -device edu,dma_mask=0xffffffffffffffff,bus=dn2)
+CHIPSET='0000:00:1f\.0 0000:00:1f\.2 0000:00:1f\.3'
+# acs <functions> <ports with ACS, of all> <groups> <the devices' group>
+acs() { echo "$(intel "$1" "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS && ^pci: not kept apart: $CHIPSET\$ && ^pci: access control on $2 root and switch ports; $3 groups not kept apart; 0 warnings\$${4:+ && ^pci: not kept apart: $4\$} && ^KTEST PASS .*pci_access_control_stays_on\$"; }
+scenario "acs-switch-off" "$(acs 12 '0 of 3' 2 '0000:00:03\.0 0000:01:00\.0 0000:02:00\.0 0000:02:01\.0 0000:03:00\.0 0000:04:00\.0')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9,disable-acs=on "${SPLIT_SWITCH[@]}"
+scenario "acs-switch" "$(acs 12 '1 of 3' 2 '0000:02:00\.0 0000:02:01\.0 0000:03:00\.0 0000:04:00\.0')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 "${SPLIT_SWITCH[@]}"
+scenario "acs-functions" "$(acs 9 '1 of 1' 2 '0000:01:00\.0 0000:01:00\.1')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device edu,dma_mask=0xffffffffffffffff,bus=rp,addr=0.0,multifunction=on -device edu,dma_mask=0xffffffffffffffff,bus=rp,addr=0.1
+scenario "acs-ports" "$(acs 10 '1 of 2' 1)" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-root-port,id=rq,chassis=8,slot=8,disable-acs=on -device edu,dma_mask=0xffffffffffffffff,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=rq
+# A device that causes faults as fast as it can (kernel/src/iommu/storm.rs):
+# stopped at the 101st, no longer recorded, and the unit not listened to
+# while it floods, in both Intel modes and on AMD.
+STORM="^iommu 0: 00:08\\.0 caused [0-9]+ faults, more than 100 in a second; blocked and not recorded since [0-9]+ ms; stopped 0000:00:08\\.0\$ && ^iommu 0: more than 1000 faults in a second; looking every millisecond\$ && ^iommu 0: under 1000 faults in a second again\$ && ^faultstorm: passed\$"
+STORM_EDU=(-device "$EDU_DEVICE,addr=8")
+scenario "iommu-storm-intel" "$(intel 7 "$VTD_PLAIN" "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off "${STORM_EDU[@]}"
+scenario "iommu-storm-intel-scalable" "$(intel 7 "$VTD_SCALABLE" "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off,x-scalable-mode=on,aw-bits=48,caching-mode=on "${STORM_EDU[@]}"
+scenario "iommu-storm-amd" "$(amd 7 "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device amd-iommu,intremap=on "${STORM_EDU[@]}"
+# A device that does DMA wherever it likes (scripts/hostile-device.py, on
+# QEMU 10.2; kernel/src/iommu/hostile.rs): with no IOMMU, all it tries goes
+# through. With one, nothing outside its buffers does, on the root bus and
+# behind a root port, nor a message that is not its own, and it is stopped
+# when it does not give up. QEMU 10.2's AMD unit applies its tables to
+# nothing without dma-remap=on. It takes a device behind a port for 00:00.0,
+# so there that device is given no buffers.
+HOSTILE=build/optimal-ktest-hostile.iso
+HOSTILE_UNIT="$REMAPS && ^iommu: blocking DMA with 1 of 1 units; 0 devices reach memory reserved for them; 0 warnings\$ && ^hostile: passed\$ && ^iommu 0: [0-9a-f:.]+ caused [0-9]+ faults, more than 100 in a second"
+HOSTILE_AMD="$HOSTILE_UNIT && ^dma: 0000:[0-9a-f:.]+ left on: it is an IOMMU\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings\$"
+PORT=(-device pcie-root-port,id=rp,chassis=9,slot=9)
+VTD_VFIO=intel-iommu,intremap=on,eim=off,caching-mode=on
+QEMU_HOSTILE='"addr":"8"'
+scenario "hostile-no-iommu" "boot:^iommu: none .*; 0 warnings\$ && ^hostile: with no IOMMU, all of it went through\$" "$HOSTILE" bios q35 512M 2 40 kvm
+scenario "hostile-intel" "boot:$HOSTILE_UNIT; .* stopped 0000:00:08\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO"
+scenario "hostile-intel-scalable" "boot:$HOSTILE_UNIT; .* stopped 0000:00:08\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO,x-scalable-mode=on,aw-bits=48"
+scenario "hostile-amd" "boot:$HOSTILE_AMD && ^iommu 0: .*; stopped 0000:00:08\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device amd-iommu,intremap=on,dma-remap=on
+QEMU_HOSTILE='"bus":"rp"'
+scenario "hostile-intel-root-port" "boot:$HOSTILE_UNIT; .* stopped 0000:01:00\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO" "${PORT[@]}"
+scenario "hostile-amd-root-port" "boot:$HOSTILE_AMD" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device amd-iommu,intremap=on,dma-remap=on "${PORT[@]}"
+QEMU_HOSTILE=""
+# Units that firmware left on (iommudirt=, kernel/src/iommu/dirt.rs): the
+# device writes RAM through the firmware's tables, and after the kernel took
+# the unit over, which stays on throughout, it can't write the same page
+# again. In both Intel modes, the plain one also where the kernel would
+# pick the other; on AMD with a whole device table to rewrite, with one for
+# bus 0 only, with one in memory the kernel had already taken as free, and
+# with a feature on that the kernel does not know. One Intel unit has
+# interrupt remapping on too, with a table that blocks everything.
+left_on() { echo "boot:^iommudirt: applied: $1; edu wrote .* && $REMAPS && ^iommu 0: at 0x[0-9a-f]+, segment 0, 8 functions; .*firmware left ($2) && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; ${3:-0} warnings\$$EDU_PASS"; }
+AMD_SELF=' && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings$'
+LEFT=build/optimal-ktest-iommudirt
+scenario "iommu-left-on-legacy" "$(left_on legacy 'translation on')$EDU_BLOCKED" "$LEFT-legacy.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"
+scenario "iommu-left-on-legacy-of-both" "$(left_on legacy 'translation on')$EDU_BLOCKED" "$LEFT-legacy.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off,x-scalable-mode=on,aw-bits=48,caching-mode=on "${EDU[@]}"
+scenario "iommu-left-on-scalable" "$(left_on scalable 'translation on')$EDU_BLOCKED" "$LEFT-scalable.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off,x-scalable-mode=on,aw-bits=48,caching-mode=on "${EDU[@]}"
+scenario "iommu-left-on-remap" "$(left_on remap 'translation on, interrupt remapping on')$EDU_BLOCKED" "$LEFT-remap.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"
+scenario "iommu-left-on-amd" "$(left_on table 'it on')$AMD_SELF" "$LEFT-table.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
+scenario "iommu-left-on-amd-small" "$(left_on small 'it on')$AMD_SELF" "$LEFT-small.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
+scenario "iommu-left-on-amd-lost" "$(left_on lost 'it on' 1)$AMD_SELF && ^iommu: warning: firmware left the unit at 0xfed80000 on, and its device table can't be kept" "$LEFT-lost.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
+scenario "iommu-left-on-amd-parts" "$(left_on parts 'it on' 1)$AMD_SELF && ^iommu: warning: firmware left the unit at 0xfed80000 on, and its device table can't be kept \(the unit uses features the kernel does not know" "$LEFT-parts.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
+# Timer events from the HPET through the unit: the firmware's table names no
+# ID for the HPET, so its messages (hpet.msi=on) are not used, and it raises
+# them on an I/O APIC pin, whose entry the kernel has to change for that. And
+# units that can't remap interrupts, which the boot log has to say.
+NO_FSB="^iommu: warning: interrupt not remapped: the firmware's table names no unit for HPET 0$"
+HPET_PIN='^timer: .*hpet comparator [0-9]+ on GSI [0-9]+ .*events hpet one-shot;'
+scenario "iommu-intel-hpet" "$(intel 6 "$VTD_PLAIN") && $HPET_PIN && $NO_FSB" build/optimal-ktest-notimer-lapic.iso bios "$Q35_SPLIT" 512M 2 30 kvm -- -global hpet.msi=on -device intel-iommu,intremap=on,eim=off
+scenario "iommu-amd-hpet" "$(amd 6) && $HPET_PIN && $NO_FSB" build/optimal-ktest-notimer-lapic.iso bios "$Q35_SPLIT" 512M 2 30 kvm -- -global hpet.msi=on -device amd-iommu,intremap=on
+scenario "iommu-intel-no-remapping" "boot:$UNITS_ON && ^iommu: interrupts not remapped \(no unit can\), so any device can raise any interrupt\$" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=off
+has_uefi && scenario "iommu-intel-display-uefi" "boot:$(dma_line 'reads 0x[0-9a-f]+-0x[0-9a-f]+ only') && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; 0 warnings\$ && ^dma: .*; left on: 2 functions, 0 bridges above them, 0 exposed; framebuffer in RAM; 0 warnings\$" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off -vga none -device ramfb -device virtio-gpu-pci,addr=4 -device usb-ehci,id=ehci,addr=5 -device usb-kbd,bus=ehci.0
+
+# Bus mastering off at boot (step 1c4b2). USB controllers firmware left
+# running stay on: an EHCI and a UHCI one on the root bus and an xHCI one
+# behind a root port and a conventional bridge, which stay on with it and
+# leave the network card beside it exposed. SeaBIOS leaves only what it
+# used on; OVMF leaves everything on, the bridges too. Then an emulated
+# framebuffer in RAM (ramfb): with it a display controller stays on, and
+# without one nothing does. The kernel tests read every command register
+# back.
+USB_KEPT=(-device usb-ehci,id=ehci,addr=3 -device usb-kbd,bus=ehci.0 -device piix3-usb-uhci,addr=4
+    -device pcie-root-port,id=rp,chassis=9,slot=9,addr=5 -device pcie-pci-bridge,id=pb,bus=rp
+    -device qemu-xhci,id=xhci,bus=pb,addr=1 -device usb-kbd,bus=xhci.0 -device e1000,bus=pb,addr=2)
+USB_LINE='left on: a USB controller firmware left running$'
+USB_KEPT_EXPECT="boot:^dma: 0000:00:03.0 $USB_LINE && ^dma: 0000:00:04.0 $USB_LINE && ^dma: 0000:02:01.0 $USB_LINE && ^dma: bridges above those left on: 0000:00:05.0 0000:01:00.0\$ && ^dma: exposed below them .*: 0000:02:02.0\$ && ^dma: bus mastering off on 0 bridges, then 7 functions \([0-9]+ were on\); left on: 3 functions, 2 bridges above them, 1 exposed; 0 warnings\$"
+scenario "dma-usb-kept" "$USB_KEPT_EXPECT" "$ISO" bios q35 512M 2 30 kvm -- "${USB_KEPT[@]}"
+has_uefi && scenario "dma-usb-kept-uefi" "$USB_KEPT_EXPECT" "$ISO" uefi q35 512M 2 30 kvm -- "${USB_KEPT[@]}"
+# Through the legacy ports (the pc machine has no MCFG).
+scenario "dma-usb-kept-pc" "boot:^acpi: .*; 0 warnings\$ && ^dma: 0000:00:05.0 $USB_LINE && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings\$" "$ISO" bios pc 512M 2 30 kvm -- -device usb-ehci,id=ehci,addr=5 -device usb-kbd,bus=ehci.0
+# OVMF leaves the 7 bridges of the PCI topology above on.
+has_uefi && scenario "dma-bridges-off-uefi" "boot:^dma: bus mastering off on 7 bridges, then 11 functions \(18 were on\); left on: 0 functions, 0 bridges above them, 0 exposed; 0 warnings\$" "$ISO" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
+has_uefi && scenario "dma-framebuffer-in-ram-uefi" "boot:^dma: .*; left on: 0 functions, 0 bridges above them, 0 exposed; framebuffer in RAM; 0 warnings\$" "$ISO" uefi q35 512M 2 30 kvm -- -vga none -device ramfb
+has_uefi && scenario "dma-display-kept-uefi" "boot:^dma: 0000:00:04.0 left on: a display controller, and it reads the screen from RAM\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; framebuffer in RAM; 0 warnings\$" "$ISO" uefi q35 512M 2 30 kvm -- -vga none -device ramfb -device virtio-gpu-pci,addr=4
+
 # MCFG quirks from the firmware-quirk injector (step 1c4a2), on the same
 # topology. With the MCFG taken out of both root tables, q35 must fall back
 # to the legacy ports and still find all 18 functions (the scan reads only
@@ -719,6 +899,47 @@ if has_uefi && [ -f "$QUIRK_EFI" ]; then
     scenario "pci-mcfg-missing" "boot:$(quirk_lines acpi-mcfg-missing) && ^acpi: XSDT rev 2, [0-9]+ tables \[FACP APIC HPET WAET( BGRT)? DSDT\]; .*; 0 warnings\$ && ^pci: legacy ports \(no usable MCFG\), segment 0 buses 0-255; 18 functions, 7 bridges; 0 warnings\$ && ^pci 0000:81:00.0 1af4:1041 " "$QDIR/pci-mcfg-missing.img" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
     quirk_img pci-mcfg-split acpi-mcfg-split
     scenario "pci-mcfg-split" "boot:$(quirk_lines acpi-mcfg-split) && ^OPTIMAL-QUIRK: detail: MCFG at 0x[0-9a-f]+ replaced by 0x[0-9a-f]+: segment 0 buses 128-255 and 0-127, segment 1 buses 0-255, all at 0x[0-9a-f]+\$ && ^acpi: XSDT rev 2, [0-9]+ tables \[FACP APIC HPET MCFG WAET( BGRT)? DSDT\]; .*; 1 warnings\$ && ^acpi: warning: MCFG: 1 entries unusable \(zero or misaligned base, bad bus range, or overlapping\)\$ && ^pci: ecam, segment 0 buses 128-255 at 0x[0-9a-f]+ \+ 0-127 at 0x[0-9a-f]+; 18 functions, 7 bridges; 0 warnings\$ && ^pci 0000:81:00.0 1af4:1041 " "$QDIR/pci-mcfg-split.img" uefi q35 512M 2 30 kvm -- "${PCI_TOPO[@]}"
+fi
+
+# ---------------------------------------------------------------------------
+# CPU microcode (kernel/src/microcode.rs), with made-up updates from
+# scripts/microcode-test-blob.py. With the hypervisor bit hidden the kernel
+# treats the virtual CPU as a real one: it picks the update for it and
+# writes the load MSR, which QEMU and KVM ignore, so it must notice that the
+# revision did not change and carry on. (The success path runs on a model
+# CPU in the kernel's own tests.)
+UC_ISO=build/optimal-ktest-microcode.iso
+UC_INTEL=Haswell,family=6,model=60,stepping=3,-hypervisor
+UC_AMD=EPYC-Rome,-hypervisor
+uc_not_taken() { echo "^microcode: warning: update $1 was not loaded: the CPU did not take it\$"; }
+scenario "microcode-guest" "boot:^microcode: the host's \(running under a hypervisor\); 0 warnings\$" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu max
+scenario "microcode-intel-not-taken" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x21 \(update failed\); 1 warnings\$ && $(uc_not_taken 0x28)" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2100000000"
+scenario "microcode-intel-current" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x28 \(nothing newer\); 0 warnings\$" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2800000000"
+scenario "microcode-intel-no-update" "boot:^microcode: Intel 000306c4 platform 0x01, revision 0x1 \(no update for this CPU\); 0 warnings\$" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu "Haswell,family=6,model=60,stepping=4,-hypervisor,ucode-rev=0x100000000"
+scenario "microcode-no-module" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x21 \(no module\); 0 warnings\$" "$ISO" bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2100000000"
+# AMD: the newest patch needs a later base than this CPU runs, so the one
+# before it is tried, from an aligned copy (a container leaves it at an odd
+# offset).
+UC_HELD='^microcode: warning: update 0x8301090 needs microcode 0x8301080 or later from the firmware first; '
+scenario "microcode-amd-not-taken" "boot:^microcode: AMD 00830f10, revision 0x8301034 \(update failed\); 2 warnings\$ && $UC_HELD && $(uc_not_taken 0x830107c)" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu "$UC_AMD,ucode-rev=0x8301034"
+scenario "microcode-amd-held-back" "boot:^microcode: AMD 00830f10, revision 0x830107c \(newer update held back\); 1 warnings\$ && $UC_HELD" "$UC_ISO" bios q35 512M 2 40 tcg -- -cpu "$UC_AMD,ucode-rev=0x830107c"
+has_uefi && scenario "microcode-amd-uefi" "boot:^microcode: AMD 00830f10, revision 0x8301090 \(nothing newer\); 0 warnings\$" "$UC_ISO" uefi q35 512M 2 40 tcg -- -cpu "$UC_AMD,ucode-rev=0x8301090"
+# A blob cut short inside AMD's part: the Intel updates before it still count.
+scenario "microcode-cut-short" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x28 \(nothing newer\); 1 warnings\$ && ^microcode: warning: the module makes no sense from offset 0x[0-9a-f]+ on; only the 4 updates before it are used\$" build/optimal-ktest-microcode-cut.iso bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2800000000"
+scenario "microcode-two-modules" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x21 \(no module\); 1 warnings\$ && ^microcode: warning: more than one microcode module; no microcode loaded\$" build/optimal-ktest-microcode-twice.iso bios q35 512M 2 40 tcg -- -cpu "$UC_INTEL,ucode-rev=0x2100000000"
+# The vendors' real files, as shipped: Intel's last update for a Nehalem
+# desktop, and AMD's for an EPYC Rome, are found among all of them and tried.
+# (Not a Haswell: its real update is for platform bits 1, 4 and 5, and QEMU
+# is always bit 0.)
+UC_REAL=build/optimal-ktest-microcode-vendor.iso
+UC_NEHALEM="Nehalem,vendor=GenuineIntel,family=6,model=30,stepping=5,-hypervisor"
+scenario "microcode-vendor-intel" "boot:^microcode: Intel 000106e5 platform 0x01, revision 0x7 \(update failed\); 1 warnings\$ && $(uc_not_taken 0xa)" "$UC_REAL" bios q35 512M 2 40 tcg -- -cpu "$UC_NEHALEM,ucode-rev=0x700000000"
+scenario "microcode-vendor-amd" "boot:^microcode: AMD 00830f10, revision 0x8301034 \(update failed\); 1 warnings\$ && $(uc_not_taken 0x830107c)" "$UC_REAL" bios q35 128M 1 40 tcg -- -cpu "$UC_AMD,ucode-rev=0x8301034"
+has_uefi && scenario "microcode-vendor-current-uefi" "boot:^microcode: Intel 000106e5 platform 0x01, revision 0xa \(nothing newer\); 0 warnings\$" "$UC_REAL" uefi q35 128M 2 40 tcg -- -cpu "$UC_NEHALEM,ucode-rev=0xa00000000"
+# The same under KVM, whose MSR handling is its own.
+if [ "$KVM" = yes ]; then
+    scenario "microcode-intel-not-taken-kvm" "boot:^microcode: Intel 000306c3 platform 0x01, revision 0x21 \(update failed\); 1 warnings\$ && $(uc_not_taken 0x28)" "$UC_ISO" bios q35 512M 2 30 kvm -- -cpu "host,-invtsc,-tsc-deadline,vendor=GenuineIntel,family=6,model=60,stepping=3,-hypervisor,ucode-rev=0x2100000000"
+    scenario "microcode-amd-not-taken-kvm" "boot:^microcode: AMD 00830f10, revision 0x8301034 \(update failed\); 2 warnings\$ && $UC_HELD && $(uc_not_taken 0x830107c)" "$UC_ISO" bios q35 512M 2 30 kvm -- -cpu "host,-invtsc,-tsc-deadline,vendor=AuthenticAMD,family=23,model=49,stepping=0,-hypervisor,ucode-rev=0x8301034"
 fi
 
 # ---------------------------------------------------------------------------

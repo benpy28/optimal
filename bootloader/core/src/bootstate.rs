@@ -35,6 +35,8 @@
 //! Every reserved byte must be zero and every field in range, or the record
 //! is invalid: a later format gets a new magic.
 
+use crate::protocol as lp;
+
 pub const LEN: usize = 256;
 pub const MAGIC: &[u8; 8] = b"OPTBST01";
 /// Boot attempts a slot gets before the loader gives up on it.
@@ -250,6 +252,12 @@ pub enum Why {
     /// The version counter is at its maximum, so no newer state can be
     /// written: handled as a failed write.
     VersionExhausted,
+    /// The first choice was below the floor set by a newer image
+    /// (`redirect`), which booted instead.
+    Newer,
+    /// The first choice could not boot: its config or files are damaged, or
+    /// it is below the floor.
+    Unusable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,6 +333,115 @@ pub fn on_write_failed(s: &State) -> Target {
     Target::Recovery
 }
 
+/// Whether this boot could boot `slot`, so whether its config counts
+/// towards the floor when there is no TPM counter or floor variable
+/// (`svn::floor`). A slot that is bad or out of tries does not count: a
+/// security update that hangs must not lock out the slot it falls back to.
+/// Neither does a slot on trial when the state cannot be written, since its
+/// try could not be counted. The state is no weaker than the rest of that
+/// rule: whoever can forge it can also delete the newer config.
+pub fn countable(s: &State, slot: Slot, can_write: bool) -> bool {
+    let i = slot.index();
+    s.usable(slot) && (s.good[i] || can_write)
+}
+
+/// Booting `to` in place of this boot's first choice. `old` is the state
+/// whose tries to go on from and `stored_version` the version now in the
+/// variables. For a first choice that a newer image overrules, `old` is the
+/// state read at the start of the boot, so the first choice gets its try
+/// back; for one that could not boot it is the state now stored, so the try
+/// stays used and a damaged slot on trial runs out of them. Returns the
+/// state to boot from and what to write first: `to` uses a try if it is on
+/// trial. None if `to` cannot boot.
+pub fn redirect(old: &State, stored_version: u64, to: Slot) -> Option<(State, Option<State>)> {
+    let from = State {
+        version: stored_version,
+        active: to,
+        hibernate: None,
+        ..*old
+    };
+    let d = decide(&from);
+    (d.target == Target::Slot(to) && matches!(d.why, Why::Good | Why::Trial))
+        .then_some((from, d.write))
+}
+
+/// The state to write when the person picked a safe-mode entry, whose boots
+/// leave the tries alone: `written` with the try `slot` just used given
+/// back. None if there is nothing to give back (no try was used, or the
+/// version is at its maximum).
+pub fn give_back(written: &State, slot: Slot) -> Option<State> {
+    let i = slot.index();
+    if written.good[i] || written.tries[i] >= MAX_TRIES {
+        return None;
+    }
+    let mut s = *written;
+    s.version = s.version.checked_add(1)?;
+    s.tries[i] += 1;
+    Some(s)
+}
+
+/// The state to write once a "commit SVN n" request is settled: `stored`
+/// without it. None if the version is at its maximum.
+pub fn clear_request(stored: &State) -> Option<State> {
+    Some(State {
+        version: stored.version.checked_add(1)?,
+        commit_svn: 0,
+        ..*stored
+    })
+}
+
+/// Whether an earlier boot seems to have failed, so the menu offers safe
+/// mode: this one is a fallback, or `slot` is on trial and has already used
+/// a try in `before`, the state before this boot's own try.
+pub fn after_failure(before: &State, slot: Slot, why: Option<Why>) -> bool {
+    let i = slot.index();
+    matches!(why, Some(Why::Fallback | Why::Unusable))
+        || !before.good[i] && before.tries[i] < MAX_TRIES
+}
+
+/// What the kernel is told about this boot (`protocol::BootSlot`): the
+/// target, why (None: the state write failed), the state now in the
+/// variables (`written`, or `old` when nothing was written) and, for
+/// recovery, which copy booted (0 = recovery-1, 1 = recovery-2).
+pub fn booted(
+    old: &State,
+    target: Target,
+    why: Option<Why>,
+    written: Option<State>,
+    recovery_copy: usize,
+) -> lp::BootSlot {
+    let now = written.unwrap_or(*old);
+    let reason = match why {
+        None => lp::BOOT_REASON_WRITE_FAILED,
+        Some(Why::Good) => lp::BOOT_REASON_GOOD,
+        Some(Why::Trial) => lp::BOOT_REASON_TRIAL,
+        Some(Why::Fallback) => lp::BOOT_REASON_FALLBACK,
+        Some(Why::Resume) => lp::BOOT_REASON_RESUME,
+        Some(Why::BothFailed) => lp::BOOT_REASON_BOTH_FAILED,
+        Some(Why::VersionExhausted) => lp::BOOT_REASON_VERSION_EXHAUSTED,
+        Some(Why::Newer) => lp::BOOT_REASON_NEWER,
+        Some(Why::Unusable) => lp::BOOT_REASON_UNUSABLE,
+    };
+    let (slot, tries_left) = match target {
+        Target::Slot(s) => (
+            match s {
+                Slot::A => lp::BOOT_SLOT_A,
+                Slot::B => lp::BOOT_SLOT_B,
+            },
+            now.tries[s.index()] as u64,
+        ),
+        Target::Recovery if recovery_copy == 0 => (lp::BOOT_SLOT_RECOVERY_1, 0),
+        Target::Recovery => (lp::BOOT_SLOT_RECOVERY_2, 0),
+    };
+    lp::BootSlot {
+        slot,
+        reason,
+        state_version: now.version,
+        tries_left,
+        ..lp::BootSlot::NONE
+    }
+}
+
 /// CRC-32C (Castagnoli, reflected polynomial 0x82F63B78), bitwise.
 pub fn crc32c(data: &[u8]) -> u32 {
     let mut crc = !0u32;
@@ -353,6 +470,25 @@ mod tests {
             bad,
             ..State::initial()
         }
+    }
+
+    #[test]
+    fn clear_request_hand_worked() {
+        let mut s = State::initial();
+        (s.version, s.commit_svn, s.tries, s.good) = (9, 3, [2, 1], [true, false]);
+        let c = clear_request(&s).unwrap();
+        assert_eq!((c.version, c.commit_svn), (10, 0));
+        // Nothing else changes.
+        assert_eq!(
+            State {
+                version: 9,
+                commit_svn: 3,
+                ..c
+            },
+            s
+        );
+        s.version = u64::MAX;
+        assert_eq!(clear_request(&s), None);
     }
 
     #[test]
@@ -720,6 +856,205 @@ mod tests {
             };
             let (got, _) = current(Some(&old.encode()), second);
             assert!(got == old || got == new, "{got:?}");
+        });
+    }
+
+    /// What the kernel is told, worked by hand from the Slot line each
+    /// boot prints (slots-case.sh checks the same pairs on real boots).
+    #[test]
+    fn booted_hand_worked() {
+        let bs = |slot, reason, state_version, tries_left| lp::BootSlot {
+            slot,
+            reason,
+            state_version,
+            tries_left,
+            ..lp::BootSlot::NONE
+        };
+        // B on trial, A good, version 4: one try used, version 5 written.
+        let old = st(Slot::B, [3, 3], [true, false], [false, false]);
+        let d = decide(&State { version: 4, ..old });
+        assert_eq!(d.why, Why::Trial);
+        let b = booted(
+            &State { version: 4, ..old },
+            d.target,
+            Some(d.why),
+            d.write,
+            0,
+        );
+        assert_eq!(b, bs(lp::BOOT_SLOT_B, lp::BOOT_REASON_TRIAL, 5, 2));
+        // The same with the write refused: A, the old version and A's tries.
+        let t = on_write_failed(&State { version: 4, ..old });
+        let b = booted(&State { version: 4, ..old }, t, None, None, 0);
+        assert_eq!(b, bs(lp::BOOT_SLOT_A, lp::BOOT_REASON_WRITE_FAILED, 4, 3));
+        // A good: nothing written, version 7 stays.
+        let good = st(Slot::A, [3, 3], [true, false], [false, false]);
+        let d = decide(&good);
+        let b = booted(&good, d.target, Some(d.why), d.write, 0);
+        assert_eq!(b, bs(lp::BOOT_SLOT_A, lp::BOOT_REASON_GOOD, 7, 3));
+        // Both bad: recovery, the copy picked by the loader, no tries.
+        let both = st(Slot::A, [3, 3], [true, true], [true, true]);
+        let d = decide(&both);
+        assert_eq!(d.target, Target::Recovery);
+        let r1 = booted(&both, d.target, Some(d.why), d.write, 0);
+        let r2 = booted(&both, d.target, Some(d.why), d.write, 1);
+        assert_eq!(
+            r1,
+            bs(lp::BOOT_SLOT_RECOVERY_1, lp::BOOT_REASON_BOTH_FAILED, 7, 0)
+        );
+        assert_eq!(
+            r2,
+            bs(lp::BOOT_SLOT_RECOVERY_2, lp::BOOT_REASON_BOTH_FAILED, 7, 0)
+        );
+        // B out of tries, A good: back on A, version 8, A's tries.
+        let out = st(Slot::B, [3, 0], [true, false], [false, false]);
+        let d = decide(&out);
+        assert_eq!(d.why, Why::Fallback);
+        let b = booted(&out, d.target, Some(d.why), d.write, 0);
+        assert_eq!(b, bs(lp::BOOT_SLOT_A, lp::BOOT_REASON_FALLBACK, 8, 3));
+    }
+
+    #[test]
+    fn redirect_hand_worked() {
+        // A good, B staged and on trial at version 4, nothing written yet:
+        // B uses one of its 3 tries, version 5.
+        let old = State {
+            version: 4,
+            ..st(Slot::A, [3, 3], [true, false], [false, false])
+        };
+        assert!(countable(&old, Slot::B, true));
+        assert!(!countable(&old, Slot::B, false));
+        assert!(countable(&old, Slot::A, false));
+        let (from, write) = redirect(&old, 4, Slot::B).unwrap();
+        let w = write.unwrap();
+        assert_eq!((w.version, w.active, w.tries), (5, Slot::B, [3, 2]));
+        let b = booted(&from, Target::Slot(Slot::B), Some(Why::Newer), write, 0);
+        assert_eq!(
+            (b.slot, b.reason, b.state_version, b.tries_left),
+            (lp::BOOT_SLOT_B, lp::BOOT_REASON_NEWER, 5, 2)
+        );
+        // Both on trial, and A's try already written as version 5: version 6
+        // gives A its try back and takes one from B.
+        let both = State {
+            good: [false, false],
+            ..old
+        };
+        let w = redirect(&both, 5, Slot::B).unwrap().1.unwrap();
+        assert_eq!((w.version, w.tries), (6, [3, 2]));
+        // A pending hibernation image of the refused slot is given up.
+        let hib = State {
+            hibernate: Some(Slot::A),
+            ..old
+        };
+        let w = redirect(&hib, 4, Slot::B).unwrap().1.unwrap();
+        assert_eq!((w.active, w.hibernate), (Slot::B, None));
+        // A good target needs no write.
+        let good = State {
+            good: [true, true],
+            ..old
+        };
+        assert_eq!(redirect(&good, 4, Slot::B).unwrap().1, None);
+        // Bad, out of tries, or no version left: B cannot boot.
+        let bad = State {
+            bad: [false, true],
+            ..old
+        };
+        let spent = State {
+            tries: [3, 0],
+            ..old
+        };
+        for s in [bad, spent] {
+            assert!(!countable(&s, Slot::B, true));
+            assert_eq!(redirect(&s, 4, Slot::B), None);
+        }
+        assert_eq!(redirect(&old, u64::MAX, Slot::B), None);
+    }
+
+    /// A safe-mode boot of a slot on trial leaves everything but the version
+    /// as it was before the boot.
+    #[test]
+    fn give_back_undoes_the_try() {
+        // B on its second try: 2 left, 1 after this boot, 2 again.
+        let s = st(Slot::B, [3, 2], [true, false], [false, false]);
+        let w = decide(&s).write.unwrap();
+        assert_eq!((w.version, w.tries), (8, [3, 1]));
+        let back = give_back(&w, Slot::B).unwrap();
+        assert_eq!((back.version, back.tries), (9, [3, 2]));
+        assert!(after_failure(&s, Slot::B, Some(Why::Trial)));
+        // The first try of an update is no failure; a fallback is one.
+        let first = st(Slot::B, [3, 3], [true, false], [false, false]);
+        assert!(!after_failure(&first, Slot::B, Some(Why::Trial)));
+        assert!(!after_failure(&first, Slot::A, Some(Why::Good)));
+        assert!(after_failure(&first, Slot::A, Some(Why::Fallback)));
+
+        fuzzkit::run("bootstate-give-back", 0x5afe, |r| {
+            let s = random_state(r);
+            let d = decide(&s);
+            let (Target::Slot(slot), Some(w)) = (d.target, d.write) else {
+                return;
+            };
+            let Some(back) = give_back(&w, slot) else {
+                assert!(s.good[slot.index()] || w.version == u64::MAX);
+                return;
+            };
+            assert_eq!(back.version, w.version + 1);
+            let same = State {
+                version: s.version,
+                active: s.active,
+                ..back
+            };
+            assert_eq!(same, s);
+            assert_eq!(back.active, slot);
+        });
+    }
+
+    /// `redirect` agrees with `countable`, never touches the flags, and
+    /// takes at most one try, only from the slot it boots.
+    #[test]
+    fn redirect_matches_countable() {
+        fuzzkit::run("bootstate-redirect", 0x4ed1, |r| {
+            let s = random_state(r);
+            let to = if r.below(2) == 0 { Slot::A } else { Slot::B };
+            let stored = s.version.saturating_add(r.below(2));
+            let got = redirect(&s, stored, to);
+            let can = countable(&s, to, stored != u64::MAX);
+            if stored != u64::MAX {
+                assert_eq!(got.is_some(), can, "{s:?}");
+            }
+            let Some((from, write)) = got else { return };
+            let now = write.unwrap_or(from);
+            let (i, o) = (to.index(), to.other().index());
+            assert_eq!((now.good, now.bad), (s.good, s.bad));
+            assert_eq!((now.active, now.hibernate), (to, None));
+            assert_eq!(now.tries[o], s.tries[o]);
+            assert_eq!(now.tries[i] + (!s.good[i]) as u8, s.tries[i]);
+            assert_eq!(write.is_some(), !s.good[i]);
+            assert!(write.is_none_or(|w| w.version == stored + 1));
+        });
+    }
+
+    /// Every decision gives a response the conformance kernel accepts:
+    /// slot and reason in range, NONE never used, recovery with 0 tries.
+    #[test]
+    fn booted_always_in_range() {
+        fuzzkit::run("bootstate-booted", 0xb007, |r| {
+            let s = random_state(r);
+            let d = decide(&s);
+            let copy = r.below(2) as usize;
+            for b in [
+                booted(&s, d.target, Some(d.why), d.write, copy),
+                booted(&s, on_write_failed(&s), None, None, copy),
+            ] {
+                assert!(
+                    (lp::BOOT_SLOT_A..=lp::BOOT_SLOT_RECOVERY_2).contains(&b.slot),
+                    "{b:?}"
+                );
+                assert!(
+                    (lp::BOOT_REASON_GOOD..=lp::BOOT_REASON_WRITE_FAILED).contains(&b.reason),
+                    "{b:?}"
+                );
+                assert!(b.slot <= lp::BOOT_SLOT_B || b.tries_left == 0, "{b:?}");
+                assert!(b.tries_left <= 3 && b.state_version >= s.version, "{b:?}");
+            }
         });
     }
 }

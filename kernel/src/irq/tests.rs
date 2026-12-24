@@ -315,7 +315,13 @@ ktest!(ioapic_tables_as_planned, {
             {
                 want.masked = false;
             }
-            assert_eq!(got.entry, want, "I/O APIC {i} pin {pin}");
+            let (want_lo, want_hi) = super::encode_pin(i, pin as u8, want);
+            let status = ioapic::Redirection::decode(!0, 0).entry.encode().0;
+            assert_eq!(
+                (lo & status, hi),
+                (want_lo, want_hi),
+                "I/O APIC {i} pin {pin}"
+            );
             assert!(!got.remote_irr, "I/O APIC {i} pin {pin} awaits an EOI");
         }
     }

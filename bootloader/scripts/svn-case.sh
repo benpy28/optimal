@@ -303,7 +303,7 @@ if [[ " $cases " == *" mutants "* ]]; then
       "under-base-trusted#$S#s/if counter >= base =>/if true =>/#tpm-under-base"
       "record-lowers-floor#$B#s/tpmnv::authority\(true, counter, base, !srk_rec\.is_empty\(\)\)/if srk_rec.is_empty() { tpmnv::authority(true, counter, base, false) } else { svn::Authority::None(svn::NoAuthority::TpmCleared) }/#tpm-root-srk"
       "record-ignored#$T#s/let gone = if recorded \{/let gone = if false {/#tpm-cleared"
-      "variable-not-read#$B#s/floorvar::authority\(read, !srk_rec\.is_empty\(\)\)/svn::Authority::None(svn::NoAuthority::NotSetUp)/#var-below"
+      "variable-not-read#$B#s/floorvar::authority\(read, recorded\)/svn::Authority::None(svn::NoAuthority::NotSetUp)/#var-below"
       "variable-attributes-ignored#$V#s/if attrs == ATTRS =>/if true =>/#var-runtime"
       "variable-crc-ignored#$V#s/if crc32c\(&b\[\.\.16\]\) != /if false \&\& crc32c(\&b[..16]) != /#var-damaged"
       "variable-read-with-tpm#$B#s/let authority = match &tpm \{/let authority = match \&None::<Tpm> {/#var-with-tpm"

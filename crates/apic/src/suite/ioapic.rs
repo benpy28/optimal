@@ -148,8 +148,39 @@ fn entry(
     Redirection::decode(low, u32::from(dest) << 24).entry
 }
 
+/// Pin entry on vector 31h, level, active low, masked, for table entry 5:
+/// index in bits 63:49 is 5 << 17 = A0000h of the high dword, the format bit
+/// 48 is 10000h; low is 31h | 2000h | 8000h | 10000h.
+#[test]
+fn remapped_hand_worked() {
+    let e = Redirection {
+        vector: 0x31,
+        delivery: Delivery::Nmi,
+        logical: true,
+        active_low: true,
+        level: true,
+        masked: true,
+        destination: 0xAB,
+    };
+    assert_eq!(e.encode_remapped(5), Some((0x1_A031, 0xB_0000)));
+    assert_eq!(e.encode_remapped(0x7FFF), Some((0x1_A031, 0xFFFF_0000)));
+    assert_eq!(e.encode_remapped(0x8000), None);
+}
+
 proptest! {
     #![proptest_config(super::config(5000))]
+
+    /// The low dword of a fixed, physical entry is the same in both
+    /// formats, so masking a pin or changing its trigger does not depend on
+    /// the format.
+    #[test]
+    fn remapped_low_dword_is_the_same(vector: u8, active_low: bool, level: bool, masked: bool, destination: u8, index in 0u16..1 << 15) {
+        let e = Redirection { vector, delivery: Delivery::Fixed, logical: false, active_low, level, masked, destination };
+        let (low, high) = e.encode_remapped(index).unwrap();
+        prop_assert_eq!(low, e.encode().0);
+        prop_assert_eq!((high >> 17, high & 0x1_FFFF), (u32::from(index), 0x1_0000));
+    }
+
 
     #[test]
     fn redirection_decode_keeps_defined_bits(low: u32, high: u32) {

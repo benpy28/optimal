@@ -24,6 +24,15 @@ fn recurse(depth: u64) -> u64 {
 /// A pointer the relocations fill in, so it lives in the RELRO region.
 static RELRO_POINTER: &u64 = &0x5eed;
 
+/// Crashes while the kernel still runs on the bootloader's page tables,
+/// before it has a heap or its log is on the screen.
+pub fn run_early(name: &str) {
+    if name == "early_panic" {
+        println!("OPTIMAL: crashtest {name}");
+        panic!("deliberate early panic from crashtest");
+    }
+}
+
 pub fn run(name: &str) {
     println!("OPTIMAL: crashtest {name}");
     // SAFETY (all arms): each one deliberately executes a faulting
@@ -117,6 +126,14 @@ pub fn run(name: &str) {
                 let p = crate::mm::frames::phys_to_virt(f) as *mut u8;
                 p.write_volatile(0xc3);
                 asm!("call {}", in(reg) p, clobber_abi("C"));
+            }
+            "long_report" => {
+                // More lines than any screen has rows; the first must stay.
+                crate::console::crash();
+                for n in 1..=200 {
+                    println!("report line {n}");
+                }
+                panic!("deliberate panic at the end of a long report");
             }
             other => println!("OPTIMAL: unknown crashtest {other}"),
         }

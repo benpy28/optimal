@@ -17,7 +17,7 @@ use optimal_time::hpet::Route;
 
 use super::{
     ARMED, CHUNK_CAP, STALE, arm_at, cancel, events_now, fires, force_events, get, hpet,
-    hpet_retries, hpet_route, release_unused, set_hook, stale_dropped,
+    hpet_retries, hpet_route, release_unused, set_hook, stale_dropped, stale_own,
 };
 use crate::arch::cpu;
 use crate::clock;
@@ -757,21 +757,44 @@ ktest!(a_stale_timer_interrupt_never_reaches_the_new_mode, {
     // At most one tick from a 1 ms period stopped at once (a loaded host
     // can hold the vCPU that long).
     assert!(super::periodic_ticks() - t0 <= 1);
-    let on = cpu::interrupts_disable();
-    assert!(on);
-    super::LATCH_AT_PERIODIC.store(true, Ordering::SeqCst);
-    assert!(super::start_periodic(1_000_000).is_err());
-    assert!(STALE.load(Ordering::SeqCst));
-    cpu::interrupts_enable();
-    // Taken within a few instructions of sti (QEMU's TCG checks for
-    // interrupts between translated blocks, not after each instruction).
-    let mut spins = 0;
-    while STALE.load(Ordering::SeqCst) && spins < 100_000 {
-        core::hint::spin_loop();
-        spins += 1;
+    // The refusal arms the one-shot again. If that runs out before
+    // interrupts are on (the clock's or the watchdog's deadline was due, by
+    // chance or, the second time, made so), the two interrupts arrive as
+    // one, which is then the new arming's own.
+    for due in [false, true] {
+        let on = cpu::interrupts_disable();
+        assert!(on);
+        if due {
+            arm_at(clock::now_ns());
+        }
+        super::LATCH_AT_PERIODIC.store(true, Ordering::SeqCst);
+        let (d, o) = (stale_dropped(), stale_own());
+        assert!(super::start_periodic(1_000_000).is_err());
+        assert!(STALE.load(Ordering::SeqCst));
+        if due {
+            let end = clock::now_ns() + 2_000_000;
+            while clock::now_ns() < end {
+                core::hint::spin_loop();
+            }
+        }
+        cpu::interrupts_enable();
+        // Taken within a few instructions of sti (QEMU's TCG checks for
+        // interrupts between translated blocks, not after each instruction).
+        let mut spins = 0;
+        while STALE.load(Ordering::SeqCst) && spins < 100_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        assert!(!STALE.load(Ordering::SeqCst));
+        let (dropped, own) = (stale_dropped() - d, stale_own() - o);
+        assert_eq!(dropped + own, 1, "due {due}: {dropped} dropped, {own} own");
+        // By the LAPIC timer it must be one with the deadline's.
+        let lapic = matches!(
+            super::events_now(),
+            Some(Events::TscDeadline | Events::LapicOneShot)
+        );
+        assert!(!due || own == u64::from(lapic), "{own} own");
     }
-    assert!(!STALE.load(Ordering::SeqCst));
-    assert_eq!(stale_dropped(), d0 + 2);
     crate::println!("ktest: start_periodic took the stale interrupt first");
 });
 

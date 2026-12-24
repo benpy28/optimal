@@ -50,6 +50,17 @@ fn fixed_edge_hand_worked() {
     );
 }
 
+/// Entry 5 is 5 << 5 = A0h, with the format bit (10h); entry 8001h has its
+/// top bit in bit 2 and 1 << 5 = 20h; the last one has every index bit.
+#[test]
+fn remappable_hand_worked() {
+    let at = |index| (remappable(index).address, remappable(index).data);
+    assert_eq!(at(0), (0xFEE0_0010, 0));
+    assert_eq!(at(5), (0xFEE0_00B0, 0));
+    assert_eq!(at(0x8001), (0xFEE0_0034, 0));
+    assert_eq!(at(0xFFFF), (0xFEEF_FFF4, 0));
+}
+
 /// The field constants match the figure.
 #[test]
 fn field_constants() {
@@ -64,6 +75,14 @@ fn field_constants() {
 
 proptest! {
     #![proptest_config(super::config(4096))]
+
+    /// The index comes back out of its two fields, and nothing else is set.
+    #[test]
+    fn remappable_decodes(index: u16) {
+        let m = remappable(index);
+        prop_assert_eq!((m.address >> 5 & 0x7FFF) | (m.address >> 2 & 1) << 15, u32::from(index));
+        prop_assert_eq!((m.address >> 20, m.address >> 4 & 1, m.address & 0b1011, m.data), (0xFEE, 1, 0, 0));
+    }
 
     /// Every accepted message decodes back, field by field, to what was
     /// asked: physical, no hint, fixed, edge, deasserted level bit, and

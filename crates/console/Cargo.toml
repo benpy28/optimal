@@ -1,0 +1,12 @@
+[package]
+name = "optimal-console"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "The Optimal kernel's text screen: a font drawn for it, pixel formats, the boot log's scrolling text and the crash report's page, all over a write-only framebuffer. Pure, safe Rust with no hardware access, tested on the host."
+
+[dependencies]
+
+[dev-dependencies]
+# Property-based testing (MIT OR Apache-2.0).
+proptest = { version = "1", default-features = false, features = ["std"] }
