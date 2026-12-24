@@ -27,6 +27,7 @@ mod io;
 mod op_undo_tests;
 mod ptr;
 mod rangeset;
+mod readahead;
 mod recover;
 pub mod sim;
 mod snapshot;

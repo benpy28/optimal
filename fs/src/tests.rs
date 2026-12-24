@@ -265,6 +265,7 @@ fn tree_shrinks_after_mass_delete() {
         io,
         space: crate::space::Space::format(4096, 6).unwrap(),
         cache: NodeCache::new(64),
+        ahead: crate::readahead::ReadAhead::new(64),
         latest_snap_gen: 0,
         dead_pending: vec![],
         log: Vec::new(),

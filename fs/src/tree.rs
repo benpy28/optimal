@@ -19,8 +19,9 @@ use crate::codec::{Reader, Writer};
 use crate::crypto::BlockKind;
 use crate::device::{BLOCK_SIZE, BlockDevice};
 use crate::error::{Error, Result};
-use crate::io::{Block, Io, zero_block};
+use crate::io::{Block, CopyMode, Io, zero_block};
 use crate::ptr::{BlockPtr, PTR_LEN};
+use crate::readahead::{ReadAhead, range_around};
 use crate::space::Space;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
@@ -252,6 +253,9 @@ impl NodeCache {
             _ => None,
         }
     }
+    fn contains(&self, p: &BlockPtr) -> bool {
+        self.map.get(&p.addr).is_some_and(|(q, _)| q == p)
+    }
     /// Birth generations of every cached node (tests).
     #[cfg(test)]
     pub(crate) fn births(&self) -> Vec<u64> {
@@ -290,6 +294,8 @@ pub struct Store<D> {
     pub io: Io<D>,
     pub space: Space,
     pub cache: NodeCache,
+    /// Sealed blocks read around the nodes that were needed.
+    pub ahead: ReadAhead,
     /// Generation of the newest snapshot; blocks born at or before it are
     /// still referenced by that snapshot when the live tree drops them.
     pub latest_snap_gen: u64,
@@ -347,10 +353,111 @@ impl<D: BlockDevice> Store<D> {
         if let Some(n) = self.cache.get(p) {
             return Ok(n);
         }
+        if self.io.copy_mode == CopyMode::Either
+            && let Some(b) = self.ahead.take(p)
+            && let Some(n) = self.open_ahead(tree, p, b)
+        {
+            self.io.stats.nodes_ahead_used += 1;
+            return Ok(n);
+        }
         let b = self.space.read_meta(&mut self.io, BlockKind::Node, p)?;
         let n = Arc::new(Node::decode(&b[..], tree, p)?);
         self.cache.put(*p, n.clone());
         Ok(n)
+    }
+
+    /// [`read_node`](Self::read_node) of the clean child `kids[i]`; if it
+    /// has to come from the device, its neighbours are read with it (see
+    /// `readahead.rs`).
+    fn read_kid(&mut self, tree: TreeId, kids: &[(Key, Child)], i: usize) -> Result<Arc<Node>> {
+        let Child::Clean(p) = &kids[i].1 else {
+            unreachable!("read_kid of a dirty child");
+        };
+        if let Some(n) = self.cache.get(p) {
+            return Ok(n);
+        }
+        // Recovery and fsck read both copies of every block on purpose.
+        if self.io.copy_mode == CopyMode::Either
+            && !self.ahead.contains(p)
+            && let Some(b) = self.read_around(kids, i, p)?
+            && let Some(n) = self.open_ahead(tree, p, b)
+        {
+            return Ok(n);
+        }
+        self.read_node(tree, p)
+    }
+
+    /// Reads the node at `p` (child `i` of `kids`) and the siblings close
+    /// to it in one request, keeps the siblings for later and returns `p`'s
+    /// sealed bytes. `None`: it has no siblings worth reading, or the read
+    /// failed.
+    fn read_around(
+        &mut self,
+        kids: &[(Key, Child)],
+        i: usize,
+        p: &BlockPtr,
+    ) -> Result<Option<Block>> {
+        // Inside one chunk, logical neighbours are physical neighbours. (The
+        // window and the chunk size are both powers of two.)
+        let window = self.ahead.window().min(self.space.chunks.chunk_blocks());
+        if window == 1 {
+            return Ok(None);
+        }
+        let (p0, _) = self.space.chunks.resolve(&mut self.io, p.addr)?;
+        // Copy 0 of the block at `a`, which is in `p`'s span.
+        let phys = |a: u64| p0 + a - p.addr;
+        let base = p.addr - p.addr % window;
+        let near: Vec<BlockPtr> = kids
+            .iter()
+            .enumerate()
+            .filter_map(|(j, (_, c))| match c {
+                Child::Clean(q) if j != i && q.addr >= base && q.addr - base < window => Some(*q),
+                _ => None,
+            })
+            .filter(|q| !self.cache.contains(q) && !self.ahead.contains(q))
+            // Queued by a commit in progress: not on the device yet.
+            .filter(|q| !self.io.is_queued(phys(q.addr)))
+            .collect();
+        if near.is_empty() || self.io.is_queued(p0) {
+            return Ok(None);
+        }
+        let (lo, hi) = range_around(p.addr, window, near.iter().map(|q| q.addr));
+        let Some(buf) = self.io.read_range(phys(lo), hi - lo) else {
+            self.ahead.failed();
+            return Ok(None);
+        };
+        let block = |a: u64| {
+            let o = (a - lo) as usize * BLOCK_SIZE;
+            let mut b = zero_block();
+            b.copy_from_slice(&buf[o..o + BLOCK_SIZE]);
+            b
+        };
+        self.io.stats.nodes_ahead += near.len() as u64;
+        self.ahead.gaps(hi - lo - 1 - near.len() as u64);
+        for q in &near {
+            self.ahead.put(*q, block(q.addr));
+        }
+        Ok(Some(block(p.addr)))
+    }
+
+    /// Verifies and decodes copy 0's bytes `b`, read ahead for node `p`.
+    /// `None` if they are not good: the ordinary read then tries both
+    /// copies, reports the damage and records the repair.
+    fn open_ahead(&mut self, tree: TreeId, p: &BlockPtr, mut b: Block) -> Option<Arc<Node>> {
+        self.io
+            .sealer
+            .open(
+                BlockKind::Node,
+                p.addr,
+                p.birth,
+                &p.nonce,
+                &p.mac,
+                &mut b[..],
+            )
+            .ok()?;
+        let n = Arc::new(Node::decode(&b[..], tree, p).ok()?);
+        self.cache.put(*p, n.clone());
+        Some(n)
     }
 
     /// Drops a reference from `tree` to `[addr, addr+len)` born at `birth`.
@@ -411,6 +518,20 @@ fn make_dirty<'a, D: BlockDevice>(
         Child::Dirty(n) => Ok(Arc::make_mut(n)),
         Child::Clean(_) => unreachable!(),
     }
+}
+
+/// Brings child `i` into the node cache with its neighbours read around it,
+/// just before [`make_dirty`] needs it.
+fn warm_kid<D: BlockDevice>(
+    kids: &[(Key, Child)],
+    i: usize,
+    s: &mut Store<D>,
+    tree: TreeId,
+) -> Result<()> {
+    if matches!(kids[i].1, Child::Clean(_)) {
+        s.read_kid(tree, kids, i)?;
+    }
+    Ok(())
 }
 
 fn dirty_mut(c: &mut Child) -> &mut Node {
@@ -474,7 +595,7 @@ impl Tree {
         f: &mut dyn FnMut(Key, &[u8]) -> Result<bool>,
     ) -> Result<()> {
         if let Some(root) = &self.root {
-            scan_rec(root, s, self.id, start, end, f)?;
+            scan_rec(At::Root(root), s, self.id, start, end, f)?;
         }
         Ok(())
     }
@@ -488,7 +609,7 @@ impl Tree {
     ) -> Result<Option<(Key, Vec<u8>)>> {
         match &self.root {
             None => Ok(None),
-            Some(root) => last_rec(root, s, self.id, start, end),
+            Some(root) => last_rec(At::Root(root), s, self.id, start, end),
         }
     }
 
@@ -604,30 +725,45 @@ impl Tree {
     }
 }
 
+/// A node to visit: the root, or child `.1` of a node with children `.0`.
+#[derive(Clone, Copy)]
+enum At<'a> {
+    Root(&'a Child),
+    Kid(&'a [(Key, Child)], usize),
+}
+
 fn with_node<D: BlockDevice, R>(
-    c: &Child,
+    at: At<'_>,
     s: &mut Store<D>,
     tree: TreeId,
     f: impl FnOnce(&Node, &mut Store<D>) -> Result<R>,
 ) -> Result<R> {
-    match c {
-        Child::Dirty(n) => f(n, s),
-        Child::Clean(p) => {
+    let c = match at {
+        At::Root(c) => c,
+        At::Kid(kids, i) => &kids[i].1,
+    };
+    match (c, at) {
+        (Child::Dirty(n), _) => f(n, s),
+        (Child::Clean(p), At::Root(_)) => {
             let n = s.read_node(tree, p)?;
+            f(&n, s)
+        }
+        (Child::Clean(_), At::Kid(kids, i)) => {
+            let n = s.read_kid(tree, kids, i)?;
             f(&n, s)
         }
     }
 }
 
 fn scan_rec<D: BlockDevice>(
-    c: &Child,
+    at: At<'_>,
     s: &mut Store<D>,
     tree: TreeId,
     start: &Key,
     end: &Key,
     f: &mut dyn FnMut(Key, &[u8]) -> Result<bool>,
 ) -> Result<bool> {
-    with_node(c, s, tree, |node, s| {
+    with_node(at, s, tree, |node, s| {
         if node.level == 0 {
             let i0 = node.items.partition_point(|(k, _)| k < start);
             for (k, v) in &node.items[i0..] {
@@ -641,11 +777,11 @@ fn scan_rec<D: BlockDevice>(
             Ok(true)
         } else {
             let i0 = node.child_index(start);
-            for (i, (k, child)) in node.kids.iter().enumerate().skip(i0) {
+            for (i, (k, _)) in node.kids.iter().enumerate().skip(i0) {
                 if i > i0 && k >= end {
                     return Ok(false);
                 }
-                if !scan_rec(child, s, tree, start, end, f)? {
+                if !scan_rec(At::Kid(&node.kids, i), s, tree, start, end, f)? {
                     return Ok(false);
                 }
             }
@@ -655,13 +791,13 @@ fn scan_rec<D: BlockDevice>(
 }
 
 fn last_rec<D: BlockDevice>(
-    c: &Child,
+    at: At<'_>,
     s: &mut Store<D>,
     tree: TreeId,
     start: &Key,
     end: &Key,
 ) -> Result<Option<(Key, Vec<u8>)>> {
-    with_node(c, s, tree, |node, s| {
+    with_node(at, s, tree, |node, s| {
         if node.level == 0 {
             let i = node.items.partition_point(|(k, _)| k < end);
             if i > 0 && node.items[i - 1].0 >= *start {
@@ -673,7 +809,7 @@ fn last_rec<D: BlockDevice>(
             let mut i = node.kids.partition_point(|(k, _)| k < end);
             while i > 0 {
                 i -= 1;
-                if let Some(r) = last_rec(&node.kids[i].1, s, tree, start, end)? {
+                if let Some(r) = last_rec(At::Kid(&node.kids, i), s, tree, start, end)? {
                     return Ok(Some(r));
                 }
                 if node.kids[i].0 <= *start {
@@ -699,6 +835,7 @@ fn insert_rec<D: BlockDevice>(
         return Ok(());
     }
     let i = route_insert(&mut node.kids, &key);
+    warm_kid(&node.kids, i, s, tree)?;
     insert_rec(&mut node.kids[i].1, s, tree, key, val)?;
     let child = dirty_mut(&mut node.kids[i].1);
     if child.size() > NODE_CAP {
@@ -727,6 +864,7 @@ fn remove_rec<D: BlockDevice>(
         return Ok(());
     }
     let i = node.child_index(key);
+    warm_kid(&node.kids, i, s, tree)?;
     remove_rec(&mut node.kids[i].1, s, tree, key)?;
     let child = dirty_mut(&mut node.kids[i].1);
     if child.is_empty() {
