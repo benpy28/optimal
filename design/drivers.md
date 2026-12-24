@@ -376,6 +376,52 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   (devices behind one such bridge are one group anyway); on AMD-Vi
   each device table entry has its own interrupt remapping table, so an MSI
   is looked up only in its sender's table.
+- **Interrupt remapping, as built (1c4b3).** It is turned on before the
+  timer is set up, so at that moment no pin or message is in use except
+  NMIs the firmware wired to an I/O APIC pin, which are masked while it
+  happens. (Turning it on later would need every live source moved to the
+  new format while it fires.)
+  On Intel each unit has one table of 4096 entries. The first ones belong
+  to the I/O APIC pins the unit handles, one per pin for good; a device's
+  message gets a free one when it is claimed. The table starts out empty,
+  which blocks everything. Then: mask the pins, load the table (SIRTP),
+  empty the interrupt entry cache, turn compatibility-format interrupts
+  off, turn remapping on, read back that IRES is set and CFIS clear, and
+  put the pins back. Changing an entry clears its present bit and
+  invalidates it first, and invalidates again after it is filled in, which
+  units with caching mode need. Destinations are 32 bits wide (EIME) only
+  where the kernel runs the local APIC in x2APIC mode and the unit has EIM.
+  On AMD each source that may interrupt has a table of 256 entries, one
+  per vector, and an entry keeps the vector it is looked up by. So messages
+  and I/O APIC entries stay as they are, and an EOI, which finds its pin by
+  the vector, still does. Only the 32-bit entry format with 8-bit APIC IDs
+  is used; a CPU with a higher ID is refused as a target. NMIs, which no
+  table entry can carry, pass only for an I/O APIC that has an NMI pin.
+  All other requester IDs have IntCtl=00b.
+  If the firmware's table leaves out an I/O APIC the kernel uses, its
+  messages would be blocked along with the keyboard, so nothing is
+  remapped, on any unit, and the boot log says that any device can then
+  raise any interrupt; the same line appears if the units have no
+  remapping. Such a machine is D2 (below). If it leaves out an HPET, only
+  the HPET's own messages are refused, and it uses an I/O APIC pin instead.
+  Not confirmed: the layout of Intel's entries, table address register and
+  invalidation descriptor, and of a remapped I/O APIC entry, and the number
+  of AMD's INVALIDATE_INTERRUPT_TABLE command, couldn't be read in the
+  specifications when the code was written; they were written from
+  knowledge of them, and work in QEMU. The AMD entry fields were read in
+  the older edition of the specification, 34434 rev 1.20.
+  What QEMU 8.2 can't show: its Intel unit lets compatibility-format
+  messages through even when it reports them blocked; its AMD unit turns
+  every level-triggered interrupt it remaps into an edge, whatever RqEoi
+  says, so there the kernel's own clearing of Remote IRR does the EOI's
+  work; neither unit's ACPI table names the HPET, so an HPET message
+  through a unit is untested; and no test there has shown that a missing
+  invalidation would be noticed. A boot on a real Intel and a real AMD machine has to
+  confirm all of these.
+  The 1c test: edu, the test device, raises an interrupt it was given,
+  then forges others by writing to the message address: a vector or entry
+  that is free, an I/O APIC pin's, another device's, and its own after it
+  was given back. Only the one it was given arrives.
 - **Multi-word entries.** VT-d context entries are 128 bits (legacy) or 256
   bits (scalable), PASID entries 512 bits and AMD-Vi device table entries
   256 bits, and the IOMMU doesn't read

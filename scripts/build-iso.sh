@@ -60,7 +60,7 @@ make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest.iso"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-irqdirt.iso" "irqdirt=pic,ioapic,lapic"
 # The test suite with an IOMMU that the "firmware" left on, with DMA getting
 # through it (kernel/src/iommu/dirt.rs).
-for word in legacy scalable table small lost parts; do
+for word in legacy scalable remap table small lost parts; do
     make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-iommudirt-$word.iso" "iommudirt=$word"
 done
 # The TSC taken as invariant (so it is the clock under TCG), and with a
