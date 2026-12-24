@@ -326,7 +326,44 @@ fn segment_with_a_bus_gap() {
     );
     // 11 buses x 32 device IDs and 1 on bus 9 (below a root port); for each bridge class, header type, bus
     // numbers, status, the pointer register, the capability, then the
-    // PCI Express capability and Device Control 2 again to read them; and
+    // PCI Express capability and Device Control 2 again to read them, and the
+    // first extended capability; and
     // class, header type and status for the endpoint.
-    assert_eq!(g.0.reads, 11 * 32 + 1 + 2 * 8 + 3);
+    assert_eq!(g.0.reads, 11 * 32 + 1 + 2 * 9 + 3);
+}
+
+#[test]
+fn leads_to_hand_worked() {
+    let mut m = Model::new();
+    m.bridge(bdf(2, 0, 0), Kind::Conventional, 3, 5, false);
+    // Left at 0, and leading back to its own bus and above.
+    m.bridge(bdf(6, 0, 0), Kind::Conventional, 0, 0, false);
+    m.bridge(bdf(7, 0, 0), Kind::Conventional, 7, 9, false);
+    m.endpoint(bdf(8, 0, 0), 1, 1, 0, false);
+    let s = scan(&mut m);
+    let below = |n: usize| {
+        (0..=255)
+            .filter(|&b| s.functions[n].leads_to(b))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(below(0), [3, 4, 5]);
+    assert_eq!((below(1), below(2), below(3)), (vec![], vec![], vec![]));
+}
+
+#[test]
+fn intel_integrated_graphics() {
+    let mut m = Model::new();
+    m.endpoint(bdf(0, 1, 0), 0x1234, 0x1111, 0x0300_0000, false);
+    m.endpoint(bdf(0, 2, 0), 0x8086, 0x46A6, 0x0300_0000, false);
+    m.endpoint(bdf(0, 3, 0), 0x8086, 0x10D3, 0x0200_0000, false);
+    // A discrete Intel card, behind a port.
+    m.endpoint(bdf(3, 0, 0), 0x8086, 0x56A0, 0x0300_0000, false);
+    let s = scan(&mut m);
+    let on: Vec<Bdf> = s
+        .functions
+        .iter()
+        .filter(|f| f.scans_out_of_ram())
+        .map(|f| f.bdf)
+        .collect();
+    assert_eq!(on, [bdf(0, 2, 0)]);
 }

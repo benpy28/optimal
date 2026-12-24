@@ -176,6 +176,25 @@ impl Redirection {
         }
     }
 
+    /// The entry in the remappable format (Intel VT-d specification 4.1,
+    /// chapter 5), for an I/O APIC whose interrupts go through a
+    /// remapping table: (low dword, high dword). Table entry `index` then
+    /// decides the vector, delivery and destination. The vector is still
+    /// here, because an EOI finds the pin by it; the trigger mode has to
+    /// match the table entry's. `None` for an index past 15 bits: the 16th
+    /// is in the low dword, which has to be the same for every pin state.
+    pub fn encode_remapped(self, index: u16) -> Option<(u32, u32)> {
+        // Delivery mode and logical (bits 11:8) are 0 here.
+        let low = Redirection {
+            delivery: Delivery::Fixed,
+            logical: false,
+            ..self
+        }
+        .encode()
+        .0;
+        (index < 1 << 15).then_some((low, u32::from(index) << 17 | 1 << 16))
+    }
+
     /// The register writes that install this entry on `pin` without ever
     /// leaving a half-written entry unmasked: low with the mask bit set,
     /// then high, then low as wanted. None if `pin` is past `MAX_PINS`.

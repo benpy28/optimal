@@ -16,9 +16,13 @@ mod boot;
 mod bootinfo;
 mod clock;
 mod crashtest;
+mod dma;
+mod drift;
+mod iommu;
 mod irq;
 #[cfg(feature = "ktest")]
 mod ktest;
+mod microcode;
 mod mm;
 mod pci;
 mod serial;
@@ -95,6 +99,9 @@ extern "C" fn kmain_on_own_tables() -> ! {
         l.direct_map,
         l.boot_stack_top
     );
+    // Before anything is decided from the CPU's features or its microcode
+    // revision (the timer's erratum check, and later the mitigations).
+    microcode::report(&microcode::init(info));
     acpi::report(acpi::init(info));
     #[cfg(feature = "ktest")]
     if let Some(words) = boot::arg(info.cmdline(), "irqdirt") {
@@ -104,8 +111,20 @@ extern "C" fn kmain_on_own_tables() -> ! {
     let t = time::init(info);
     time::report(t);
     clock::init(t);
+    let found = pci::init(info);
+    pci::report(found);
+    pci::acs::report(found, pci::acs::init(found));
+    iommu::report(iommu::init(info));
+    let quiet = dma::init(info);
+    dma::report(quiet);
+    iommu::report_blocking(iommu::block(info, quiet));
+    iommu::poll_faults();
+    dma::ports::init(found);
+    iommu::storm::init();
+    // After the IOMMUs: until interrupts go through them no pin or message
+    // is in use, so none has to be moved while it is. The HPET's message
+    // also depends on what they do.
     timer::report(timer::init(t));
-    pci::report(pci::init(info));
     // With a faked CPUID claim the clock runs wrong until the refinement
     // replaces it, so the tests start after it (crate::time::fake).
     #[cfg(feature = "ktest")]
@@ -127,9 +146,24 @@ extern "C" fn kmain_on_own_tables() -> ! {
     }
 
     #[cfg(feature = "ktest")]
+    if boot::arg(cmdline, "hotplug").is_some() {
+        dma::swap::run();
+    }
+    #[cfg(feature = "ktest")]
+    if boot::arg(cmdline, "faultstorm").is_some() {
+        iommu::edu::storm();
+    }
+    #[cfg(feature = "ktest")]
+    if boot::arg(cmdline, "hostile").is_some() {
+        iommu::hostile::run();
+    }
+    #[cfg(feature = "ktest")]
     ktest::run_all();
 
     crate::println!("{BOOT_OK}");
+    if let Some(seconds) = boot::arg(cmdline, "drift") {
+        drift::run(seconds);
+    }
     idle();
 }
 
@@ -142,6 +176,8 @@ fn idle() -> ! {
         arch::cpu::halt_forever();
     }
     loop {
+        iommu::poll_faults();
+        dma::ports::poll();
         // Checked with interrupts off, then enabled and halted in one
         // step, so news that arrives in between still wakes us.
         arch::cpu::interrupts_disable();
@@ -152,6 +188,10 @@ fn idle() -> ! {
                 time::refine::report();
             }
             time::watchdog::report();
+            continue;
+        }
+        if !iommu::storm::rest() {
+            arch::cpu::interrupts_enable();
             continue;
         }
         arch::cpu::enable_and_halt();

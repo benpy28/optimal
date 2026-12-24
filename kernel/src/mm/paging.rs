@@ -25,6 +25,8 @@
 //!   510       never mapped
 //!   511       kernel image (Limine places it at random in the top 2 GiB)
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use optimal_mm::PAGE_SIZE;
 use optimal_mm::paging::{AddressSpace, Cache, Flags, PageSize, TableMemory, for_each_page};
 
@@ -111,6 +113,16 @@ impl TableMemory for KernelTables {
             (frames::phys_to_virt(table) as *mut u64)
                 .add(index)
                 .write_volatile(value)
+        }
+    }
+
+    fn swap(&mut self, table: u64, index: usize, value: u64) -> u64 {
+        assert!(index < 512);
+        // SAFETY: as in read; an entry is 8 bytes and aligned, and the CPU's
+        // own updates of it are atomic too.
+        unsafe {
+            AtomicU64::from_ptr((frames::phys_to_virt(table) as *mut u64).add(index))
+                .swap(value, Ordering::AcqRel)
         }
     }
 
@@ -465,7 +477,8 @@ pub fn unmap_kernel_page(virt: u64) -> Result<u64, optimal_mm::paging::MapError>
     let space = guard.as_ref().expect("kernel page tables not built yet");
     let r = space.unmap(&mut KernelTables, virt, PageSize::Size4K);
     cpu::flush_page(virt);
-    r
+    // Nothing keeps track yet of whether a kernel page was written.
+    r.map(|old| old.phys)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,7 +505,11 @@ static MMIO_NEXT: IrqSpinLock<u64> = IrqSpinLock::new(0);
 /// Map `pages` pages of device registers starting at page-aligned `phys`,
 /// uncached, read-write, no-execute and global, and return their virtual
 /// address. Mappings are never removed: device registers stay mapped for
-/// the kernel's lifetime.
+/// the kernel's lifetime. Each mapping is followed by at least one
+/// unmapped guard page, so a read or write running off the end of one
+/// device's registers faults instead of reaching the next device's (two
+/// MCFG entries for one ECAM, mapped one after the other, would otherwise
+/// read as one range).
 ///
 /// A range holding at least one whole 2 MiB-aligned 2 MiB block gets a
 /// virtual address with the same offset inside 2 MiB as `phys`, and each
@@ -531,8 +548,8 @@ pub fn map_mmio(info: &BootInfo, phys: u64, pages: u64) -> Result<u64, MmioError
         return Err(MmioError::Exhausted);
     }
     // Taken even if a page below fails to map, so a half-mapped range is
-    // never handed out again.
-    *next = virt + len;
+    // never handed out again. The page after it stays unmapped (the guard).
+    *next = virt + len + PAGE_SIZE;
     drop(next);
     let flags = Flags {
         cache: Cache::Uncached,

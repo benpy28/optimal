@@ -124,6 +124,7 @@ jobs:
           ./scripts/build-iso.sh
           ./scripts/secureboot.sh
           ./scripts/fetch-firmware.sh
+          ./scripts/fetch-qemu.sh
 
       - name: Soak tough conditions
         env:

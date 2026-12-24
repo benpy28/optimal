@@ -41,6 +41,8 @@ pub mod vectors {
     /// First and last vector for other device interrupts (later phases).
     pub const DEVICE_FIRST: u8 = 0x40;
     pub const DEVICE_LAST: u8 = 0xDF;
+    /// Fault events of the IOMMUs, above every device that may cause them.
+    pub const IOMMU_FAULT: u8 = 0xEC;
     /// An HPET comparator driving timer events (the fallback when the
     /// local APIC timer cannot be used), through an I/O APIC pin. In the
     /// highest class below the local APIC's own vectors, above every

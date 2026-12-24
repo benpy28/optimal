@@ -102,3 +102,26 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn usb_hosts_and_displays() {
+    let c = |class: u32| Class::decode(class << 8);
+    // UHCI, OHCI, EHCI, xHCI.
+    for i in [0x00, 0x10, 0x20, 0x30] {
+        assert!(c(0x0C_0300 | i).is_usb_host());
+    }
+    // A USB4 host router, an unspecified interface, a USB device; then
+    // SMBus and a wireless controller.
+    for other in [0x0C_0340, 0x0C_0380, 0x0C_03FE, 0x0C_0500, 0x0D_0300] {
+        assert!(!c(other).is_usb_host());
+    }
+    assert!(c(0x03_0000).is_display() && c(0x03_8000).is_display());
+    assert!(!c(0x04_0300).is_display() && !c(0x0C_0300).is_display());
+}
+
+#[test]
+fn command_bits() {
+    // 7h, what firmware leaves in a running device: I/O, memory, BME.
+    assert_eq!(1 | command::MEMORY | command::BUS_MASTER, 7);
+    assert_eq!((command::MEMORY, command::BUS_MASTER), (2, 4));
+}
