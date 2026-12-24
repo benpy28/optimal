@@ -19,6 +19,7 @@
 
 pub mod ast;
 mod lang;
+mod lang_table;
 pub mod matching;
 mod parse;
 mod serialize;

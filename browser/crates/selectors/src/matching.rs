@@ -28,7 +28,8 @@
 //! - each element's index among its siblings, overall and among those of
 //!   its type, and the length of both runs (`:nth-*()`, `:*-of-type`);
 //! - for each `of S` argument, each sibling's index among the siblings
-//!   that match `S`.
+//!   that match `S`;
+//! - the canonical form of each `:lang()` range and content language.
 //!
 //! Matching `:has()` is not cached yet: an element whose subtree is
 //! searched for each of its ancestors costs the depth of the tree each
@@ -41,7 +42,7 @@
 //! matching pseudo-elements comes with the cascade.
 
 use crate::ast::*;
-use crate::lang::lang_matches;
+use crate::lang::{Range, Tag};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -337,6 +338,10 @@ struct Caches<E> {
     /// (`of S` list, element) -> its index from the start and the count
     /// among the siblings matching `S`, or `None` if it doesn't match.
     of: RefCell<HashMap<(SelKey, E), OfIndex>>,
+    /// `:lang()` argument (by address) -> its ranges, canonicalized.
+    ranges: RefCell<HashMap<usize, Vec<Range>>>,
+    /// Content language -> its canonical form.
+    tags: RefCell<HashMap<Box<[u8]>, Tag>>,
 }
 
 impl<E> Default for Caches<E> {
@@ -345,6 +350,8 @@ impl<E> Default for Caches<E> {
             search: RefCell::default(),
             position: RefCell::default(),
             of: RefCell::default(),
+            ranges: RefCell::default(),
+            tags: RefCell::default(),
         }
     }
 }
@@ -812,9 +819,7 @@ impl<'c, E: Element> Matcher<'c, E> {
                 let p = self.position(e);
                 anb.matches(p.type_count - p.type_index + 1)
             }
-            PseudoClass::Lang(ranges) => {
-                e.with_language(|tag| ranges.iter().any(|r| lang_matches(tag, r.as_bytes())))
-            }
+            PseudoClass::Lang(ranges) => e.with_language(|tag| self.lang(ranges, tag)),
             PseudoClass::Dir(d) => {
                 let want = if d.eq_ignore_ascii_case("ltr") {
                     Direction::Ltr
@@ -829,6 +834,23 @@ impl<'c, E: Element> Matcher<'c, E> {
             PseudoClass::State(name) => e.custom_state(name),
             PseudoClass::Host(_) | PseudoClass::HostContext(_) => false,
         }
+    }
+
+    /// `:lang()` (7.2): whether any range matches the content language
+    /// `tag`. Each range and each distinct tag is canonicalized once.
+    fn lang(&self, ranges: &[Box<str>], tag: &[u8]) -> bool {
+        let mut tags = self.caches.tags.borrow_mut();
+        if !tags.contains_key(tag) {
+            tags.insert(tag.into(), Tag::new(tag));
+        }
+        let tag = &tags[tag];
+        let key = ranges.as_ptr() as usize;
+        let mut prepared = self.caches.ranges.borrow_mut();
+        prepared
+            .entry(key)
+            .or_insert_with(|| ranges.iter().map(|r| Range::new(r.as_bytes())).collect())
+            .iter()
+            .any(|r| r.matches(tag))
     }
 
     /// `e`'s place among its siblings. The first query in a run of
