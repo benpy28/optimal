@@ -9,9 +9,12 @@
 //! Data (32 bits): 7:0 vector, 10:8 delivery mode, 14 level (assert),
 //! 15 trigger mode (0 edge), the rest 0.
 //!
-//! Only one form is made here, the one the kernel uses: fixed delivery,
-//! edge, physical destination, no redirection hint. That goes to exactly
-//! one CPU, and needs no EOI anywhere but that CPU's local APIC.
+//! Only one such form is made here, the one the kernel uses: fixed
+//! delivery, edge, physical destination, no redirection hint. That goes to
+//! exactly one CPU, and needs no EOI anywhere but that CPU's local APIC.
+//!
+//! With Intel's interrupt remapping on, a message names an entry of the
+//! remapping table instead ([`remappable`]), which says all of that.
 
 /// Bits 31:20 of every MSI address.
 pub const ADDRESS_BASE: u32 = 0xFEE0_0000;
@@ -41,8 +44,8 @@ pub struct Message {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// The address holds an 8-bit destination. Wider APIC IDs (x2APIC
-    /// systems with more than 255 CPUs) need interrupt remapping, which
-    /// the kernel does not set up yet.
+    /// systems with more than 255 CPUs) need interrupt remapping
+    /// ([`remappable`]).
     DestinationTooWide(u32),
     /// Vectors 0x00 to 0x1F are the CPU's exceptions (and 0x00 to 0x0F
     /// are illegal as interrupts: the local APIC drops them and sets
@@ -64,4 +67,16 @@ pub fn fixed_edge(apic_id: u32, vector: u8) -> Result<Message, Refused> {
         // Delivery mode 000 (fixed), trigger 0 (edge), level 0.
         data: u32::from(vector),
     })
+}
+
+/// The message that raises the interrupt in entry `index` of an Intel
+/// remapping table (VT-d specification 4.1, chapter 5). Address bits
+/// 19:5 hold the index's low 15 bits and bit 2 its top one, bit 4 says the
+/// format, and SHV (bit 3) is clear, so the data is not looked at.
+pub fn remappable(index: u16) -> Message {
+    let index = u32::from(index);
+    Message {
+        address: ADDRESS_BASE | (index & 0x7FFF) << 5 | 1 << 4 | (index >> 15) << 2,
+        data: 0,
+    }
 }

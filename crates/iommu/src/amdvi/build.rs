@@ -1,10 +1,12 @@
 //! A segment's device table: every requester ID blocked, but for the few
 //! devices that need memory firmware set aside for them, which reach
-//! exactly that memory at its own addresses.
+//! exactly that memory at its own addresses, and the I/O APICs, whose
+//! interrupts go through a table.
 //!
 //! As in [`crate::vtd::build`], the table is filled in before a unit is
 //! pointed at it.
 
+use super::remap;
 use super::table::{self, ENTRIES, ENTRY_BYTES};
 use crate::mem::{Memory, Range, Refused};
 
@@ -23,12 +25,18 @@ pub struct Tables {
 }
 
 impl Tables {
-    /// A table that blocks the DMA of all 65,536 IDs. `None` without
-    /// memory.
-    pub fn new(mem: &mut impl Memory) -> Option<Tables> {
+    /// A table that blocks the DMA of all 65,536 IDs, and with `interrupts`
+    /// their interrupts too. `None` without memory.
+    pub fn new(mem: &mut impl Memory, interrupts: bool) -> Option<Tables> {
         let base = mem.large_page()?;
+        let blocked = if interrupts {
+            table::BLOCKED
+        } else {
+            table::DMA_BLOCKED
+        };
         for id in 0..ENTRIES {
-            mem.write(base + id * ENTRY_BYTES, table::DMA_BLOCKED[0]);
+            mem.write(base + id * ENTRY_BYTES, blocked[0]);
+            mem.write(base + id * ENTRY_BYTES + 16, blocked[2]);
         }
         Some(Tables {
             base,
@@ -39,6 +47,22 @@ impl Tables {
     /// For the device table base register.
     pub fn base_register(&self) -> Option<u64> {
         table::base_register(self.base)
+    }
+
+    /// Send the interrupts of `source` through a table, and return its
+    /// address: empty, or the one the source already has. With `nmi` its
+    /// NMIs pass. `None` without memory.
+    pub fn remap(&mut self, mem: &mut impl Memory, source: u16, nmi: bool) -> Option<u64> {
+        let half = self.base + u64::from(source) * ENTRY_BYTES + 16;
+        let old = [mem.read(half), 0];
+        let interrupts = match remap::table_of(old) {
+            Some(t) => t,
+            None => mem.page()?,
+        };
+        let new = remap::device_half(interrupts, nmi)?;
+        // NMIPass, once given, stays.
+        mem.write(half, new[0] | old[0]);
+        Some(interrupts)
     }
 
     /// As [`crate::vtd::build::Tables::allow`].

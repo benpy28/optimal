@@ -164,8 +164,8 @@ fn amd_request(
         (bits(e, 1, 0), bits(e, 8, 2), bits(e, 60, 52), e >> 63),
         (3, 0, 0, 0)
     );
-    // The upper half: no interrupt fields yet.
-    assert_eq!((mem.get(entry + 16), mem.get(entry + 24)), (0, 0));
+    // The upper half blocks interrupts: IV alone.
+    assert_eq!((mem.get(entry + 16), mem.get(entry + 24)), (1, 0));
     let allowed = |e: u64| bits(e, if write { 62 } else { 61 }, if write { 62 } else { 61 }) == 1;
     if !allowed(e) {
         return None;
@@ -320,7 +320,7 @@ fn by_requester_hand_worked() {
 #[test]
 fn amdvi_hand_worked() {
     let mut mem = Pages::new(100);
-    let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+    let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
     assert_eq!(
         t.allow(&mut mem, 0xA0, &[rw(0x8A00_0000, 0x8A00_0FFF)]),
         Ok(())
@@ -348,7 +348,7 @@ fn amdvi_hand_worked() {
 #[test]
 fn amdvi_refusals() {
     let mut mem = Pages::new(100);
-    let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+    let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
     assert_eq!(
         t.allow(&mut mem, 1, &[rw(0x2000, 0x1000)]),
         Err(Refused::Range)
@@ -361,11 +361,11 @@ fn amdvi_refusals() {
         t.allow(&mut mem, 1, &[rw((1 << 48) - 1, (1 << 48) - 1)]),
         Ok(())
     );
-    assert!(amdvi::build::Tables::new(&mut Pages::new(0)).is_none());
+    assert!(amdvi::build::Tables::new(&mut Pages::new(0), true).is_none());
     // Out of memory at any point: the source stays blocked.
     for left in 1..8 {
         let mut mem = Pages::new(left);
-        let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+        let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
         let got = t.allow(&mut mem, 7, &[rw(0x5000, 0x5FFF)]);
         let reach = amd_request(&mem, t.base_register().unwrap(), 7, 0x5000, true);
         assert_eq!(
@@ -380,7 +380,7 @@ fn amdvi_refusals() {
     }
     // 65,535 domains, 1 to FFFFh.
     let mut mem = Pages::new(1 << 17);
-    let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+    let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
     for s in 1..=0xFFFF {
         assert_eq!(t.allow(&mut mem, s, &[]), Ok(()));
     }
@@ -423,7 +423,7 @@ proptest! {
         others in prop::collection::vec(any::<u16>(), 4),
     ) {
         let mut mem = Pages::new(10_000);
-        let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+        let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
         for (&source, ranges) in &devices {
             let r: Vec<Range> = ranges.iter().map(|&(p, n, write)| Range {
                 first: (base + p) * 4096 + 7,

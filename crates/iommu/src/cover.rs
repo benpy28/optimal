@@ -3,6 +3,8 @@
 
 use alloc::vec::Vec;
 
+use crate::vtd::remap::Sender;
+
 use optimal_acpi::dmar::{Scope, ScopeKind, Units};
 use optimal_acpi::ivrs::{Ivrs, Special};
 use optimal_pci::addr::Bdf;
@@ -115,6 +117,26 @@ pub fn requesters(functions: &[Function], id: u16) -> Vec<u16> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// What the interrupt messages of the function with this ID have to carry
+/// (Intel). The bridge nearest the unit that changes IDs decides: a PCI
+/// Express to PCI bridge may put more than one ID there, so any on the
+/// buses behind it will do, and a conventional bridge puts its own.
+pub fn sender(functions: &[Function], id: u16) -> Sender {
+    functions
+        .iter()
+        .filter(|f| f.leads_to((id >> 8) as u8))
+        .filter_map(|f| match (f.express, f.bridge) {
+            (Some(e), Some(b)) if e.port_type == port_type::PCIE_TO_PCI => {
+                Some((b.secondary, Sender::Buses(b.secondary, b.subordinate)))
+            }
+            (None, Some(b)) => Some((b.secondary, Sender::Id(f.bdf.routing_id()))),
+            _ => None,
+        })
+        // Buses are numbered downwards, so the lowest is the nearest.
+        .min_by_key(|(secondary, _)| *secondary)
+        .map_or(Sender::Id(id), |(_, sender)| sender)
 }
 
 /// Where a scope's path leads: each step but the last must be a bridge

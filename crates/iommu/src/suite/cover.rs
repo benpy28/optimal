@@ -506,6 +506,39 @@ fn requesters_hand_worked() {
     assert_eq!(requesters(&m, 0x0200), [0x100, 0x200]);
 }
 
+/// The same machine's interrupt messages: the PCI Express to PCI bridge
+/// 01:00.0 decides for all behind it, on buses 2 to 3, the conventional
+/// bridge 02:04.0 below it for nothing; 00:1e.0 puts its own ID.
+#[test]
+fn sender_hand_worked() {
+    use crate::vtd::remap::Sender::*;
+    let port = |mut f: Function, port_type| {
+        f.express = Some(Express {
+            port_type,
+            ari_forwarding: false,
+        });
+        f
+    };
+    let mut m = [
+        port(function(0, 0x1c, 0, Some((1, 3))), port_type::ROOT_PORT),
+        function(0, 0x1e, 0, Some((4, 4))),
+        port(function(1, 0, 0, Some((2, 3))), port_type::PCIE_TO_PCI),
+        function(2, 3, 0, None),
+        function(2, 4, 0, Some((3, 3))),
+        function(3, 1, 0, None),
+        function(4, 5, 0, None),
+    ];
+    for _ in 0..2 {
+        assert_eq!(sender(&m, 0x00E0), Id(0xE0));
+        assert_eq!(sender(&m, 0x0100), Id(0x100));
+        assert_eq!(sender(&m, 0x0218), Buses(2, 3));
+        assert_eq!(sender(&m, 0x0308), Buses(2, 3));
+        assert_eq!(sender(&m, 0x0428), Id(0xF0));
+        // In whatever order they were found.
+        m.reverse();
+    }
+}
+
 /// 03:00.0 and what is beside it send requests as 01:00.0; an alias on
 /// another segment, or for IDs with no function, says nothing.
 #[test]

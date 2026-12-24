@@ -26,6 +26,9 @@ pub enum Command {
     /// INVALIDATE_IOMMU_PAGES: forget every translation of a domain, and
     /// the page-table pointers it came through.
     Domain(u16),
+    /// INVALIDATE_INTERRUPT_TABLE: forget the interrupt remapping entries
+    /// of this requester ID.
+    Interrupts(u16),
 }
 
 impl Command {
@@ -41,6 +44,7 @@ impl Command {
                 [op(1) | store | 1, value]
             }
             Command::DeviceEntry(id) => [op(2) | u64::from(id), 0],
+            Command::Interrupts(id) => [op(5) | u64::from(id), 0],
             // S (bit 0) with address bits 62:12 all ones and bit 63 clear
             // is the whole address space; PDE (bit 1) adds the pointers.
             Command::Domain(d) => [op(3) | u64::from(d) << 32, 0x7FFF_FFFF_FFFF_F003],

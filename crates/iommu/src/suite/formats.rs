@@ -39,6 +39,11 @@ fn vtd_commands_hand_worked() {
     assert_eq!(vtd::command(0xC000_0000, EnableQueue), 0x8400_0000);
     // Turning it off drops QIE alone.
     assert_eq!(vtd::command(!0, DisableQueue), 0x9280_0000);
+    // Interrupts: IRE is bit 25, SIRTP 24, CFI 23.
+    assert_eq!(vtd::command(0, SetInterruptTable), 0x0100_0000);
+    assert_eq!(vtd::command(0, EnableRemapping), 0x0200_0000);
+    assert_eq!(vtd::command(!0, DisableRemapping), 0x9480_0000);
+    assert_eq!(vtd::command(!0, BlockCompatibility), 0x9600_0000);
 }
 
 #[test]
@@ -48,6 +53,8 @@ fn vtd_command_done() {
         (EnableTranslation, 31),
         (SetRootTable, 30),
         (EnableQueue, 26),
+        (EnableRemapping, 25),
+        (SetInterruptTable, 24),
     ] {
         assert!(c.done(1 << bit) && !c.done(!(1 << bit)));
     }
@@ -55,7 +62,13 @@ fn vtd_command_done() {
     assert_eq!(vtd::FAULT_INTERRUPT_MASKED, 0x8000_0000);
     // WBFS is 1 while the flush runs.
     assert!(FlushWriteBuffer.done(!(1 << 27)) && !FlushWriteBuffer.done(1 << 27));
-    assert!(DisableQueue.done(!(1 << 26)) && !DisableQueue.done(1 << 26));
+    for (c, bit) in [
+        (DisableQueue, 26),
+        (DisableRemapping, 25),
+        (BlockCompatibility, 23),
+    ] {
+        assert!(c.done(!(1 << bit)) && !c.done(1 << bit));
+    }
 }
 
 #[test]
@@ -110,6 +123,9 @@ fn vtd_descriptors_hand_worked() {
     assert_eq!(e(c), Some([0x1234_ABCD_0031, 0]));
     assert_eq!(e(Pasids(All)), Some([0x37, 0]));
     assert_eq!(e(Pasids(Domain(0xABCD))), Some([0xABCD_0007, 0]));
+    // Interrupt entries, type 4: all, and by index in bits 47:32.
+    assert_eq!(e(Interrupts), Some([0x04, 0]));
+    assert_eq!(e(Interrupt(0xABCD)), Some([0xABCD_0000_0014, 0]));
     // With DW and DR, C0h.
     assert_eq!(e(Translations(All)), Some([0xD2, 0]));
     assert_eq!(e(Translations(Domain(0xABCD))), Some([0xABCD_00E2, 0]));
@@ -299,6 +315,10 @@ fn amdvi_commands_hand_worked() {
         Some([0x2000_0000_0000_FFFE, 0])
     );
     assert_eq!(
+        Interrupts(0xFFFE).encode(),
+        Some([0x5000_0000_0000_FFFE, 0])
+    );
+    assert_eq!(
         Domain(0xABCD).encode(),
         Some([0x3000_ABCD_0000_0000, 0x7FFF_FFFF_FFFF_F003])
     );
@@ -407,7 +427,11 @@ proptest! {
     #[test]
     fn vtd_commands_change_one_thing(gsts: u32) {
         use vtd::Command::*;
-        for (c, own) in [(EnableTranslation, 31), (SetRootTable, 30), (FlushWriteBuffer, 27), (EnableQueue, 26)] {
+        for (c, own) in [(DisableQueue, 26), (DisableRemapping, 25), (BlockCompatibility, 23)] {
+            let keeps = [31, 28, 26, 25, 23].iter().filter(|b| **b != own).map(|b| 1 << b).sum::<u32>();
+            prop_assert_eq!(vtd::command(gsts, c), gsts & keeps);
+        }
+        for (c, own) in [(EnableTranslation, 31), (SetRootTable, 30), (FlushWriteBuffer, 27), (EnableQueue, 26), (EnableRemapping, 25), (SetInterruptTable, 24)] {
             let v = vtd::command(gsts, c);
             prop_assert_ne!(v & 1 << own, 0);
             for keep in [31, 28, 26, 25, 23] {

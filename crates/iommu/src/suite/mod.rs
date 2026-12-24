@@ -5,6 +5,7 @@ mod build;
 mod cover;
 mod formats;
 mod regs;
+mod remap;
 mod ring;
 
 use proptest::test_runner::Config;
