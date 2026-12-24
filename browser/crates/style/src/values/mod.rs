@@ -48,6 +48,7 @@
 pub mod calc;
 pub mod color;
 pub mod computed;
+pub mod computed_rules;
 pub mod matcher;
 pub mod math;
 pub mod parse;
@@ -91,6 +92,8 @@ pub struct Compiled {
     /// The serialization rules ([`shortest`]), by the top node of the
     /// production or property grammar they apply to.
     pub rules: HashMap<NodeId, shortest::Rule>,
+    /// The computed-value rules ([`computed_rules`]), by the same.
+    pub computed_rules: HashMap<NodeId, computed_rules::Rule>,
 }
 
 /// Why the grammars couldn't be compiled. Always a mistake in the tables;
@@ -250,6 +253,7 @@ pub fn compile_with(
     check(&g)?;
     let ctx = contexts(&g)?;
     let rules = shortest::rules(&productions, property);
+    let computed_rules = computed_rules::rules(&productions, property);
     Ok(Compiled {
         nodes: g.nodes,
         ctx,
@@ -257,6 +261,7 @@ pub fn compile_with(
         shorthands,
         productions,
         rules,
+        computed_rules,
     })
 }
 

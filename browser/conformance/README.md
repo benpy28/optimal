@@ -184,7 +184,7 @@ or canonical, which needs the IANA subtag registry.
 | Suite | Pinned commit | Passed | Notes |
 |---|---|---|---|
 | web-platform-tests `test_valid_value` / `test_invalid_value` calls in `css/css-values` and the `parsing` directory of each module the property table cites | 6852422 | 3,120 / 3,334 (214 listed) | `crates/style/tests/wpt_values.rs`: every call whose property and value are string literals, for properties in the table (824 calls for other properties and 264 non-literal calls are counted, not run; `*.tentative.*` pages skipped). Only validity is checked here: whether the declaration is kept |
-| web-platform-tests expected serializations of the valid longhand cases, plus the `css/css-values` math serialization pages and the `css/css-color/parsing` color tables | 6852422 | 2,247 / 2,339 (92 listed) | `wpt_valid_values_serialize` in the same file: the specified value's serialization must be one of the expected strings. 1,253 cases are page calls; 1,086 come from the pages' own helpers (`test_serialization`-style math pages with their templates, the fuzzy `rgb`/`hsl`/`hwb` tables within 0.01 per number, the exact `lab()` table and the `color()` template loop). 317 shorthand cases are counted and not run (shorthand serialization is a later step), as are values holding a substitution function |
+| web-platform-tests expected serializations of the valid longhand cases, plus the `css/css-values` math serialization pages and the `css/css-color/parsing` color tables | 6852422 | 2,231 / 2,339 (108 listed) | `wpt_valid_values_serialize` in the same file: the specified value's serialization must be one of the expected strings. 1,253 cases are page calls; 1,086 come from the pages' own helpers (`test_serialization`-style math pages with their templates, the fuzzy `rgb`/`hsl`/`hwb` tables within 0.01 per number, the exact `lab()` table and the `color()` template loop). 317 shorthand cases are counted and not run (shorthand serialization is a later step), as are values holding a substitution function |
 
 The 214 listed cases are in `conformance/wpt-values-expected.json`, each
 with its reason; the harness fails when a listed case passes. 196 are
@@ -233,13 +233,20 @@ reorderable combinators. Matching time grows linearly with the value on
 long and nested hostile values for every property (`scaling.rs`,
 `CSS_SCALING=1`).
 
-The 92 listed serialization cases are in
+The 108 listed serialization cases are in
 `conformance/wpt-serialization-expected.json`, each with its reason; the
 harness fails when a listed case passes. 21 are later spec levels:
 `palette-mix()` percentages, which css-fonts-4 normalizes by css-color-5
-(18), and `sibling-index()`, which is css-values-5 (3). The other 71 are
+(18), and `sibling-index()`, which is css-values-5 (3). The other 87 are
 places where the test disagrees with the spec text at 7027ab6:
 
+- css-cascade-5 "Value Aliasing" converts a legacy value alias at parse
+  time, so `flex-start` and `flex-end` (css-align-3) are declared as, and
+  serialize as, `flow-start` and `flow-end`; the tests expect the alias
+  back, though the computed value tests expect the new value (14);
+- a second `auto` in `caret-color` is what an omitted second value means
+  (css-ui-4), so it is omitted, by the same cssom-1 rule as the counter
+  integers below (2);
 - css-color-4 "Resolving color() values" makes only the computed and used
   value of `color(xyz ...)` be `xyz-d65`; for the sRGB functions it says
   "declared, computed and used", so the declared value keeps `xyz` (34);
@@ -349,25 +356,25 @@ with many rules, long style attributes), which must grow linearly.
 
 | Suite | Pinned commit | Passed | Notes |
 |---|---|---|---|
-| web-platform-tests `test_computed_value` calls in the same directories as the value tests | 6852422 | 1,221 / 1,572 (351 listed) | `crates/style/tests/wpt_computed.rs`: each page's `<style>` elements are its author sheets and its markup the tree; the case's declaration is added to `#target`'s `style` attribute, every element's values are computed root first, and `#target`'s resolved value, serialized, must be one the call accepts. No user-agent sheet, an 800×600 viewport, fallback font metrics. 231 shorthand cases, 462 cases of properties not in the table and 126 calls with a comparison function or non-literal arguments are counted, not run |
+| web-platform-tests `test_computed_value` calls in the same directories as the value tests | 6852422 | 1,334 / 1,572 (238 listed) | `crates/style/tests/wpt_computed.rs`: each page's `<style>` elements are its author sheets and its markup the tree; the case's declaration is added to `#target`'s `style` attribute, every element's values are computed root first, and `#target`'s resolved value, serialized, must be one the call accepts. No user-agent sheet, an 800×600 viewport, fallback font metrics. 231 shorthand cases, 462 cases of properties not in the table and 126 calls with a comparison function or non-literal arguments are counted, not run |
 
-The 351 listed cases are in `conformance/wpt-computed-expected.json`,
+The 238 listed cases are in `conformance/wpt-computed-expected.json`,
 each with its reason; the harness fails when a listed case passes.
 147 are values not valid here (the later spec levels and substitution
-functions the value tests list). 14 need layout: the resolved value of
-`padding` and `width` is the used value (cssom-1 #resolved-values), and a
-percentage needs the containing block. 180 are rules not built yet:
-`<position>` and gradient computation, counters, the sorted
-`font-feature-settings` and `font-variation-settings`, the `flex-start`
-legacy value aliases, `justify-items: legacy`, `letter-spacing` and
-`word-spacing`, `caret-color`, `palette-mix()`, and arbitrary
-substitution functions. 10 are errata, where the test disagrees with the
+functions the value tests list). 36 need layout: the resolved value of
+`padding`, `width` and `transform-origin` is the used value (cssom-1
+#resolved-values), and a percentage needs the containing block or the
+reference box. 44 are rules not built yet: `palette-mix()` and arbitrary
+substitution functions. 11 are errata, where the test disagrees with the
 spec text at 7027ab6:
 
 - `background-size: auto` computes and serializes as `auto auto`
   (css-backgrounds-3 #bg-size-serialization) (5);
 - `font-style: oblique 0deg` stays `oblique 0deg`: the computed value is
   "the keyword specified, plus angle in degrees if specified" (2);
+- a color stop with two positions stays one stop: it is equivalent to two
+  stops of that color (css-images-4 #color-stop-syntax), and the shorter
+  form is serialized (1);
 - `calc(10% + 0px)` keeps both terms: simplification only combines
   identical units (1);
 - a first color stop at `0%` drops the `0%`, and `1.5708rad` is

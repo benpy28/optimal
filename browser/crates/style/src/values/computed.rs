@@ -187,7 +187,9 @@ fn fit(v: f64, b: Builtin, bounds: Bounds) -> f64 {
 
 /// The computed value of a specified value, given what percentages of
 /// numeric slots resolve against when that is known at computed-value
-/// time (`font-size`'s parent font size, say; `None` keeps them).
+/// time (`font-size`'s parent font size, say; `None` keeps them): its
+/// leaves computed, then the production's or property's own rule
+/// ([`super::computed_rules`]), innermost first.
 pub fn compute(g: &Compiled, s: &Specified, c: &Context, percent: Option<f64>) -> Specified {
     let kind = match &s.kind {
         SpecKind::Dimension(v, u) => {
@@ -215,7 +217,11 @@ pub fn compute(g: &Compiled, s: &Specified, c: &Context, percent: Option<f64>) -
         ),
         k => k.clone(),
     };
-    Specified { node: s.node, kind }
+    let v = Specified { node: s.node, kind };
+    match g.computed_rules.get(&s.node) {
+        Some(rule) => rule(v, g),
+        None => v,
+    }
 }
 
 /// A math function's computed value (#calc-computed-value).
@@ -372,6 +378,14 @@ fn keyword(s: &Specified) -> Option<&'static str> {
         SpecKind::Inner(i) | SpecKind::Alternative(_, i) => keyword(i),
         _ => None,
     }
+}
+
+/// Whether a value has the keyword `k` (outside functions).
+fn has_keyword(s: &Specified, k: &str) -> bool {
+    let mut l = Vec::new();
+    super::shortest::leaves(s, &mut l);
+    l.iter()
+        .any(|l| matches!(l.kind, SpecKind::Keyword(w) if w == k))
 }
 
 /// The only leaf a value is (through references and alternatives).
@@ -621,6 +635,14 @@ pub fn compute_style<'a>(
                 _ => unreachable!("<opacity-value> is a number or a percentage"),
             };
             replace_leaf(&v, SpecKind::Number(n.clamp(0.0, 1.0)))
+        } else if l.name == "justify-items" && keyword(&s) == Some("legacy") {
+            // css-align-3 #justify-items-property: "legacy" on its own is
+            // the inherited value if that includes "legacy", else
+            // "normal" (so also at the root, which inherits nothing).
+            match parent.map(|p| &p.values[i]) {
+                Some(p) if has_keyword(p, "legacy") => p.clone(),
+                _ => replace_leaf(&s, SpecKind::Keyword("normal")),
+            }
         } else if font_affecting(l) {
             compute(g, &s, &parent_ctx, None)
         } else {
@@ -651,7 +673,8 @@ fn font_affecting(l: &crate::property::Longhand) -> bool {
 
 /// The resolved value of a longhand (cssom-1 #resolved-values) as far as
 /// it doesn't need layout: `line-height`'s is its used value unless it is
-/// `normal`, and a `<color>`'s is its used value, so `currentcolor`
+/// `normal`; a `letter-spacing` of zero resolves to `normal`, "for legacy
+/// reasons" (css-text-4 #letter-spacing-property); and a `<color>`'s is its used value, so `currentcolor`
 /// resolves to the used `color` (css-color-4 #resolving-color-values).
 /// The properties whose resolved value is the used value only when the
 /// element is rendered (`width`, `margin-top` and the rest) need layout,
@@ -665,6 +688,9 @@ pub fn resolved_value(id: crate::property::LonghandId, style: &ComputedStyle) ->
             v,
             SpecKind::Dimension(n * style.font_size, unit_of("px").expect("px")),
         );
+    }
+    if crate::property::LONGHANDS[id as usize].name == "letter-spacing" && only_px(v) == Some(0.0) {
+        return replace_leaf(v, SpecKind::Keyword("normal"));
     }
     used_colors(v, &style.color)
 }

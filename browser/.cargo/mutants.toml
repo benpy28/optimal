@@ -9,8 +9,8 @@ exclude_re = [
     # style computed values, relative_weight: at w = 900 bolder gives 900
     # either way ("no change"), and at w = 100 lighter gives 100 either way.
     # Equivalent at the only point where < and <= differ. Line-pinned.
-    "computed\\.rs:442:24: replace < with <= in relative_weight",
-    "computed\\.rs:443:25: replace < with <= in relative_weight",
+    "computed\\.rs:456:24: replace < with <= in relative_weight",
+    "computed\\.rs:457:25: replace < with <= in relative_weight",
     # position_of: when the queried offset equals the anchor, rescanning from
     # the buffer start gives the same answer as using the anchor. Equivalent.
     "replace < with <= in Input::position_of",

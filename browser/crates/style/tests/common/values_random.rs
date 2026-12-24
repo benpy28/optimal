@@ -170,5 +170,6 @@ pub fn compiled(nodes: Vec<Node>) -> Compiled {
         shorthands: Vec::new(),
         productions: HashMap::new(),
         rules: HashMap::new(),
+        computed_rules: HashMap::new(),
     }
 }

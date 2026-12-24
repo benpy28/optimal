@@ -73,6 +73,10 @@ pub enum SpecKind {
     /// A function (its name as the grammar writes it) or a `()`-block
     /// (`None`), and its contents.
     Nested(Option<&'static str>, Box<Specified>),
+    /// A computed `<position>`: its horizontal and vertical offsets from
+    /// the top left, each a length in `px`, a percentage or a math
+    /// function ([`super::computed_rules`]).
+    Position(Box<[SpecKind; 2]>),
     /// A comma the grammar writes.
     Comma,
     /// A reference or `!` group: what it holds.
@@ -146,11 +150,24 @@ fn first_value<'t, 'a>(t: &Tree<'t, 'a>) -> ComponentValue<'t, 'a> {
     }
 }
 
+/// The value a keyword is parsed as: css-align-3 #positional-values makes
+/// `flex-start` and `flex-end` legacy value aliases of `flow-start` and
+/// `flow-end`, and "at parse time, the legacy syntax is converted into
+/// the new syntax" (css-cascade-5 #value-aliasing). No other grammar has
+/// these keywords (`tests/value_grammars.rs` checks).
+fn unaliased(k: &'static str) -> &'static str {
+    match k {
+        "flex-start" => "flow-start",
+        "flex-end" => "flow-end",
+        k => k,
+    }
+}
+
 /// A leaf: a keyword, delimiter or basic type matching one component
 /// value.
 fn leaf(g: &Compiled, node: NodeId, v: ComponentValue<'_, '_>) -> SpecKind {
     match &g.nodes[node as usize] {
-        Node::Keyword(k) => return SpecKind::Keyword(k),
+        Node::Keyword(k) => return SpecKind::Keyword(unaliased(k)),
         Node::Delim(c) => return SpecKind::Delim(*c),
         _ => {}
     }
@@ -239,6 +256,15 @@ fn walk(s: &Specified, g: &Compiled, out: &mut Vec<String>) {
             text.push_str(&join(inner, g));
             text.push(')');
             out.push(text);
+        }
+        SpecKind::Position(offsets) => {
+            for kind in offsets.iter() {
+                let offset = Specified {
+                    node: s.node,
+                    kind: kind.clone(),
+                };
+                walk(&offset, g, out);
+            }
         }
         SpecKind::Comma => out.push(",".to_string()),
         SpecKind::Inner(inner) | SpecKind::Alternative(_, inner) => item(inner, g, out),

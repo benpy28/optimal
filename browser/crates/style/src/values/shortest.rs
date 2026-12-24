@@ -22,6 +22,7 @@ pub type Rule = fn(&Specified, &Compiled) -> Vec<String>;
 /// The rules, by production name or `'property'` name.
 const RULES: &[(&str, Rule)] = &[
     ("'display'", display),
+    ("'caret-color'", caret_color),
     ("baseline-position", baseline_position),
     ("opacity-value", opacity_value),
     ("position", position),
@@ -44,8 +45,17 @@ pub fn rules(
     productions: &HashMap<&'static str, NodeId>,
     property: impl Fn(&str) -> Option<NodeId>,
 ) -> HashMap<NodeId, Rule> {
+    by_top_node(RULES, productions, property)
+}
+
+/// A table of rules by name, as a map from the top nodes they apply to.
+pub(super) fn by_top_node<R: Copy>(
+    table: &[(&str, R)],
+    productions: &HashMap<&'static str, NodeId>,
+    property: impl Fn(&str) -> Option<NodeId>,
+) -> HashMap<NodeId, R> {
     let mut out = HashMap::new();
-    for &(name, rule) in RULES {
+    for &(name, rule) in table {
         let top = match name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')) {
             Some(prop) => property(prop),
             None => productions.get(name).copied(),
@@ -79,7 +89,7 @@ fn keywords(s: &Specified, out: &mut Vec<&'static str>) {
 
 /// The leaves of a value, in order. (The values it is asked about hold
 /// no grammar commas.)
-fn leaves<'s>(s: &'s Specified, out: &mut Vec<&'s Specified>) {
+pub(super) fn leaves<'s>(s: &'s Specified, out: &mut Vec<&'s Specified>) {
     match &s.kind {
         SpecKind::Inner(inner) | SpecKind::Alternative(_, inner) => leaves(inner, out),
         SpecKind::List(c) => c.iter().for_each(|(_, c)| leaves(c, out)),
@@ -138,6 +148,16 @@ fn display(s: &Specified, g: &Compiled) -> Vec<String> {
     words.into_iter().map(str::to_string).collect()
 }
 
+/// css-ui-4 #caret-color: "If the second value is omitted, the behavior
+/// is the same as if auto had been specified."
+fn caret_color(s: &Specified, g: &Compiled) -> Vec<String> {
+    let mut out = items(s, g);
+    if out.len() == 2 && out[1] == "auto" {
+        out.pop();
+    }
+    out
+}
+
 /// css-align-3 #baseline-values: `baseline` "computes to first
 /// baseline", and "because they are equivalent, and baseline is shorter,
 /// the CSSOM serializes first baseline as baseline".
@@ -172,12 +192,12 @@ fn opacity_value(s: &Specified, g: &Compiled) -> Vec<String> {
 /// "the implied center keyword is added, and a 2-component value is
 /// serialized"; otherwise components serialize
 /// horizontal first, which the canonical order of the grammar's `&&`
-/// already gives.
+/// already gives. "Computed values are always serialized as two offsets".
 fn position(s: &Specified, g: &Compiled) -> Vec<String> {
     let mut l = Vec::new();
     leaves(s, &mut l);
     let out = items(s, g);
-    if l.len() != 1 {
+    if l.len() != 1 || matches!(l[0].kind, SpecKind::Position(_)) {
         return out;
     }
     match keyword(l[0]) {

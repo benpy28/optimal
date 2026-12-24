@@ -419,3 +419,209 @@ fn inherited_values_are_computed_values() {
         "20px"
     );
 }
+
+#[test]
+fn positions_are_two_offsets_from_the_top_left() {
+    // css-backgrounds-3 #background-position. One component: the other
+    // axis is center (50%); a vertical keyword is the vertical axis.
+    let bg = |v: &str| one("background-position", v);
+    assert_eq!(bg("1in"), "96px 50%");
+    assert_eq!(bg("right"), "100% 50%");
+    assert_eq!(bg("top"), "50% 0%");
+    assert_eq!(bg("bottom"), "50% 100%");
+    assert_eq!(bg("center"), "50% 50%");
+    // Two: horizontal first, unless a keyword says otherwise. An offset
+    // after an edge keyword is the other axis's.
+    assert_eq!(bg("right 9%"), "100% 9%");
+    assert_eq!(bg("9% bottom"), "9% 100%");
+    assert_eq!(bg("top center"), "50% 0%");
+    assert_eq!(bg("center left"), "0% 50%");
+    assert_eq!(bg("top right"), "100% 0%");
+    assert_eq!(bg("3px 4px"), "3px 4px");
+    // Three and four: an offset follows its edge, and from the right or
+    // bottom it is 100% minus it.
+    assert_eq!(bg("left 5px center"), "5px 50%");
+    assert_eq!(bg("center bottom 5px"), "50% calc(100% - 5px)");
+    assert_eq!(bg("bottom 30% right"), "100% 70%");
+    assert_eq!(bg("top 1px left 2px"), "2px 1px");
+    assert_eq!(bg("right 25% top 2em"), "75% 32px");
+    // 100% - (10% + 4px) = 90% - 4px; the font size is 16px.
+    assert_eq!(
+        bg("right calc(10% + 0.25em) bottom -2px"),
+        "calc(90% - 4px) calc(100% + 2px)"
+    );
+    // Each layer has its own.
+    assert_eq!(bg("left, 1px 2px, bottom"), "0% 50%, 1px 2px, 50% 100%");
+}
+
+#[test]
+fn transform_origin_keeps_its_z_length() {
+    // css-transforms-1: "see 'background-position'"; a third component is
+    // the z length, not an offset from the keyword before it.
+    let to = |v| one("transform-origin", v);
+    assert_eq!(to("bottom"), "50% 100%");
+    assert_eq!(to("10px"), "10px 50%");
+    assert_eq!(to("bottom left"), "0% 100%");
+    assert_eq!(to("left bottom 1em"), "0% 100% 16px");
+    assert_eq!(to("top right 2px"), "100% 0% 2px");
+    assert_eq!(to("1px 2px 3px"), "1px 2px 3px");
+}
+
+#[test]
+fn gradient_defaults_are_left_out() {
+    // css-images-3 #radial-gradient-syntax and css-images-4
+    // #conic-gradient-syntax: the position defaults to center and the
+    // angle to 0deg.
+    let bg = |v: &str| one("background-image", v);
+    let stops = "rgb(1, 1, 1), rgb(2, 2, 2)";
+    let cases = [
+        ("radial-gradient(at center, S)", "radial-gradient(S)"),
+        (
+            "radial-gradient(circle at 50%, S)",
+            "radial-gradient(circle, S)",
+        ),
+        (
+            "radial-gradient(at 50% top, S)",
+            "radial-gradient(at 50% 0%, S)",
+        ),
+        (
+            "radial-gradient(at top 50% left 50%, S)",
+            "radial-gradient(S)",
+        ),
+        (
+            "radial-gradient(at 50% 1px, S)",
+            "radial-gradient(at 50% 1px, S)",
+        ),
+        (
+            "radial-gradient(at 1px 50%, S)",
+            "radial-gradient(at 1px 50%, S)",
+        ),
+        (
+            "conic-gradient(from 0turn at center, S)",
+            "conic-gradient(S)",
+        ),
+        (
+            "conic-gradient(from 0 at 1px 2px, S)",
+            "conic-gradient(at 1px 2px, S)",
+        ),
+        (
+            "conic-gradient(from 100grad at center, S)",
+            "conic-gradient(from 90deg, S)",
+        ),
+        (
+            "repeating-conic-gradient(from 1deg at 50% 0, S)",
+            "repeating-conic-gradient(from 1deg at 50% 0px, S)",
+        ),
+        (
+            "conic-gradient(from 0deg in lab, S)",
+            "conic-gradient(in lab, S)",
+        ),
+    ];
+    for (value, expected) in cases {
+        assert_eq!(
+            bg(&value.replace('S', stops)),
+            expected.replace('S', stops),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn counters_are_paired_with_an_integer() {
+    // css-lists-3: counter-increment's default is 1, the others' 0.
+    assert_eq!(one("counter-increment", "a b 3 c"), "a 1 b 3 c 1");
+    assert_eq!(one("counter-increment", "a 0"), "a 0");
+    assert_eq!(one("counter-reset", "a b 3 c"), "a 0 b 3 c 0");
+    assert_eq!(one("counter-set", "a b -3"), "a 0 b -3");
+    assert_eq!(one("counter-set", "none"), "none");
+    // A reversed counter's start depends on its elements when omitted.
+    assert_eq!(one("counter-reset", "reversed(a) b"), "reversed(a) b 0");
+    assert_eq!(one("counter-reset", "reversed(a) 4"), "reversed(a) 4");
+}
+
+#[test]
+fn font_tags_are_sorted_and_the_last_duplicate_wins() {
+    // css-fonts-4 #ffs-sorted, #fvs-sorted. By code unit, capitals come
+    // before small letters ("Zzzz" before "aaaa").
+    assert_eq!(
+        one(
+            "font-feature-settings",
+            "\"liga\" 2, \"aaaa\", \"Zzzz\" 3, \"liga\" off"
+        ),
+        "\"Zzzz\" 3, \"aaaa\", \"liga\" 0"
+    );
+    assert_eq!(
+        one(
+            "font-variation-settings",
+            "\"wght\" 1, \"opsz\" 2, \"wght\" 3"
+        ),
+        "\"opsz\" 2, \"wght\" 3"
+    );
+    assert_eq!(one("font-variation-settings", "normal"), "normal");
+}
+
+#[test]
+fn spacing_normal_is_zero() {
+    // css-text-4: `normal` "computes to zero", and a zero letter-spacing
+    // resolves to `normal`; zero percent is a percentage, not that length.
+    assert_eq!(one("word-spacing", "normal"), "0px");
+    assert_eq!(one("letter-spacing", "normal"), "normal");
+    assert_eq!(one("letter-spacing", "0em"), "normal");
+    assert_eq!(one("letter-spacing", "0%"), "0%");
+    assert_eq!(one("letter-spacing", "1px"), "1px");
+    let s = chain(&ENV, &[&[]]);
+    let id = longhand("letter-spacing").unwrap() as usize;
+    assert_eq!(serialize_specified(&s[0].values[id]), "0px");
+}
+
+#[test]
+fn justify_items_legacy_inherits_legacy_values() {
+    // css-align-3 #justify-items-property.
+    let ji = |decls: &[&[(&str, &str)]]| value(&ENV, decls, "justify-items");
+    let legacy: &[(&str, &str)] = &[("justify-items", "legacy")];
+    assert_eq!(ji(&[legacy]), "normal");
+    assert_eq!(
+        ji(&[&[("justify-items", "legacy center")], legacy]),
+        "legacy center"
+    );
+    // `legacy` is the initial value, so it reaches every descendant.
+    assert_eq!(
+        ji(&[&[("justify-items", "right legacy")], &[], &[]]),
+        "legacy right"
+    );
+    assert_eq!(ji(&[&[("justify-items", "center")], legacy]), "normal");
+    assert_eq!(
+        ji(&[
+            &[("justify-items", "legacy left")],
+            &[("justify-items", "start")],
+            legacy
+        ]),
+        "normal"
+    );
+}
+
+#[test]
+fn flex_start_is_flow_start() {
+    // css-align-3 #positional-values, css-cascade-5 #value-aliasing: from
+    // parsing on, so in the specified value too.
+    assert_eq!(
+        serialize_specified(&spec("align-self", "flex-start")),
+        "flow-start"
+    );
+    assert_eq!(
+        serialize_specified(&spec("justify-content", "unsafe flex-end")),
+        "unsafe flow-end"
+    );
+    assert_eq!(one("align-items", "FLEX-END"), "flow-end");
+}
+
+#[test]
+fn a_second_auto_caret_color_is_omitted() {
+    // css-ui-4 #caret-color: omitting it means auto.
+    assert_eq!(one("caret-color", "#010203 auto"), "rgb(1, 2, 3)");
+    assert_eq!(
+        one("caret-color", "#010203 #040506"),
+        "rgb(1, 2, 3) rgb(4, 5, 6)"
+    );
+    assert_eq!(one("caret-color", "auto"), "auto");
+}

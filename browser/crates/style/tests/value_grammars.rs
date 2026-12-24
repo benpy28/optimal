@@ -504,3 +504,28 @@ fn color_keywords_match_css_color_4() {
         .collect();
     assert_eq!(ours, deprecated);
 }
+
+/// The keywords `flex-start` and `flex-end`, which are parsed as
+/// `flow-start` and `flow-end` wherever they appear, are only in the
+/// css-align-3 grammars that make them aliases, always next to the values
+/// they stand for.
+#[test]
+fn flex_start_is_only_a_legacy_value_alias() {
+    use optimal_style::property::{LONGHANDS, SHORTHANDS};
+    use optimal_style::values::table::{Def, PRODUCTIONS};
+    let aliased: Vec<&str> = PRODUCTIONS
+        .iter()
+        .filter_map(|p| match p.def {
+            Def::Prod(t) | Def::Prose(t, _) | Def::Rule { grammar: t, .. } => Some((p.name, t)),
+            _ => None,
+        })
+        .chain(LONGHANDS.iter().map(|l| (l.name, l.value)))
+        .chain(SHORTHANDS.iter().map(|s| (s.name, s.value)))
+        .filter(|(_, t)| t.contains("flex-start") || t.contains("flex-end"))
+        .map(|(name, t)| {
+            assert!(t.contains("flow-start | flow-end | flex-start | flex-end"));
+            name
+        })
+        .collect();
+    assert_eq!(aliased, ["content-position", "self-position"]);
+}
