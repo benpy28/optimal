@@ -14,12 +14,13 @@
 //!   ([`property`]) and custom properties.
 //! - [`values`] checks each declaration's value against its property's
 //!   grammar (css-values-4 2, with the math functions of 10 type-checked),
-//!   so an invalid value drops the declaration at parse time.
+//!   so an invalid value drops the declaration at parse time, types it
+//!   ([`values::specified`]) and computes it ([`values::computed`]).
 //!
 //! Known gaps, each for a later step: `@import` doesn't load sheets; the
 //! conditional group rules (`@media`, `@supports`, `@container`) and
-//! `@scope` are dropped; no computed values yet (a value is checked, not
-//! parsed into a typed value); arbitrary substitution functions (`var()`
+//! `@scope` are dropped; computed values don't cover every property's own
+//! rule yet (see conformance/README.md) and nothing needs layout; arbitrary substitution functions (`var()`
 //! and the rest) are not substituted, and a value holding one is accepted
 //! without checking the function's own arguments; grammars follow the
 //! level each spec in the table cites (no css-color-5, css-sizing-4,

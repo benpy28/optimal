@@ -344,3 +344,40 @@ cases passed locally). `crates/style/tests/scaling.rs` (with
 `CSS_SCALING=1`) times 14 hostile shapes (many rules, long selector lists,
 many classes, deep and wide trees, many layers, deep layers, deep nesting
 with many rules, long style attributes), which must grow linearly.
+
+## Computed values
+
+| Suite | Pinned commit | Passed | Notes |
+|---|---|---|---|
+| web-platform-tests `test_computed_value` calls in the same directories as the value tests | 6852422 | 1,221 / 1,572 (351 listed) | `crates/style/tests/wpt_computed.rs`: each page's `<style>` elements are its author sheets and its markup the tree; the case's declaration is added to `#target`'s `style` attribute, every element's values are computed root first, and `#target`'s resolved value, serialized, must be one the call accepts. No user-agent sheet, an 800×600 viewport, fallback font metrics. 231 shorthand cases, 462 cases of properties not in the table and 126 calls with a comparison function or non-literal arguments are counted, not run |
+
+The 351 listed cases are in `conformance/wpt-computed-expected.json`,
+each with its reason; the harness fails when a listed case passes.
+147 are values not valid here (the later spec levels and substitution
+functions the value tests list). 14 need layout: the resolved value of
+`padding` and `width` is the used value (cssom-1 #resolved-values), and a
+percentage needs the containing block. 180 are rules not built yet:
+`<position>` and gradient computation, counters, the sorted
+`font-feature-settings` and `font-variation-settings`, the `flex-start`
+legacy value aliases, `justify-items: legacy`, `letter-spacing` and
+`word-spacing`, `caret-color`, `palette-mix()`, and arbitrary
+substitution functions. 10 are errata, where the test disagrees with the
+spec text at 7027ab6:
+
+- `background-size: auto` computes and serializes as `auto auto`
+  (css-backgrounds-3 #bg-size-serialization) (5);
+- `font-style: oblique 0deg` stays `oblique 0deg`: the computed value is
+  "the keyword specified, plus angle in degrees if specified" (2);
+- `calc(10% + 0px)` keeps both terms: simplification only combines
+  identical units (1);
+- a first color stop at `0%` drops the `0%`, and `1.5708rad` is
+  `90.00021deg` to six decimal places, as in the serialization errata (2).
+
+Hand-worked cases (`values_computed_hand_worked.rs`) cover every length
+unit against odd font metrics and viewport sizes, canonical angles, math
+functions (relative units, kept percentages, NaN, infinity, ranges),
+integer rounding, colors and `currentcolor`, `font-size` keywords and
+relative sizes, font-relative units in font properties, the
+`font-weight` table's edges, `line-height`, border width snapping,
+`opacity`, and inheritance of computed values.
+
