@@ -17,14 +17,24 @@ if [ ! -d "$BUILD/limine" ]; then
 fi
 make -C "$BUILD/limine" >/dev/null
 
-# make_iso <kernel ELF> <output ISO> [kernel command line]
+# make_iso <kernel ELF> <output ISO> [kernel command line [microcode blob...]]
+# Each blob becomes a module with the string "microcode", its hash pinned in
+# limine.conf (the kernel refuses more than one).
 make_iso() {
     local kernel="$1" out="$2" cmdline="${3:-}"
+    shift 2; [ "$#" -gt 0 ] && shift
     local root
     root="$(mktemp -d "$BUILD/iso_root.XXXXXX")"
     mkdir -p "$root/boot/limine" "$root/EFI/BOOT"
     cp "$kernel" "$root/boot/optimal-kernel"
     sed "s|^\(    kernel_path:.*\)$|\1\n    cmdline: ${cmdline}|" boot/limine.conf > "$root/boot/limine/limine.conf"
+    local blob n=0
+    for blob in "$@"; do
+        cp "$blob" "$root/boot/microcode$n.bin"
+        printf '\n    module_path: boot():/boot/microcode%s.bin#%s\n    module_string: microcode\n' \
+            "$n" "$(b2sum "$blob" | cut -d' ' -f1)" >> "$root/boot/limine/limine.conf"
+        n=$((n + 1))
+    done
     cp "$BUILD"/limine/limine-bios.sys "$BUILD"/limine/limine-bios-cd.bin "$BUILD"/limine/limine-uefi-cd.bin "$root/boot/limine/"
     cp "$BUILD"/limine/BOOTX64.EFI "$BUILD"/limine/BOOTIA32.EFI "$root/EFI/BOOT/"
     xorriso -as mkisofs -R -r -J \
@@ -85,6 +95,12 @@ make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-notimer-lapic-legac
 # TSC is faked 2000 ppm fast the watchdog's fallback carries it across.
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-invariant-notimer-lapic.iso" "tscfake=invariant notimer=lapic"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-fast-notimer-lapic.iso" "tscfake=invariant,skew+2000 notimer=lapic"
+# CPU microcode (kernel/src/microcode.rs): made-up updates for a Haswell and
+# an EPYC Rome, the same blob cut short, and two blobs where one is allowed.
+python3 scripts/microcode-test-blob.py "$BUILD/microcode-test"
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode.iso" "" "$BUILD/microcode-test/good.bin"
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-cut.iso" "" "$BUILD/microcode-test/cut.bin"
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-twice.iso" "" "$BUILD/microcode-test/good.bin" "$BUILD/microcode-test/good.bin"
 for name in "${!CRASHTESTS[@]}"; do
     make_iso "$BUILD/optimal-kernel" "$BUILD/crash-$name.iso" "crashtest=$name"
 done
