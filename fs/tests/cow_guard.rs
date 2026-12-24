@@ -6,12 +6,13 @@
 //! every physical block the commit references (data, both copies of each
 //! metadata block, the chunk table), and the device then refuses to let
 //! any write touch a block of a *protected* commit unnoticed. Protected,
-//! as in the model: the newest commit and the ones before it, back to
-//! whichever comes later of the last commit mounted after a power cut (or
-//! a remount) and the commit K back from the newest.
+//! as in the model: the newest commit and the K commits before it, counted
+//! along the chain the volume went through, across remounts, fallbacks and
+//! commit attempts that failed.
 //!
 //! The workload: random operations, each followed by a commit (so every
-//! commit's blocks are listed), with remounts, and rounds where the drive
+//! commit's blocks are listed), with remounts, commits whose data or
+//! superblock write fails once and is retried, and rounds where the drive
 //! lies about flushes for 1 to K commits and then loses power, so mount
 //! falls back and the volume keeps working from the older commit.
 
@@ -31,6 +32,9 @@ struct Tally {
     unlisted: u64,
     writes: u64,
     fallbacks: u64,
+    /// Generation numbers used up by attempts that failed at a
+    /// superblock slot.
+    skipped: u64,
     /// Writes to a block that an older, no longer protected commit
     /// referenced: shows the guard ran while blocks were being reused.
     reused_writes: u64,
@@ -46,6 +50,8 @@ struct Guard {
     ever: BTreeSet<u64>,
     /// The device's superblock write count when the guard was armed.
     armed_at: u64,
+    /// Failures injected on this mount.
+    failed: u32,
 }
 
 impl Guard {
@@ -55,6 +61,7 @@ impl Guard {
             kept: VecDeque::new(),
             ever: BTreeSet::new(),
             armed_at: 0,
+            failed: 0,
         };
         g.check(h, "format", t);
         g
@@ -116,13 +123,16 @@ impl Guard {
         );
     }
 
-    /// Mount landed on `g`: it is on the media, so it is the oldest
-    /// commit protected from now on.
+    /// Mount landed on commit `g`: everything newer is gone, the commits
+    /// before it stay protected.
     fn mounted(&mut self, h: &mut Harness, what: &str) {
         self.verify_hits(h, what);
-        self.kept.clear();
         let g = h.fs().generation();
-        self.kept.push_back(Some(g));
+        while self.kept.back().is_some_and(|k| *k != Some(g)) {
+            self.kept.pop_back();
+        }
+        assert!(!self.kept.is_empty(), "{what}: mounted unknown commit {g}");
+        self.failed = 0;
         self.arm(h);
     }
 
@@ -139,7 +149,16 @@ impl Guard {
     }
 }
 
-fn step(h: &mut Harness, gd: &mut Guard, op: &Op, what: &str, t: &mut Tally) {
+/// A failure to inject into one commit.
+enum Fail {
+    /// Every write to this superblock slot (a block number).
+    Slot(u64),
+    /// The commit's n-th write request, once.
+    Write(u64),
+}
+
+/// Applies `op`, then commits, with `fail` injected into the commit.
+fn step(h: &mut Harness, gd: &mut Guard, op: &Op, fail: Option<Fail>, what: &str, t: &mut Tally) {
     // Blocks an older commit referenced that are no longer protected.
     let before: BTreeSet<u64> = gd
         .ever
@@ -148,11 +167,32 @@ fn step(h: &mut Harness, gd: &mut Guard, op: &Op, what: &str, t: &mut Tally) {
         .collect();
     h.fs().device_mut().trace = Some(Vec::new());
     h.apply(op).unwrap();
-    if matches!(op, Op::Remount) {
-        gd.mounted(h, what);
-    }
     gd.check(h, what, t);
+    // Few failures per mount: a failed data write condemns its
+    // neighbourhood and a failed slot is not used again, and a volume that
+    // runs out of either stops committing.
+    if matches!(op, Op::Remount) {
+        gd.failed = 0;
+    }
+    let g = h.fs().generation();
+    let faults = &mut h.fs().device_mut().faults;
+    match fail {
+        Some(Fail::Slot(b)) if gd.failed == 0 => {
+            faults.bad_blocks.insert(b);
+            gd.failed += 1;
+        }
+        Some(Fail::Write(n)) if gd.failed < 2 => {
+            let at = h.fs().device_mut().writes + n;
+            h.fs().device_mut().faults.fail_write_at = Some(at);
+            gd.failed += 1;
+        }
+        _ => {}
+    }
     h.apply(&Op::Commit).unwrap();
+    let faults = &mut h.fs().device_mut().faults;
+    faults.fail_write_at = None;
+    faults.bad_blocks.clear();
+    t.skipped += h.fs().generation().saturating_sub(g + 1);
     let trace = h.fs().device_mut().trace.take().unwrap_or_default();
     t.writes += trace.len() as u64;
     t.reused_writes += trace
@@ -174,10 +214,16 @@ fn case(seed: u64, enc: bool, t: &mut Tally) {
     for round in 0..4u64 {
         for i in 0..40 {
             let op = gen_op(&mut r, &h.model, &honest_cfg);
+            let fail = match r.below(8) {
+                0 => Some(Fail::Slot([0, 1, 4094, 4095][r.below(4) as usize])),
+                1 => Some(Fail::Write(r.below(6))),
+                _ => None,
+            };
             step(
                 &mut h,
                 &mut gd,
                 &op,
+                fail,
                 &format!("seed {seed:#x} round {round} op {i}"),
                 t,
             );
@@ -193,6 +239,7 @@ fn case(seed: u64, enc: bool, t: &mut Tally) {
                 &mut h,
                 &mut gd,
                 &op,
+                None,
                 &format!("seed {seed:#x} round {round} lie {n}"),
                 t,
             );
@@ -237,10 +284,11 @@ fn writes_never_touch_a_protected_commit() {
         case(seed, i % 2 == 1, &mut t);
     }
     eprintln!(
-        "cow guard: {} commits ({} unlisted), {} writes checked, {} fallbacks, {} writes reused blocks of older commits",
-        t.commits, t.unlisted, t.writes, t.fallbacks, t.reused_writes
+        "cow guard: {} commits ({} unlisted), {} writes checked, {} fallbacks, {} failed superblock writes, {} writes reused blocks of older commits",
+        t.commits, t.unlisted, t.writes, t.fallbacks, t.skipped, t.reused_writes
     );
     assert!(t.unlisted * 10 < t.commits, "too many unlisted commits");
     assert!(t.fallbacks >= 3, "too few fallbacks");
+    assert!(t.skipped >= 5, "too few superblock failures");
     assert!(t.reused_writes > 100, "too little reuse");
 }

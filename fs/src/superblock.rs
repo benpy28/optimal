@@ -496,6 +496,15 @@ impl Body {
         Ok((hh, body))
     }
 
+    /// Generation of the commit `n` before this one (0: this one), or 0
+    /// if the chain on record is shorter than that.
+    pub fn back(&self, n: u64) -> u64 {
+        if n == 0 {
+            return self.generation;
+        }
+        self.history.get(n as usize - 1).map_or(0, |h| h.generation)
+    }
+
     /// This commit's state without its history (a history entry).
     pub fn core(&self) -> Body {
         Body {

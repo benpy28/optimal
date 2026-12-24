@@ -46,7 +46,10 @@ The subtle part is reuse. Blocks freed while building commit T+1 are still
 referenced by T (and T is what we fall back to if T+1's superblock is torn).
 So freed blocks are *quarantined*: cleared in the bitmap (the bitmap must
 describe exactly what T+1 references), but not handed out until K = 8
-later commits have completed. The free log records each commit's
+later commits have completed. Commits are counted along the history in the
+superblock, not by generation number: a commit attempt that fails at a
+superblock, or a fallback, skips numbers, and a difference of numbers would
+release blocks up to that many commits early. The free log records each commit's
 quarantine, tagged with its generation, so it survives a remount. So the
 last 8 commits always stay fully intact on disk.
 
@@ -725,31 +728,24 @@ the file system track is done.
    code only compares keys). K4, the first storage.md target, copy-on-write
    never overwrites a live block: a write only goes to a block the
    allocator just handed out, so it is enough that the allocator never
-   hands out a block of a *protected* commit (the newest and the ones
-   before it, back to the later of the last mounted commit and the one K
-   back: exactly the commits the lying-drive promise lets mount land on).
-   `cow_model.rs` models the protocol (allocate, free, commit, power cut
-   and mount on any protected commit) with the real release rule
-   (`space::releases`, now shared by `Space::committed` and the space
-   planner) and K2's allocator contract, and Kani proves an invariant of
-   it inductive: it holds on a fresh volume, and from any state meeting it
-   (any generation numbers, clock readings, minimum quarantine time and
-   number of protected commits) allocating, freeing, recording a commit,
-   releasing a batch and mounting each keep it, and no allocation takes a
-   protected block. So it holds for runs of any length. The model's sets
-   are masks over 4 blocks (every rule acts on each block on its own; the
-   count only bounds how many batches are held). Six harnesses, about 3
-   minutes. Releasing a batch one commit early, an allocator that ignores
-   the quarantine and numbering a commit after a fallback below the lost
-   ones each made a proof fail, and so did protecting K + 2 commits
-   instead of K + 1 (the window is exact). The glue to the device is
-   checked on the real code by `tests/cow_guard.rs`: after every commit
-   fsck lists every physical block it references, and the simulated device
-   flags any write to a block of a protected commit, through random
-   operations, remounts and lying-drive power cuts that make mount fall
-   back. Releasing one commit early, a quarantine check that skips a batch
-   (data or metadata) and freeing a committed block at once each made the
-   guard or fsck fail. Open: the second target, atomic commits. `RangeSet` is left
+   hands out a block of a *protected* commit (the newest and the K before
+   it, counted along the chain across mounts and fallbacks).
+   `cow_model.rs` models the protocol (allocate, free, commit, a commit
+   attempt that fails and uses up its number, mount on any protected
+   commit) with the real release rule (`space::releases`, shared by
+   `Space::committed` and the space planner) and K2's allocator contract.
+   Kani proves an invariant of it inductive: it holds on a fresh volume,
+   each step keeps it from any state that meets it, and no allocation
+   takes a protected block. So it holds for runs of any length. The
+   model's sets are masks over 4 blocks (every rule acts on each block on
+   its own; the count only bounds how many batches are held). Seven
+   harnesses. That the real code behaves as modelled is tested, not
+   proved: in `tests/cow_guard.rs` fsck lists every physical block each
+   commit references, and the simulated device flags any write to a block
+   of a protected commit, through random operations, remounts, failed
+   data and superblock writes, and lying-drive power cuts that make mount
+   fall back. A commit made inside an operation can't be listed; the test
+   requires those to be under 10%. Open: the second target, atomic commits. `RangeSet` is left
    to the seeded tests: Kani did not finish two operations on its
    `BTreeMap` in 40 minutes.
 4. Inline data for small files and an AES-GCM-style suite.

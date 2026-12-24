@@ -131,7 +131,8 @@ pub struct CrashDevice {
     /// the `sb_writes` count when it was issued.
     pub guard_hits: Vec<(u64, u64)>,
     /// Superblock write groups so far: runs of consecutive writes to the
-    /// superblock slots (each commit makes one), so a test can tell which
+    /// superblock slots (each commit makes one; one that hits
+    /// `fail_write_at` or a bad block is not counted), so a test can tell which
     /// commit's transaction a write belonged to.
     pub sb_writes: u64,
     last_write_sb: bool,
@@ -139,6 +140,15 @@ pub struct CrashDevice {
 }
 
 impl CrashDevice {
+    /// A write failed. If it was to a superblock slot, its commit did not
+    /// land, so its group does not count.
+    fn uncount_sb(&mut self, sb: bool) {
+        if sb {
+            self.sb_writes -= 1;
+            self.last_write_sb = false;
+        }
+    }
+
     pub fn new(blocks: u64, seed: u64) -> Self {
         CrashDevice {
             durable: vec![0; blocks as usize * BLOCK_SIZE],
@@ -332,9 +342,8 @@ impl BlockDevice for CrashDevice {
             t.push((block, n));
         }
         let sb = block < 2 || block + n > self.blocks - 2;
-        if sb && !self.last_write_sb {
-            self.sb_writes += 1;
-        }
+        let first_sb = sb && !self.last_write_sb;
+        self.sb_writes += first_sb as u64;
         self.last_write_sb = sb;
         let at = self.sb_writes;
         self.guard_hits
@@ -343,6 +352,7 @@ impl BlockDevice for CrashDevice {
             if self.faults.fail_write_persists {
                 self.faults.bad_blocks.extend(block..block + n);
             }
+            self.uncount_sb(sb);
             return Err(IoError::Failed);
         }
         if self.faults.all_writes_fail
@@ -353,6 +363,7 @@ impl BlockDevice for CrashDevice {
                 .next()
                 .is_some()
         {
+            self.uncount_sb(sb);
             return Err(IoError::Failed);
         }
         if self.faults.write_error_one_in > 0 && self.rng.chance(1, self.faults.write_error_one_in)

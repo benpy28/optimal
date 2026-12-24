@@ -46,19 +46,23 @@ const WORDS: usize = BLOCK_SIZE / 8;
 pub const QUARANTINE_COMMITS: u64 = 8;
 
 /// Whether a quarantine batch, freed by commit `batch_gen` at `batch_ns`,
-/// leaves the quarantine once commit `generation` is durable at `now_ns`:
-/// only when it is at least [`QUARANTINE_COMMITS`] commits and `min_ns`
-/// old. The one rule for both [`Space::committed`] and the space planner,
-/// and the rule the copy-on-write proofs (`cow_model.rs`) check.
+/// leaves the quarantine once a new commit is durable at `now_ns`: only
+/// when at least [`QUARANTINE_COMMITS`] commits followed the one that
+/// freed it, and `min_ns` passed. `kth_back` is the generation of the
+/// commit [`QUARANTINE_COMMITS`] before the new one (0 if there is none,
+/// see [`Body::back`](crate::superblock::Body::back)). Commits are counted,
+/// not generation numbers: failed attempts and fallbacks skip numbers, and
+/// a difference of numbers would then release blocks too early. The one
+/// rule for both [`Space::committed`] and the space planner, and the rule
+/// the copy-on-write proofs (`cow_model.rs`) check.
 pub(crate) fn releases(
-    generation: u64,
+    kth_back: u64,
     batch_gen: u64,
     now_ns: i64,
     batch_ns: i64,
     min_ns: i64,
 ) -> bool {
-    generation.saturating_sub(batch_gen) >= QUARANTINE_COMMITS
-        && now_ns.saturating_sub(batch_ns) >= min_ns
+    batch_gen <= kth_back && now_ns.saturating_sub(batch_ns) >= min_ns
 }
 
 const LOG_MAGIC: u32 = 0x474f_4c46; // "FLOG"
@@ -1177,13 +1181,13 @@ impl Space {
         chunk_shift: u32,
         (chunk_root, chunk_depth): (BlockPtr, u32),
         (space_root, free_log): (BlockPtr, BlockPtr),
-        generation: u64,
+        (generation, kth_back): (u64, u64),
         time_ns: i64,
     ) -> Result<Space> {
         let mut s = Space::open(io, self.total, chunk_shift, chunk_root, chunk_depth)?;
         s.attach(io, space_root, free_log)?;
         s.quarantine_min_ns = self.quarantine_min_ns;
-        s.committed(generation, time_ns);
+        s.committed(generation, kth_back, time_ns);
         s.bad = self.bad.clone();
         s.cursor = self.cursor;
         Ok(s)
@@ -1418,10 +1422,10 @@ impl Space {
         Ok((self.root_ptr, next, chunk_root))
     }
 
-    /// Called once commit `generation` is durable. This commit's frees join
-    /// the quarantine; batches that are both at least
+    /// Called once commit `generation` is durable; `kth_back` is as in
+    /// [`releases`]. This commit's frees join the quarantine; batches that are both at least
     /// [`QUARANTINE_COMMITS`] commits and `quarantine_min_ns` old leave it.
-    pub fn committed(&mut self, generation: u64, now_ns: i64) {
+    pub fn committed(&mut self, generation: u64, kth_back: u64, now_ns: i64) {
         self.alloc_now = RangeSet::new();
         let set = core::mem::take(&mut self.freed_now);
         let lset = core::mem::take(&mut self.freed_now_l);
@@ -1443,7 +1447,7 @@ impl Space {
         }
         while let Some(h) = self.held.front() {
             if releases(
-                generation,
+                kth_back,
                 h.generation,
                 now_ns,
                 h.time_ns,

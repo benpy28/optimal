@@ -796,8 +796,12 @@ impl<D: BlockDevice> Filesystem<D> {
                 }
             };
             floor = floor.max(body.generation);
-            for h in &body.history {
-                commits.push((h.clone(), c.header.clone(), master.clone(), true));
+            // An entry's own history is the entries after it, so a commit
+            // mounted from the ring keeps its place in the chain.
+            for (i, h) in body.history.iter().enumerate() {
+                let mut h = h.clone();
+                h.history = body.history[i + 1..].to_vec();
+                commits.push((h, c.header.clone(), master.clone(), true));
             }
             commits.push((body, c.header.clone(), master, false));
         }
@@ -1347,6 +1351,12 @@ impl<D: BlockDevice> Filesystem<D> {
         let mut released = 0;
         let first = self.txn_generation();
         for j in 0..=k {
+            // The commit k before the j-th one from now.
+            let kth_back = if j < k {
+                self.body.back(k - 1 - j)
+            } else {
+                first + j - k
+            };
             let new = l.saturating_sub(slots).div_ceil(cb);
             let cost = 2 * cb * new + 2 * p;
             if avail < cost {
@@ -1354,10 +1364,9 @@ impl<D: BlockDevice> Filesystem<D> {
             }
             avail -= cost;
             slots = slots + new * cb - l;
-            let generation = first + j;
             while let Some(h) = s.held.get(released) {
                 let rel = crate::space::releases(
-                    generation,
+                    kth_back,
                     h.generation,
                     now,
                     h.time_ns,
@@ -2786,7 +2795,7 @@ impl<D: BlockDevice> Filesystem<D> {
             self.header.chunk_shift,
             (b.chunk_root, b.chunk_depth),
             (b.space_root, b.free_log),
-            b.generation,
+            (b.generation, b.back(crate::space::QUARANTINE_COMMITS)),
             b.commit_time_ns,
         )?;
         for op in &self.store.log {
@@ -3054,7 +3063,13 @@ impl<D: BlockDevice> Filesystem<D> {
                 .space
                 .oldest_held()
                 .unwrap_or(generation)
-                .min(generation.saturating_sub(crate::space::QUARANTINE_COMMITS - 1))
+                // The oldest of the last K commits, this one included (it
+                // is K - 2 before the last one). With fewer on record, the
+                // last commit's window still holds.
+                .min(match self.body.back(crate::space::QUARANTINE_COMMITS - 2) {
+                    0 => self.body.window_gen,
+                    g => g,
+                })
                 .max(1),
             log_start: self.ilog.next_start(),
             // Generation 0 is format's starting state, never a commit.
@@ -3090,7 +3105,11 @@ impl<D: BlockDevice> Filesystem<D> {
         self.header.generation = generation;
         self.ilog.committed(generation, body.log_start);
         self.body = body;
-        self.store.space.committed(generation, now);
+        self.store.space.committed(
+            generation,
+            self.body.back(crate::space::QUARANTINE_COMMITS),
+            now,
+        );
         self.txn_dirty = false;
         self.txn_data = 0;
         self.txn_meta = 0;

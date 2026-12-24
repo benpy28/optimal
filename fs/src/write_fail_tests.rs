@@ -280,3 +280,90 @@ fn a_bad_region_of_several_groups_is_written_around() {
     assert_eq!(fs.read(ino, 0, &mut buf).unwrap(), buf.len());
     assert!(buf.iter().all(|&x| x == 7));
 }
+
+/// Quarantine counts commits, not generation numbers. A commit attempt
+/// that fails at a superblock uses up a number (the retry is numbered
+/// above it), and that must not release freed blocks a commit early: the
+/// K commits after a free, and the one before it, must all stay intact.
+#[test]
+fn skipped_generations_do_not_shorten_the_quarantine() {
+    let k = crate::space::QUARANTINE_COMMITS;
+    let mut fs = fresh();
+    let ino = fs.create(ROOT_INO, b"old", 0o644).unwrap();
+    fs.write(ino, 0, &[9u8; 40_000]).unwrap();
+    fs.commit().unwrap();
+    let live = crate::fsck::check(&mut fs, true).unwrap().live_blocks;
+    fs.unlink(ROOT_INO, b"old").unwrap();
+    fs.commit().unwrap(); // commit 1 without the file
+    let held = |fs: &Filesystem<CrashDevice>| -> alloc::collections::BTreeSet<u64> {
+        let r = fs.store.space.held_ranges();
+        r.into_iter().flat_map(|(s, l)| s..s + l).collect()
+    };
+    let freed: Vec<u64> = held(&fs).intersection(&live).copied().collect();
+    assert!(freed.len() >= 10);
+    let mut skipped = 0;
+    for n in 2..=k + 1 {
+        fs.create(ROOT_INO, alloc::format!("c{n}").as_bytes(), 0o644)
+            .unwrap();
+        let g = fs.generation();
+        if n == 3 {
+            // A slot this commit writes fails, whichever pair it uses.
+            let slot = crate::superblock::slots_for_gen(g + 1)[0];
+            let at = crate::superblock::slot_addr(slot, 4096);
+            fs.device_mut().faults.bad_blocks.insert(at);
+            fs.commit().unwrap();
+            fs.device_mut().faults.bad_blocks.remove(&at);
+        } else {
+            fs.commit().unwrap();
+        }
+        skipped += fs.generation() - g - 1;
+        // Recovery verifies every one of the last K commits.
+        assert!(fs.body.window_gen <= fs.body.back(k - 1).max(1));
+        let now = held(&fs);
+        let kept = freed.iter().filter(|b| now.contains(b)).count();
+        if n <= k {
+            assert_eq!(kept, freed.len(), "released after only {n} commits");
+        } else {
+            assert_eq!(kept, 0, "still held after {n} commits");
+        }
+    }
+    assert_eq!(skipped, 1, "the failed attempt used up one number");
+}
+
+/// A commit found in another one's history ring keeps its place in the
+/// chain: mounted from there, it still lists the commits before it, and
+/// they stay quarantined.
+#[test]
+fn a_commit_mounted_from_the_ring_keeps_its_history() {
+    let mut fs = fresh();
+    for i in 0..12u32 {
+        fs.create(ROOT_INO, alloc::format!("f{i}").as_bytes(), 0o644)
+            .unwrap();
+        fs.commit().unwrap();
+    }
+    let want = fs.body.clone();
+    fs.device_mut().lying_flush = true;
+    for i in 12..15u32 {
+        fs.create(ROOT_INO, alloc::format!("f{i}").as_bytes(), 0o644)
+            .unwrap();
+        fs.commit().unwrap();
+    }
+    // Every superblock write landed, nothing else did.
+    let mut dev = fs.into_device();
+    let others: Vec<u64> = (2..4094).collect();
+    let img = dev.lost_writes_image_steered(&[0, 1, 4094, 4095], &others);
+    let fs = Filesystem::mount(
+        CrashDevice::from_image(img, 1),
+        &crate::fs::MountOptions::default(),
+        &mut Rng::new(3),
+        Box::new(ZeroClock),
+    )
+    .unwrap();
+    assert_eq!(fs.body.generation, want.generation);
+    // The newest commit's ring holds K entries, 3 of them newer or equal.
+    let n = crate::superblock::HISTORY - 3;
+    assert_eq!(fs.body.history.len(), n);
+    for i in 1..=n as u64 {
+        assert_eq!(fs.body.back(i), want.back(i));
+    }
+}
