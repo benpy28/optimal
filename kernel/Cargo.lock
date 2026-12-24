@@ -38,6 +38,7 @@ dependencies = [
  "optimal-mm",
  "optimal-pci",
  "optimal-time",
+ "optimal-ucode",
 ]
 
 [[package]]
@@ -53,4 +54,8 @@ dependencies = [
 
 [[package]]
 name = "optimal-time"
+version = "0.0.1"
+
+[[package]]
+name = "optimal-ucode"
 version = "0.0.1"

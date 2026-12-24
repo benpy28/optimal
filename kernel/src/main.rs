@@ -19,6 +19,7 @@ mod crashtest;
 mod irq;
 #[cfg(feature = "ktest")]
 mod ktest;
+mod microcode;
 mod mm;
 mod pci;
 mod serial;
@@ -95,6 +96,9 @@ extern "C" fn kmain_on_own_tables() -> ! {
         l.direct_map,
         l.boot_stack_top
     );
+    // Before anything is decided from the CPU's features or its microcode
+    // revision (the timer's erratum check, and later the mitigations).
+    microcode::report(&microcode::init(info));
     acpi::report(acpi::init(info));
     #[cfg(feature = "ktest")]
     if let Some(words) = boot::arg(info.cmdline(), "irqdirt") {

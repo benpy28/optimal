@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use optimal_mm::PAGE_SIZE;
 use optimal_mm::frames::FreeError;
 
-use crate::bootinfo::{self, Kind};
+use crate::bootinfo::{self, Kind, Microcode};
 use crate::ktest;
 use crate::mm::LOW_MEMORY_END;
 use crate::mm::frames::{self, phys_to_virt, virt_to_phys};
@@ -16,7 +16,8 @@ const MAGIC: u64 = 0x0b71_3a1f_5eed_f00d;
 
 /// Memory the allocator may hand out: usable, the bootloader's (reclaimed
 /// once the kernel runs on its own page tables), or ACPI reclaimable memory
-/// (reclaimed once the tables are copied), except the FACS's pages.
+/// (reclaimed once the tables are copied), except the FACS's pages and the
+/// CPU microcode module's.
 fn usable(phys: u64) -> bool {
     let in_facs = match crate::acpi::get() {
         Ok(a) => a.facs.is_some_and(|(s, e)| {
@@ -24,9 +25,14 @@ fn usable(phys: u64) -> bool {
         }),
         Err(_) => false,
     };
+    let in_microcode = match bootinfo::get().microcode {
+        Microcode::At { phys: s, len } => s < phys + PAGE_SIZE && phys < s + len,
+        _ => false,
+    };
     bootinfo::get().memory_map().iter().any(|e| {
         let allocatable = match e.kind {
-            Kind::Usable | Kind::BootloaderReclaimable => true,
+            Kind::Usable => true,
+            Kind::BootloaderReclaimable => !in_microcode,
             Kind::AcpiReclaimable => !in_facs,
             _ => false,
         };

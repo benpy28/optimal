@@ -153,6 +153,7 @@ struct DescriptorTablePointer {
 pub const VEC_NMI: u64 = 2;
 pub const VEC_BREAKPOINT: u64 = 3;
 pub const VEC_DOUBLE_FAULT: u64 = 8;
+pub const VEC_GENERAL_PROTECTION: u64 = 13;
 pub const VEC_PAGE_FAULT: u64 = 14;
 pub const VEC_MACHINE_CHECK: u64 = 18;
 
@@ -191,6 +192,9 @@ extern "C" fn dispatch(frame: &mut InterruptFrame) {
     match frame.vector {
         VEC_BREAKPOINT => {
             BREAKPOINTS.fetch_add(1, Ordering::SeqCst);
+        }
+        VEC_GENERAL_PROTECTION if let Some(rip) = cpu::msr_recovery(frame.rip) => {
+            frame.rip = rip;
         }
         v if v < 32 => crash(frame),
         // Hardware interrupts, IPIs and anything stray (crate::irq).
