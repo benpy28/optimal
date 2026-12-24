@@ -28,7 +28,6 @@ use crate::device::{BLOCK_SIZE, BlockDevice};
 use crate::error::{Error, Result};
 use crate::io::{Io, zero_block};
 use crate::ptr::BlockPtr;
-use alloc::vec;
 use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 8] = *b"OPTMLFS\x01";
@@ -496,6 +495,15 @@ impl Body {
         Ok((hh, body))
     }
 
+    /// Generation of the commit `n` before this one (0: this one), or 0
+    /// if the chain on record is shorter than that.
+    pub fn back(&self, n: u64) -> u64 {
+        if n == 0 {
+            return self.generation;
+        }
+        self.history.get(n as usize - 1).map_or(0, |h| h.generation)
+    }
+
     /// This commit's state without its history (a history entry).
     pub fn core(&self) -> Body {
         Body {
@@ -628,80 +636,152 @@ pub fn open_body(c: &Candidate, sealer: &Sealer) -> Result<Body> {
     Ok(body)
 }
 
-/// Writes the superblock copies for `body.generation`, with a flush before (so
-/// everything it points to is durable first) and after (so the commit is
-/// durable when this returns).
+/// Writes the superblock copies for `body.generation`. [`Slots`] picks the
+/// slots and their order.
 ///
-/// With `all_slots`, the other pair is then overwritten with this commit
-/// too (after the first pair is durable), so no older or stray copy is
-/// left anywhere: used after mount fell back past newer copies, and for
-/// replay-counter bumps.
+/// With `all_slots`, every slot that takes writes gets this commit, so no
+/// older or stray copy is left anywhere: used after mount fell back past
+/// newer copies, and for replay-counter bumps.
+///
+/// `Ok` means the commit is durable. `Ok(false)`: on fewer slots than
+/// asked for, because a write or flush failed after it was already safe.
 pub fn commit<D: BlockDevice>(
     io: &mut Io<D>,
     header: &Header,
     body: &Body,
     all_slots: bool,
-    dead: &mut u8,
-) -> Result<()> {
-    io.flush()?;
+    slots: &mut Slots,
+) -> Result<bool> {
     let total = io.num_blocks();
-    let waves = plan_waves(body.generation, all_slots, *dead)?;
-    for wave in &waves {
-        for &slot in wave {
+    slots.commit(body.generation, all_slots, |op| match op {
+        SlotOp::Write(slot) => {
             let b = encode(header, body, slot, &mut io.sealer);
-            if let Err(e) = io.write_now(slot_addr(slot, total), &b[..]) {
-                // A slot cannot move: it is not written again on this
-                // mount, and the retry writes around it.
-                *dead |= 1 << slot;
+            io.write_now(slot_addr(slot, total), &b[..])
+        }
+        SlotOp::Flush => io.flush(),
+    })
+}
+
+/// One device operation of a superblock commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotOp {
+    Write(u32),
+    Flush,
+}
+
+/// What this mount knows about the four superblock slots (bit per slot).
+///
+/// Two rules make a commit atomic whatever fails. While the new commit is
+/// not yet durable anywhere, some `sure` slot has no write in flight, so
+/// mount finds the last commit. Once a flush has made the new commit
+/// durable on one slot it *is* the last commit: a failure after that
+/// costs copies, never the commit. (Undoing it would leave the commit
+/// before it only in a history ring, which has no intent log, and lose
+/// what fsync had promised.) The Kani proofs in `slot_proofs` check both
+/// for [`Slots::commit`] from every state, with any write or flush failing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Slots {
+    /// A write to the slot failed: commits write around it. A superblock
+    /// cannot move, and what the slot holds now is unknown.
+    pub dead: u8,
+    /// The slot durably holds a whole copy of the last commit. (When mount
+    /// fell back to a commit no slot has a copy of: a copy that lists it
+    /// in its history.) Never a slot in `dead`.
+    pub sure: u8,
+}
+
+impl Slots {
+    /// The slots commit `generation` writes first, as a mask: one or two
+    /// live slots, never all the `sure` ones.
+    ///
+    /// Slots that are not `sure` go first: the commit's own pair if it
+    /// can, else the other pair, else what there is. If every live slot is
+    /// `sure`, it is the live part of the own pair when a slot of the
+    /// other pair stays outside it, else one slot. With nothing failing, a
+    /// normal commit writes its own pair, as the previous commit is `sure`
+    /// on the other one.
+    ///
+    /// Fewer than two live slots: refused with [`Error::DeviceFailing`]
+    /// before any write, as the one copy overwritten in place could be
+    /// torn with nothing to fall back to.
+    pub fn first_wave(&self, generation: u64) -> Result<u8> {
+        let live = !self.dead & 0xf;
+        if live.count_ones() < 2 {
+            return Err(Error::DeviceFailing);
+        }
+        let own = slots_for_gen(generation)
+            .iter()
+            .fold(0u8, |m, s| m | 1 << s);
+        let other = own ^ 0xf;
+        let free = live & !self.sure;
+        Ok(if free & own == own {
+            own
+        } else if free & other == other {
+            other
+        } else if free != 0 {
+            // Not a whole pair, so at most one slot of each.
+            free
+        } else if live & own != 0 && live & other != 0 {
+            live & own
+        } else {
+            1 << live.trailing_zeros()
+        })
+    }
+
+    /// Runs the superblock part of commit `generation`.
+    ///
+    /// A flush comes first, so everything the superblock points at is
+    /// durable, then the [`first wave`](Slots::first_wave) and its flush.
+    /// Up to here a failure is an error: the last commit stands, and this
+    /// one may or may not be on a slot. After it the commit is durable, and
+    /// goes on to a second live slot if it has only one, or to every other
+    /// live slot with `all_slots`. Failures there are not errors but
+    /// return `Ok(false)`.
+    pub fn commit(
+        &mut self,
+        generation: u64,
+        all_slots: bool,
+        mut op: impl FnMut(SlotOp) -> Result<()>,
+    ) -> Result<bool> {
+        op(SlotOp::Flush)?;
+        let first = self.first_wave(generation)?;
+        self.sure &= !first;
+        for slot in 0..4u32 {
+            if first & (1 << slot) == 0 {
+                continue;
+            }
+            if let Err(e) = op(SlotOp::Write(slot)) {
+                self.dead |= 1 << slot;
                 return Err(e);
             }
         }
-        io.flush()?;
-    }
-    Ok(())
-}
+        op(SlotOp::Flush)?;
+        // Durable: this is the last commit now, and only these have it.
+        self.sure = first;
 
-/// The superblock slots a commit writes, in waves: each wave is written,
-/// then flushed, before the next starts.
-///
-/// With every slot working: a normal commit writes its own pair in one
-/// wave (the other pair keeps the previous commit); with `all_slots`, the
-/// front slots (0, 1) then the back slots (2, 3), so a power cut tearing
-/// every write in flight still leaves a whole wave intact.
-///
-/// With slots in `dead` (bit per slot; a write to it failed on this
-/// mount), each wave is one slot, so at most one copy is ever in flight:
-/// the commit's own live slots first, then live slots of the other pair
-/// until two copies are written (all live slots with `all_slots`). Every
-/// commit thus still lands on two slots, and a cut part way leaves either
-/// the new commit or the previous one whole on some slot. Fewer than two
-/// live slots: refused with [`Error::DeviceFailing`] before any write, as
-/// one copy overwritten in place could be torn with nothing to fall back
-/// to.
-pub fn plan_waves(generation: u64, all_slots: bool, dead: u8) -> Result<Vec<Vec<u32>>> {
-    let live = |s: &u32| dead & (1 << s) == 0;
-    if dead & 0xf == 0 {
-        return Ok(if all_slots {
-            vec![vec![0, 1], vec![2, 3]]
-        } else {
-            vec![slots_for_gen(generation).to_vec()]
-        });
+        let mut wrote = 0u8;
+        let mut complete = true;
+        for slot in 0..4u32 {
+            let enough = !all_slots && (first | wrote).count_ones() >= 2;
+            if enough || (first | self.dead) & (1 << slot) != 0 {
+                continue;
+            }
+            if op(SlotOp::Write(slot)).is_ok() {
+                wrote |= 1 << slot;
+            } else {
+                self.dead |= 1 << slot;
+                complete = false;
+            }
+        }
+        if wrote != 0 {
+            if op(SlotOp::Flush).is_ok() {
+                self.sure |= wrote;
+            } else {
+                complete = false;
+            }
+        }
+        Ok(complete)
     }
-    let own = slots_for_gen(generation);
-    let other = [own[0] ^ 1, own[1] ^ 1];
-    let mut order: Vec<u32> = own
-        .iter()
-        .chain(other.iter())
-        .copied()
-        .filter(live)
-        .collect();
-    if order.len() < 2 {
-        return Err(Error::DeviceFailing);
-    }
-    if !all_slots {
-        order.truncate(2);
-    }
-    Ok(order.into_iter().map(|s| vec![s]).collect())
 }
 
 /// Bytes of one history entry / the core of a body.

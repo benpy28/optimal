@@ -236,6 +236,20 @@ impl<D: BlockDevice> Io<D> {
         r
     }
 
+    /// The recorded repairs, still queued: what [`Io::restore_repairs`]
+    /// puts back if the commit about to write them fails.
+    pub fn repairs(&self) -> BTreeMap<u64, Repair> {
+        self.repairs.clone()
+    }
+
+    /// Queues `repairs` again. They must have been recorded before the
+    /// failed commit wrote anything, so they are about blocks of the last
+    /// commit, which still stands.
+    pub fn restore_repairs(&mut self, repairs: BTreeMap<u64, Repair>) {
+        self.bad_seen.extend(repairs.keys().copied());
+        self.repairs.extend(repairs);
+    }
+
     pub fn discard_repairs(&mut self) {
         self.repairs.clear();
         self.bad_seen.clear();

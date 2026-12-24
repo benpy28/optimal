@@ -42,11 +42,24 @@ Until step 3 lands, every older superblock still points at an intact tree,
 so a power cut at any moment leaves the volume at the old commit or the new
 one. That is the only guarantee the design needs from the disk.
 
+This has to hold after failed writes too, when some slots are torn or
+unknown. Each mount tracks which slots durably hold the last commit
+(`superblock::Slots`), and two rules pick the slots a commit writes. Until
+the new commit is durable somewhere, one slot known to hold the last
+commit has no write in flight. And once a flush has made the new commit
+durable on one slot, it *is* the last commit: a write or flush that fails
+after that costs a copy, not the commit. Treating that as a failed commit
+would leave the previous commit only in a history ring, whose entries have
+no intent log, and lose what fsync had promised since it.
+
 The subtle part is reuse. Blocks freed while building commit T+1 are still
 referenced by T (and T is what we fall back to if T+1's superblock is torn).
 So freed blocks are *quarantined*: cleared in the bitmap (the bitmap must
 describe exactly what T+1 references), but not handed out until K = 8
-later commits have completed. The free log records each commit's
+later commits have completed. Commits are counted along the history in the
+superblock, not by generation number: a commit attempt that fails at a
+superblock, or a fallback, skips numbers, and a difference of numbers would
+release blocks up to that many commits early. The free log records each commit's
 quarantine, tagged with its generation, so it survives a remount. So the
 last 8 commits always stay fully intact on disk.
 
@@ -63,7 +76,12 @@ window (the *window generation* in the superblock), data included, and
 falls back to an older candidate if anything is missing. Copy-on-write
 makes that check cheap: everything a recent commit changed sits under
 pointers with recent births, so older subtrees are skipped unread. A clean
-unmount sets a flag that skips the check. After a fallback, new commits are
+unmount sets a flag that skips the check. The flag goes on a commit of its
+own, after the pending changes are committed, tried once and with nothing
+written after it: a failed attempt can still be on disk, and a retry would
+reuse its blocks, so a flagged attempt with a retry after it could be
+mounted unchecked with overwritten blocks. If that one attempt fails the
+next mount runs the check. After a fallback, new commits are
 numbered above every copy on disk and the first is written to all four
 slots. Losses more than 8 commits back are outside the promise and go to
 the rescue mount. Full commits are rate-limited by the VFS (fsync bursts go
@@ -394,11 +412,12 @@ file system only ever retries at a new block. In this crate:
 - **Superblock slots that fail are written around.** A slot is a fixed
   block and cannot move, so a slot whose write fails is not written again
   on this mount (a later mount, or a commit on a degraded volume, tries it
-  again), and the retry writes around it. With a dead slot every commit
-  still lands on two slots: its own pair's live slots, then live slots of
-  the other pair, one slot per flushed wave, so at most one copy is in
-  flight and a power cut leaves either the new commit or the previous one
-  whole on some slot. With fewer than two live slots the commit is refused
+  again), and the retry writes around it. Slots not known to hold the last
+  commit are written first: the commit's own pair if it can, else the other
+  pair, else what there is. If every live slot holds it, one of them at
+  least stays out of the first wave. A commit that got one copy in the
+  first wave then writes a second live slot, trying each until one works.
+  If none does it stands on that one copy, and the next commit is refused
   before any write and the volume degrades (`Error::DeviceFailing`):
   overwriting the one copy left in place could tear it with nothing to fall
   back to. A dead slot may keep an old copy; it is older than every live
@@ -460,6 +479,19 @@ the heaviest testing in the project:
   in the available count, a mid-transaction rebuild reproducing the space
   map exactly, the attempt bound and the bad-set limit. 18 hand mutations
   of the safeguards, 18 caught.
+- **Atomic commits after failures** (`tests/commit_atomic.rs`): a commit
+  meets superblock writes that fail and leave the slot torn (every subset
+  of the four slots) or a failed flush (each of its flushes, with and
+  without failing slots), the device recovers, and the next commit is cut
+  at every write point with every superblock write in flight torn. Mount
+  must give the last commit or the new one, and never less than fsync
+  promised. The same for a power cut after the failed commit and then the
+  next mount and its first commit, and for an unmount with a failing slot.
+  This found three bugs, all needing failed superblock writes or flushes
+  and then a power cut or remount: a volume with no intact superblock,
+  fsynced data lost, and a clean-flagged volume with overwritten metadata.
+  16 hand mutations of the rules, 16 caught: 11 by the Kani proof of the
+  slot choice, 5 by tests.
 - **Operations failing part way** (`tests/op_undo.rs`): a random workload
   with snapshots, remounts, frequent commits and the node cache dropped
   before each operation fails the k-th and (k+1)-th device read of every
@@ -467,10 +499,11 @@ the heaviest testing in the project:
   half as damaged data. After each failure the volume is not stopped, the
   live tree and every snapshot equal the model before the operation, a
   commit and fsck are clean, and the operation retried succeeds. Unit
-  tests (`src/op_undo_tests.rs`): hand-worked superblock wave plans, a
+  tests (`src/op_undo_tests.rs`): hand-worked superblock slot choices, a
   slot dead for good (each later commit on two other slots, remount finds
-  it again), two dead slots, three dead slots (degraded, changes readable,
-  a commit lands them once the device works), an unlink failing at each
+  it again), two dead slots, three dead slots (that commit lands on
+  the fourth, the next degrades, changes readable, a commit lands them once
+  the device works), an unlink failing at each
   read point after its data was released (data intact, fsck exact; also
   under a snapshot, then deleting the snapshot), a truncate failing part
   way (dirty data untouched), a commit whose data flush fails at each read
@@ -605,10 +638,13 @@ the heaviest testing in the project:
   Snapshot operations keep whole trees instead: they replace trees and
   free blocks still referenced, which an item log can't express.
 - A superblock slot whose write fails is written around for the mount,
-  with each commit still on two slots, one per flushed wave. Rejected:
+  with each commit still on two slots while two take writes. Rejected:
   persisting dead slots (format change; a mount retries them, which costs
-  one failed attempt); allowing a single live slot (an in-place overwrite
-  of the only copy can tear).
+  one failed attempt); starting a commit with a single live slot (an
+  in-place overwrite of the only copy can tear); choosing slots by
+  generation parity alone (after failures the one good slot can be in the
+  first wave); failing a commit whose first copy is durable (see "Crash
+  consistency").
 - Failed writes move to new blocks and condemn their 256 KiB group for the
   mount, and are not retried in place: the block layer already retried, and
   writing again to a region that just failed is what repair avoids too. A
@@ -658,8 +694,8 @@ the file system track is done.
 
 | Requirement (storage.md) | Where it is met | State |
 |---|---|---|
-| Copy-on-write never overwrites a live block (proof target) | Crash consistency; Duplicated metadata (repair moves) | done; Kani proof open |
-| Commits are atomic (proof target) | Crash consistency | done, power-cut tested at every write point; Kani proof open |
+| Copy-on-write never overwrites a live block (proof target) | Crash consistency; Duplicated metadata (repair moves) | done: quarantine protocol proved with Kani, the real writes checked by a test |
+| Commits are atomic (proof target) | Crash consistency | done: slot protocol proved with Kani, the rest power-cut tested at every write point, after failed writes too |
 | Torn-write model: any subset of unflushed writes, torn per 512 bytes | Crash consistency; `sim::CrashDevice` | done |
 | Lying drives: K = 8 commits (raised if the power-cut rig ever records a fallback deeper than K / 2), fallback within K, rescue beyond | Crash consistency ("Lying drives"); FORMAT "Lying drives" | done; distribution printed by the lying suite; rig data needs hardware; rescue mount open |
 | Root history: previous K commits' full root sets, each with the chunk table root | FORMAT "Body" (core) | done |
@@ -722,9 +758,42 @@ the file system track is done.
    and the internal split for every reachable size. Each harness takes
    one child's window (a whole parent of 3 symbolic children ran out of
    15 GiB): leaves of 1 to 3 items, merges up to 2 + 2, `u8` keys (the
-   code only compares keys). Open: the two storage.md proof targets
-   built on these. `RangeSet` is left
-   to the seeded tests: Kani did not finish two operations on its
+   code only compares keys). K4, the first storage.md target, copy-on-write
+   never overwrites a live block: a write only goes to a block the
+   allocator just handed out, so it is enough that the allocator never
+   hands out a block of a *protected* commit (the newest and the K before
+   it, counted along the chain across mounts and fallbacks).
+   `cow_model.rs` models the protocol (allocate, free, commit, a commit
+   attempt that fails and uses up its number, mount on any protected
+   commit) with the real release rule (`space::releases`, shared by
+   `Space::committed` and the space planner) and K2's allocator contract.
+   Kani proves an invariant of it inductive: it holds on a fresh volume,
+   each step keeps it from any state that meets it, and no allocation
+   takes a protected block. So it holds for runs of any length. The
+   model's sets are masks over 4 blocks (every rule acts on each block on
+   its own; the count only bounds how many batches are held). Seven
+   harnesses. That the real code behaves as modelled is tested, not
+   proved: in `tests/cow_guard.rs` fsck lists every physical block each
+   commit references, and the simulated device flags any write to a block
+   of a protected commit, through random operations, remounts, failed
+   data and superblock writes, and lying-drive power cuts that make mount
+   fall back. A commit made inside an operation can't be listed; the test
+   requires those to be under 10%. K5, the second target, commits are
+   atomic: `slot_proofs.rs` runs the real `superblock::Slots::commit`
+   against a model of the four slots, from every state between two commits
+   (any generation, any dead slots, any slots holding the last commit as
+   long as one is known to, writes of a failed attempt still in the
+   device's cache), with every write and flush free to fail. At every
+   moment a slot with no write in flight holds the last commit or the new
+   one; no superblock is written before a flush has worked; an error leaves
+   the last commit in place, success leaves the new one, and both end in a
+   state the proof starts from, so it holds for any number of commits and
+   failures on a mount. Together with K4 (the last commit's blocks are not
+   overwritten) that leaves mount a whole commit to pick. Tested, not
+   proved: that mount picks it and starts with a true record of the slots
+   (`tests/commit_atomic.rs` and the crash suites). Assumed: a flush that
+   succeeds is honest (lying drives are the separate promise above), and
+   what mount reads from a slot is durable. `RangeSet` is left to the seeded tests: Kani did not finish two operations on its
    `BTreeMap` in 40 minutes.
 4. Inline data for small files and an AES-GCM-style suite.
 5. Concurrency (the API is `&mut self` today; the kernel will wrap it first).

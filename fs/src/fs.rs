@@ -369,7 +369,7 @@ pub struct Filesystem<D: BlockDevice> {
     pub(crate) next_deadlist: u64,
     dirty_data: BTreeMap<u64, BTreeMap<u64, Block>>,
     dirty_blocks: usize,
-    txn_dirty: bool,
+    pub(crate) txn_dirty: bool,
     poisoned: bool,
     read_only: bool,
     dirty_limit_blocks: usize,
@@ -381,11 +381,11 @@ pub struct Filesystem<D: BlockDevice> {
     /// Flags for the next commit ([`superblock::FLAG_CLEAN`] at unmount).
     next_flags: u64,
     /// Write the next commit to all four superblock slots.
-    rewrite_all_slots: bool,
+    pub(crate) rewrite_all_slots: bool,
     fell_back_from: Option<u64>,
     recovery: Option<crate::recover::RecoveryStats>,
     /// The next commit raises the replay value by one.
-    replay_bump: bool,
+    pub(crate) replay_bump: bool,
     /// Data blocks the operations of the open transaction asked
     /// [`ensure_space`](Self::ensure_space) for (written by the next commit,
     /// so they stay budgeted until then).
@@ -420,9 +420,9 @@ pub struct Filesystem<D: BlockDevice> {
     /// Undos that rebuilt the space map because a free failed part way
     /// ([`Store::space_unlogged`]) (tests).
     pub(crate) unlogged_rebuilds: u64,
-    /// Superblock slots (bit per slot) a write failed on during this
-    /// mount; commits write around them (see [`superblock::plan_waves`]).
-    pub(crate) dead_slots: u8,
+    /// Which superblock slots take writes and which still lead to the
+    /// last commit: decides where the next commit's copies go.
+    pub(crate) slots: superblock::Slots,
     /// The fsync intent log ([`ilog`]).
     ilog: ilog::LogState,
     /// Clock readings the operation in progress took (for its log record).
@@ -447,7 +447,7 @@ struct OpCheckpoint {
     live_deadlist: u64,
     next_deadlist: u64,
     latest_snap_gen: u64,
-    txn_dirty: bool,
+    pub(crate) txn_dirty: bool,
     txn_data: u64,
     txn_meta: u64,
 }
@@ -682,7 +682,7 @@ impl<D: BlockDevice> Filesystem<D> {
             op_data: Vec::new(),
             ops_undone: 0,
             unlogged_rebuilds: 0,
-            dead_slots: 0,
+            slots: superblock::Slots::default(),
             ilog: ilog::LogState::new(ring.0, ring.1),
             op_times: Vec::new(),
             replay_times: None,
@@ -756,6 +756,8 @@ impl<D: BlockDevice> Filesystem<D> {
         let mut unlocked: Vec<([u8; 32], [KeySlot; KEYSLOTS], SecretKey)> = Vec::new();
         // (commit, its superblock's header, master key, from a history ring)
         let mut commits: Vec<(Body, Header, Option<SecretKey>, bool)> = Vec::new();
+        // Each superblock slot's own commit, then the ones it lists.
+        let mut listed: Vec<(u32, Vec<u64>)> = Vec::new();
         let mut floor = 0u64;
         for c in &cands {
             if c.header.ro_compat != 0 && !opts.read_only {
@@ -796,8 +798,18 @@ impl<D: BlockDevice> Filesystem<D> {
                 }
             };
             floor = floor.max(body.generation);
-            for h in &body.history {
-                commits.push((h.clone(), c.header.clone(), master.clone(), true));
+            listed.push((
+                c.header.slot,
+                core::iter::once(body.generation)
+                    .chain(body.history.iter().map(|h| h.generation))
+                    .collect(),
+            ));
+            // An entry's own history is the entries after it, so a commit
+            // mounted from the ring keeps its place in the chain.
+            for (i, h) in body.history.iter().enumerate() {
+                let mut h = h.clone();
+                h.history = body.history[i + 1..].to_vec();
+                commits.push((h, c.header.clone(), master.clone(), true));
             }
             commits.push((body, c.header.clone(), master, false));
         }
@@ -855,6 +867,18 @@ impl<D: BlockDevice> Filesystem<D> {
             let generation = body.generation;
             let mut header = header;
             header.generation = generation;
+            // The slots with a copy of this commit, or if there are none
+            // (it came from a history ring) those that list it.
+            let slots_where = |has: &dyn Fn(&[u64]) -> bool| {
+                listed
+                    .iter()
+                    .filter(|(_, gens)| has(gens))
+                    .fold(0u8, |m, (slot, _)| m | 1 << slot)
+            };
+            let sure = match slots_where(&|gens| gens[0] == generation) {
+                0 => slots_where(&|gens| gens.contains(&generation)),
+                m => m,
+            };
             let log_ring = (header.log_start, header.log_blocks);
             let mut fs = Filesystem {
                 store: Store {
@@ -901,7 +925,7 @@ impl<D: BlockDevice> Filesystem<D> {
                 op_data: Vec::new(),
                 ops_undone: 0,
                 unlogged_rebuilds: 0,
-                dead_slots: 0,
+                slots: superblock::Slots { dead: 0, sure },
                 ilog: ilog::LogState::new(log_ring.0, log_ring.1),
                 op_times: Vec::new(),
                 replay_times: None,
@@ -996,10 +1020,14 @@ impl<D: BlockDevice> Filesystem<D> {
     }
 
     /// Raises the anti-rollback counter by one in a commit written to all
-    /// four superblock slots (both pairs, each flushed), so every copy that
-    /// mount could pick carries the new value. Only after this returns may
-    /// the caller advance its TPM monotonic counter; a crash before that
-    /// leaves the old value, which the TPM still accepts. Returns the new value.
+    /// four superblock slots (in two flushed waves), so every copy that
+    /// mount could pick carries the new value (a slot whose writes fail is
+    /// left out). Only after this returns `Ok` may the caller advance its
+    /// TPM monotonic counter; a crash before that leaves the old value,
+    /// which the TPM still accepts. Returns the new value.
+    ///
+    /// After an error the counter may or may not be raised:
+    /// [`replay_value`](Self::replay_value) says.
     pub fn bump_replay(&mut self) -> Result<u64> {
         self.check_writable()?;
         self.replay_bump = true;
@@ -1007,16 +1035,35 @@ impl<D: BlockDevice> Filesystem<D> {
         let r = self.commit();
         self.replay_bump = false;
         r?;
-        Ok(self.body.replay_value)
+        // The commit stands, but some slot may have missed it: commit to
+        // every slot again until none did.
+        for _ in 0..COMMIT_ATTEMPTS {
+            if !self.rewrite_all_slots {
+                return Ok(self.body.replay_value);
+            }
+            self.commit_forced()?;
+        }
+        Err(Error::DeviceFailing)
     }
 
     /// Commits any pending changes and marks the volume cleanly unmounted,
     /// which lets the next mount skip the recovery check. Returns the device.
+    ///
+    /// An error means the pending changes were not committed. If they were
+    /// and only the mark could not be written, this succeeds, and the next
+    /// mount runs the recovery check.
     pub fn unmount(mut self) -> Result<D> {
         if !self.read_only && !self.poisoned {
-            self.next_flags = superblock::FLAG_CLEAN;
-            self.txn_dirty = true;
             self.commit()?;
+            // The mark is a commit of its own, tried once, with nothing
+            // written after it. A failed attempt can still be on disk, and
+            // a retry would reuse its blocks: marked clean, it would then
+            // be mounted unchecked with those blocks overwritten.
+            self.next_flags = superblock::FLAG_CLEAN;
+            match self.commit_inner() {
+                Ok(()) | Err(Error::Io(_) | Error::NoSpace | Error::DeviceFailing) => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(self.store.io.dev)
     }
@@ -1347,6 +1394,12 @@ impl<D: BlockDevice> Filesystem<D> {
         let mut released = 0;
         let first = self.txn_generation();
         for j in 0..=k {
+            // The commit k before the j-th one from now.
+            let kth_back = if j < k {
+                self.body.back(k - 1 - j)
+            } else {
+                first + j - k
+            };
             let new = l.saturating_sub(slots).div_ceil(cb);
             let cost = 2 * cb * new + 2 * p;
             if avail < cost {
@@ -1354,11 +1407,15 @@ impl<D: BlockDevice> Filesystem<D> {
             }
             avail -= cost;
             slots = slots + new * cb - l;
-            let generation = first + j;
             while let Some(h) = s.held.get(released) {
-                let old_enough = generation.saturating_sub(h.generation) >= k;
-                let long_enough = now.saturating_sub(h.time_ns) >= s.quarantine_min_ns;
-                if !(old_enough && long_enough) {
+                let rel = crate::space::releases(
+                    kth_back,
+                    h.generation,
+                    now,
+                    h.time_ns,
+                    s.quarantine_min_ns,
+                );
+                if !rel {
                     break;
                 }
                 avail += h.set.len();
@@ -2781,7 +2838,7 @@ impl<D: BlockDevice> Filesystem<D> {
             self.header.chunk_shift,
             (b.chunk_root, b.chunk_depth),
             (b.space_root, b.free_log),
-            b.generation,
+            (b.generation, b.back(crate::space::QUARANTINE_COMMITS)),
             b.commit_time_ns,
         )?;
         for op in &self.store.log {
@@ -2907,7 +2964,7 @@ impl<D: BlockDevice> Filesystem<D> {
         // A degraded volume tries every superblock slot again: one that
         // failed may work now.
         if self.degraded {
-            self.dead_slots = 0;
+            self.slots.dead = 0;
         }
         // Queued repairs of bad metadata copies are written by the next
         // commit even when nothing else changed.
@@ -2926,6 +2983,7 @@ impl<D: BlockDevice> Filesystem<D> {
             let attempted = self.txn_generation();
             let bad_before = self.store.space.bad.len();
             self.sb_started = false;
+            let repairs = self.store.io.repairs();
             let e = match self.commit_inner() {
                 Ok(()) => {
                     self.degraded = false;
@@ -2942,7 +3000,13 @@ impl<D: BlockDevice> Filesystem<D> {
             // The on-disk state is still the previous commit (or the failed
             // one, if its superblock landed).
             self.store.io.discard_batch();
+            // The attempt's own repairs go; those queued before it are
+            // still due, unless it ran out of space (repairs need some, and
+            // must not keep the volume from committing).
             self.store.io.discard_repairs();
+            if e != Error::NoSpace {
+                self.store.io.restore_repairs(repairs);
+            }
             if self.poisoned
                 || !matches!(
                     e,
@@ -3049,7 +3113,13 @@ impl<D: BlockDevice> Filesystem<D> {
                 .space
                 .oldest_held()
                 .unwrap_or(generation)
-                .min(generation.saturating_sub(crate::space::QUARANTINE_COMMITS - 1))
+                // The oldest of the last K commits, this one included (it
+                // is K - 2 before the last one). With fewer on record, the
+                // last commit's window still holds.
+                .min(match self.body.back(crate::space::QUARANTINE_COMMITS - 2) {
+                    0 => self.body.window_gen,
+                    g => g,
+                })
                 .max(1),
             log_start: self.ilog.next_start(),
             // Generation 0 is format's starting state, never a commit.
@@ -3073,19 +3143,25 @@ impl<D: BlockDevice> Filesystem<D> {
         );
         self.store.io.write_batch()?;
         self.sb_started = true;
-        superblock::commit(
+        let all_slots = self.rewrite_all_slots || self.replay_bump;
+        let complete = superblock::commit(
             &mut self.store.io,
             &self.header,
             &body,
-            self.rewrite_all_slots || self.replay_bump,
-            &mut self.dead_slots,
+            all_slots,
+            &mut self.slots,
         )?;
-        self.rewrite_all_slots = false;
+        // A slot that missed an all-slots commit is tried by the next one.
+        self.rewrite_all_slots = all_slots && !complete;
         self.replay_bump = false;
         self.header.generation = generation;
         self.ilog.committed(generation, body.log_start);
         self.body = body;
-        self.store.space.committed(generation, now);
+        self.store.space.committed(
+            generation,
+            self.body.back(crate::space::QUARANTINE_COMMITS),
+            now,
+        );
         self.txn_dirty = false;
         self.txn_data = 0;
         self.txn_meta = 0;

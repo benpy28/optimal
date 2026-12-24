@@ -1,10 +1,11 @@
 //! Unit tests for writing around dead superblock slots and for undoing
 //! operations, each with the exact condition it guards against.
 
+use crate::device::IoError;
 use crate::error::Error;
 use crate::fs::{Filesystem, FormatOptions, MountOptions, ROOT_INO, ZeroClock};
 use crate::sim::{CrashDevice, Rng};
-use crate::superblock::{plan_waves, slot_addr};
+use crate::superblock::{Slots, slot_addr};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec;
@@ -54,29 +55,119 @@ fn commit_slots(fs: &mut Filesystem<CrashDevice>) -> crate::Result<Vec<u32>> {
         .collect())
 }
 
-/// Hand-worked plans. Even generations own slots (0, 2), odd ones (1, 3).
+/// Hand-worked first waves. Even generations own slots 0 and 2 (0b0101),
+/// odd ones 1 and 3 (0b1010).
 #[test]
-fn plan_waves_hand_cases() {
-    let one = |v: &[u32]| v.iter().map(|&s| vec![s]).collect::<Vec<_>>();
-    // All slots working: own pair in one wave; all slots front then back.
-    assert_eq!(plan_waves(4, false, 0).unwrap(), vec![vec![0, 2]]);
-    assert_eq!(plan_waves(5, false, 0).unwrap(), vec![vec![1, 3]]);
+fn first_wave_hand_cases() {
+    let first = |g, dead, sure| Slots { dead, sure }.first_wave(g);
+    // Every slot working, the last commit on the other pair: the own pair.
+    assert_eq!(first(4, 0, 0b1010), Ok(0b0101));
+    assert_eq!(first(5, 0, 0b0101), Ok(0b1010));
+    // The last commit is on the own pair (its number skipped one): the
+    // other pair takes the new one.
+    assert_eq!(first(6, 0, 0b0101), Ok(0b1010));
+    // It is on every slot (after an all-slots commit): the own pair.
+    assert_eq!(first(6, 0, 0b1111), Ok(0b0101));
+    // Only slot 0 still has it, and gen 6 owns slot 0: the other pair.
+    assert_eq!(first(6, 0, 0b0001), Ok(0b1010));
+    // Slot 0 dead, 1 and 3 have it: slot 2 alone.
+    assert_eq!(first(4, 0b0001, 0b1010), Ok(0b0100));
+    // Slot 0 dead, only 2 has it: 1 and 3 together.
+    assert_eq!(first(4, 0b0001, 0b0100), Ok(0b1010));
+    // Both front slots dead, the back pair has it: the own one of the two.
+    assert_eq!(first(4, 0b0011, 0b1100), Ok(0b0100));
+    assert_eq!(first(5, 0b0011, 0b1100), Ok(0b1000));
+    // Only the own pair live, both with the last commit: one of them.
+    assert_eq!(first(4, 0b1010, 0b0101), Ok(0b0001));
+    // One live slot: refused.
+    assert_eq!(first(4, 0b0111, 0b1000), Err(Error::DeviceFailing));
+    assert_eq!(first(4, 0b1110, 0b0001), Err(Error::DeviceFailing));
+}
+
+/// Hand-worked commits: the operations, in order, and what is known after.
+#[test]
+fn slot_commit_hand_cases() {
+    use crate::superblock::SlotOp::{self, Flush, Write};
+    // Runs a commit whose operations with index in `fail` fail.
+    let run = |g, all, dead, sure, fail: &[usize]| {
+        let mut s = Slots { dead, sure };
+        let mut ops: Vec<SlotOp> = Vec::new();
+        let r = s.commit(g, all, |op| {
+            ops.push(op);
+            if fail.contains(&(ops.len() - 1)) {
+                return Err(Error::Io(IoError::Failed));
+            }
+            Ok(())
+        });
+        (r.ok(), ops, s.dead, s.sure)
+    };
+    // Normal: own pair, one wave.
+    let ops = vec![Flush, Write(0), Write(2), Flush];
+    assert_eq!(run(4, false, 0, 0b1010, &[]), (Some(true), ops, 0, 0b0101));
+    // Its second write fails: an error; the previous pair stands, slot 0
+    // is unknown.
+    let ops = vec![Flush, Write(0), Write(2)];
+    assert_eq!(run(4, false, 0, 0b1010, &[2]), (None, ops, 0b0100, 0b1010));
+    // All slots: own pair, then the rest.
+    let ops = vec![Flush, Write(0), Write(2), Flush, Write(1), Write(3), Flush];
     assert_eq!(
-        plan_waves(5, true, 0).unwrap(),
-        vec![vec![0, 1], vec![2, 3]]
+        run(4, true, 0, 0b1010, &[]),
+        (Some(true), ops.clone(), 0, 0b1111)
     );
-    // Slot 0 dead. Gen 4 owns (0, 2): 2, then the other pair's 1 to make two.
-    assert_eq!(plan_waves(4, false, 0b0001).unwrap(), one(&[2, 1]));
-    // Gen 5 owns (1, 3), both live: still one slot per wave.
-    assert_eq!(plan_waves(5, false, 0b0001).unwrap(), one(&[1, 3]));
-    // All live slots, own first.
-    assert_eq!(plan_waves(4, true, 0b0001).unwrap(), one(&[2, 1, 3]));
-    // Both front slots dead: the back pair, one at a time.
-    assert_eq!(plan_waves(4, false, 0b0011).unwrap(), one(&[2, 3]));
-    assert_eq!(plan_waves(5, false, 0b0011).unwrap(), one(&[3, 2]));
-    // One live slot: refused, nothing written.
-    assert_eq!(plan_waves(4, false, 0b0111), Err(Error::DeviceFailing));
-    assert_eq!(plan_waves(4, true, 0b1110), Err(Error::DeviceFailing));
+    // The last flush fails: committed, on the first pair only.
+    assert_eq!(run(4, true, 0, 0b1010, &[6]), (Some(false), ops, 0, 0b0101));
+    // Slot 0 dead: slot 2, flushed, then a second copy. Slot 1 fails, so
+    // slot 3 gets it.
+    let ops = vec![Flush, Write(2), Flush, Write(1), Write(3), Flush];
+    assert_eq!(
+        run(4, false, 0b0001, 0b1010, &[3]),
+        (Some(false), ops, 0b0011, 0b1100)
+    );
+    // Two slots left and the second copy fails: committed on one.
+    let ops = vec![Flush, Write(2), Flush, Write(3)];
+    assert_eq!(
+        run(4, false, 0b0011, 0b1100, &[3]),
+        (Some(false), ops, 0b1011, 0b0100)
+    );
+}
+
+/// The last flush of an all-slots commit fails: the commit stands, and as
+/// a slot may have missed it the next commit goes to every slot again.
+/// `bump_replay` does that before it returns, with the counter raised once.
+#[test]
+fn an_all_slots_commit_that_missed_a_slot_is_repeated() {
+    let mut fs = fresh();
+    let from = fs.device().flushes;
+    fs.bump_replay().unwrap();
+    let flushes = fs.device().flushes - from;
+    assert!(!fs.rewrite_all_slots);
+
+    let (g, v) = (fs.generation(), fs.replay_value());
+    let d = fs.device_mut();
+    d.trace = Some(Vec::new());
+    d.faults.fail_flush_at = Some(d.flushes + flushes - 1);
+    assert_eq!(fs.bump_replay(), Ok(v + 1));
+    assert_eq!(fs.generation(), g + 2);
+    let t = fs.device_mut().trace.take().unwrap();
+    let writes = |s: u32| {
+        let at = slot_addr(s, TOTAL);
+        t.iter().filter(|(b, _)| *b == at).count()
+    };
+    assert_eq!([0, 1, 2, 3].map(writes), [2; 4]);
+    assert!(!fs.rewrite_all_slots);
+
+    // An ordinary caller: the next commit repeats it.
+    fs.replay_bump = true;
+    fs.txn_dirty = true;
+    let d = fs.device_mut();
+    d.faults.fail_flush_at = Some(d.flushes + flushes - 1);
+    fs.commit().unwrap();
+    assert!(fs.rewrite_all_slots);
+    fs.create(ROOT_INO, b"next", 0o644).unwrap();
+    let mut w = commit_slots(&mut fs).unwrap();
+    w.sort();
+    assert_eq!(w, [0, 1, 2, 3]);
+    assert!(!fs.rewrite_all_slots);
 }
 
 /// A slot that never takes writes again: the commit that finds it retries
@@ -95,7 +186,7 @@ fn a_dead_slot_is_written_around() {
             .unwrap();
         let w = commit_slots(&mut fs).unwrap();
         assert!(!fs.degraded());
-        assert_eq!(fs.dead_slots, 1 << dead);
+        assert_eq!(fs.slots.dead, 1 << dead);
         if fs.last_commit_attempts == 1 {
             assert_eq!(w.len(), 2, "commit {i}: {w:?}");
         }
@@ -111,7 +202,7 @@ fn a_dead_slot_is_written_around() {
     fs.commit().unwrap();
     fs.create(ROOT_INO, b"again2", 0o644).unwrap();
     fs.commit().unwrap();
-    assert_eq!(fs.dead_slots, 1 << dead);
+    assert_eq!(fs.slots.dead, 1 << dead);
     let mut fs = remount(fs);
     fs.lookup(ROOT_INO, b"again2").unwrap();
 }
@@ -137,17 +228,17 @@ fn two_dead_slots_leave_two() {
             assert_eq!(s, vec![2, 3], "commit {i}");
         }
     }
-    assert_eq!(fs.dead_slots, 0b0011);
+    assert_eq!(fs.slots.dead, 0b0011);
     let g = fs.generation();
     let mut fs = remount(fs);
     assert_eq!(fs.generation(), g);
     fs.lookup(ROOT_INO, b"f5").unwrap();
 }
 
-/// Three dead slots: commits stop (degraded) instead of overwriting the
-/// one copy left in place; changes stay readable in memory; once the
-/// device takes writes again a commit (which tries every slot again)
-/// lands them.
+/// Three slots die. The commit that finds out still lands, on the fourth
+/// alone. The next one stops (degraded) instead of overwriting the one
+/// copy left in place; changes stay readable in memory; once the device
+/// takes writes again a commit (which tries every slot again) lands them.
 #[test]
 fn three_dead_slots_degrade_until_they_work() {
     let mut fs = fresh();
@@ -159,12 +250,21 @@ fn three_dead_slots_degrade_until_they_work() {
             .bad_blocks
             .insert(slot_addr(s, TOTAL));
     }
+    fs.create(ROOT_INO, b"alone", 0o644).unwrap();
+    fs.commit().unwrap();
+    assert!(!fs.degraded());
+    let alone = Slots {
+        dead: 0b0111,
+        sure: 0b1000,
+    };
+    assert_eq!(fs.slots, alone);
     let ino = fs.create(ROOT_INO, b"pending", 0o644).unwrap();
     fs.write(ino, 0, b"in memory").unwrap();
-    assert!(fs.commit().is_err());
+    assert_eq!(fs.commit(), Err(Error::DeviceFailing));
+    assert_eq!(fs.slots, alone, "the last copy was not touched");
     assert!(fs.degraded());
     assert!(!fs.poisoned());
-    assert_eq!(fs.dead_slots & 0b0111, 0b0111);
+    assert_eq!(fs.slots.dead & 0b0111, 0b0111);
     assert_eq!(
         fs.create(ROOT_INO, b"refused", 0o644),
         Err(Error::DeviceFailing)
@@ -175,7 +275,7 @@ fn three_dead_slots_degrade_until_they_work() {
     fs.device_mut().faults.bad_blocks.clear();
     fs.commit().unwrap();
     assert!(!fs.degraded());
-    assert_eq!(fs.dead_slots, 0);
+    assert_eq!(fs.slots.dead, 0);
     let mut fs = remount(fs);
     let ino = fs.lookup(ROOT_INO, b"pending").unwrap();
     assert_eq!(fs.read(ino, 0, &mut buf).unwrap(), 9);
@@ -429,7 +529,7 @@ fn losing_the_third_slot_degrades_at_once() {
             .unwrap();
         fs.commit().unwrap();
     }
-    assert_eq!(fs.dead_slots, 0b0011);
+    assert_eq!(fs.slots.dead, 0b0011);
     assert!(!fs.degraded());
     fs.device_mut()
         .faults

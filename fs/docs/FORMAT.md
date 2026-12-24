@@ -121,7 +121,9 @@ blocks keep their birth, so when it is at or above the window generation,
 recovery reads every metadata block instead of only recent births.
 
 The *window generation* is the oldest commit still inside the free-block
-quarantine when this commit was made (at most generation - 7). Every block
+quarantine when this commit was made. It is never newer than the oldest of
+the last 8 commits, this one included (generation - 7 when no number was
+skipped; failed commit attempts and fallbacks skip numbers). Every block
 the commit references that was born at or after it may be one a lying
 drive lost; every older block is protected by the quarantine.
 
