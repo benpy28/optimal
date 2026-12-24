@@ -19,6 +19,36 @@ pub fn valid_sector_size(s: usize) -> bool {
     matches!(s, 512 | 1024 | 2048 | 4096)
 }
 
+/// What the BIOS stage uses for a disk's geometry; see [`edd_size`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct EddSize {
+    pub sector_size: usize,
+    pub sectors: Option<u64>,
+    /// The sector size the BIOS reported, when it is not the real one.
+    pub disagrees: Option<u16>,
+}
+
+/// Works out a BIOS disk's sector size and length. `recorded` is the size
+/// the installer wrote; stage 1 loaded stage 2 by counting in it and stage
+/// 2's CRC matched, so INT 13h really does count in it. `reported` is what
+/// INT 13h AH=48h returned (bytes per sector, total sectors), None if the
+/// call failed. A BIOS that reports another size is wrong about it, so its
+/// total cannot be trusted either and is dropped. 0 bytes, and 0 or
+/// all-ones sectors, mean "not known". None if `recorded` is not a size an
+/// installer writes.
+pub fn edd_size(recorded: u32, reported: Option<(u16, u64)>) -> Option<EddSize> {
+    if !matches!(recorded, 512 | 4096) {
+        return None;
+    }
+    let (size, total) = reported.unwrap_or((0, 0));
+    let disagrees = (size != 0 && size as u32 != recorded).then_some(size);
+    Some(EddSize {
+        sector_size: recorded as usize,
+        sectors: (disagrees.is_none() && total != 0 && total != u64::MAX).then_some(total),
+        disagrees,
+    })
+}
+
 /// A byte-addressed window `[start_lba, start_lba + sectors)` of a device:
 /// one partition. Reads outside it fail rather than reach other partitions.
 pub struct Window<'a, D: BlockDevice> {
@@ -220,6 +250,32 @@ mod tests {
         assert!(!w.read_at(20 * 512, &mut [0u8; 1]));
         assert!(!w.read_at(20 * 512 - 1, &mut [0u8; 2]));
         assert!(!w.read_at(u64::MAX, &mut [0u8; 2]));
+    }
+
+    #[test]
+    fn edd_size_trusts_the_size_that_loaded_stage_2() {
+        let ok = |sector_size, sectors, disagrees| {
+            Some(EddSize {
+                sector_size,
+                sectors,
+                disagrees,
+            })
+        };
+        // The BIOS agrees: its total counts.
+        assert_eq!(edd_size(512, Some((512, 1000))), ok(512, Some(1000), None));
+        assert_eq!(edd_size(4096, Some((4096, 9))), ok(4096, Some(9), None));
+        // It reports another size: its total is in unknown units.
+        assert_eq!(edd_size(4096, Some((512, 8000))), ok(4096, None, Some(512)));
+        assert_eq!(edd_size(512, Some((4096, 9))), ok(512, None, Some(4096)));
+        // It does not know, or the call failed.
+        assert_eq!(edd_size(4096, None), ok(4096, None, None));
+        assert_eq!(edd_size(512, Some((0, 77))), ok(512, Some(77), None));
+        assert_eq!(edd_size(512, Some((512, 0))), ok(512, None, None));
+        assert_eq!(edd_size(512, Some((512, u64::MAX))), ok(512, None, None));
+        // Not a size the installer writes.
+        for bad in [0, 1, 520, 1024, 2048, 8192, 0x1_0200, u32::MAX] {
+            assert_eq!(edd_size(bad, Some((512, 1000))), None, "{bad}");
+        }
     }
 
     #[test]

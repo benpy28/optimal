@@ -24,6 +24,11 @@ pub struct Stages {
 pub const STAGE1_LEN: usize = 440;
 const STAGE1_LBA_FIELD: usize = 0x1a8;
 const STAGE1_COUNT_FIELD: usize = 0x1b0;
+const STAGE1_CHUNK_FIELD: usize = 0x1b2;
+const STAGE1_PARAS_FIELD: usize = 0x1b4;
+/// Bytes per stage 1 read. Every request starts at a multiple of this from
+/// 0x8000, so none crosses a 64 KiB boundary (a limit of older DMA).
+const STAGE1_CHUNK: usize = 32 << 10;
 /// Stage 2 runs from 0x8000 and must end below the bounce buffer at
 /// 0x70000 (its .bss included, which the linker script checks).
 pub const STAGE2_MAX: usize = 0x70000 - 0x8000;
@@ -101,8 +106,8 @@ pub fn stages_from_elf(elf: &[u8]) -> Result<Stages, String> {
             stage1.len()
         ));
     }
-    if stage2.len() < HEADER_LEN || &stage2[0..8] != b"OBSTAGE2" || u32_at(&stage2, 0x30) != 1 {
-        return Err("stage 2 has no version-1 OBSTAGE2 header".into());
+    if stage2.len() < HEADER_LEN || &stage2[0..8] != b"OBSTAGE2" || u32_at(&stage2, 0x30) != 2 {
+        return Err("stage 2 has no version-2 OBSTAGE2 header".into());
     }
     if stage2.len() > STAGE2_MAX {
         return Err(format!(
@@ -118,9 +123,10 @@ enum Volume {
     Mbr { index: u8, start: u64 },
 }
 
-/// Fills in stage 2's header and pads it to whole 512-byte sectors.
+/// Fills in stage 2's header and pads it to whole sectors.
 pub fn patch_stage2(
     stage2: &[u8],
+    ss: usize,
     vol_kind: u8,
     mbr_index: u8,
     start: u64,
@@ -132,29 +138,56 @@ pub fn patch_stage2(
     s[0x0c..0x10].copy_from_slice(&crc.to_le_bytes());
     s[0x10] = vol_kind;
     s[0x11] = mbr_index;
+    s[0x14..0x18].copy_from_slice(&(ss as u32).to_le_bytes());
     s[0x18..0x20].copy_from_slice(&start.to_le_bytes());
     s[0x20..0x30].copy_from_slice(&guid);
-    s.resize(stage2.len().div_ceil(512) * 512, 0);
+    s.resize(stage2.len().next_multiple_of(ss), 0);
     s
 }
 
-pub fn plan(d: &mut impl Disk, st: &Stages, partition: u32, ss: usize) -> Result<Plan, String> {
-    // Stage 1 reads 512-byte sectors; on a 4Kn disk that is not what INT 13h
-    // counts, so refuse rather than install something that cannot boot.
-    if ss != 512 {
-        return Err("stage 1 reads 512-byte sectors: 4 KiB-sector disks are not supported by the BIOS stage yet".into());
+/// The sector size to install with: what the user asked for, what the kernel
+/// says about a block device (None for an image file), or 512.
+pub fn sector_size(asked: Option<usize>, device: Option<usize>) -> Result<usize, String> {
+    let ss = match (asked, device) {
+        (Some(a), Some(d)) if a != d => {
+            return Err(format!(
+                "--sector-size {a} is wrong: this device has {d}-byte sectors"
+            ));
+        }
+        (a, d) => d.or(a).unwrap_or(512),
+    };
+    if !matches!(ss, 512 | 4096) {
+        return Err(format!("{ss}-byte sectors are not supported (512 or 4096)"));
     }
+    Ok(ss)
+}
+
+/// Works out every write. `ss` is the disk's sector size, 512 or 4096: the
+/// partition table, INT 13h and stage 1 all count in it.
+pub fn plan(d: &mut impl Disk, st: &Stages, partition: u32, ss: usize) -> Result<Plan, String> {
+    assert!(matches!(ss, 512 | 4096));
     let total = d.len() / ss as u64;
-    let mut s0 = vec![0u8; ss.max(512)];
+    let mut s0 = vec![0u8; ss];
     d.read_at(0, &mut s0)?;
     let mbr = Mbr::parse(&s0, Some(total)).map_err(|e| e.describe().to_string())?;
-    let stage2_sectors_512 = st.stage2.len().div_ceil(512) as u64;
-    // Where stage 2 goes, in 512-byte units (what stage 1 reads in).
-    let (stage2_lba512, room512, vol, where_) = if mbr.is_protective() {
+    let stage2_sectors = st.stage2.len().div_ceil(ss) as u64;
+    // Where stage 2 goes, and the sectors there are for it.
+    let (stage2_lba, room, vol, where_) = if mbr.is_protective() {
         let mut h = vec![0u8; ss];
         d.read_at(ss as u64, &mut h)?;
-        let hdr = parse_gpt_header(&h, 1, Some(total))
-            .ok_or("the primary GPT header is damaged (repair the disk first)")?;
+        let Some(hdr) = parse_gpt_header(&h, 1, Some(total)) else {
+            // A valid header where the other sector size puts LBA 1?
+            let other = if ss == 512 { 4096 } else { 512 };
+            let mut h = vec![0u8; other];
+            if d.read_at(other as u64, &mut h).is_ok()
+                && parse_gpt_header(&h, 1, Some(d.len() / other as u64)).is_some()
+            {
+                return Err(format!(
+                    "the GPT was written for {other}-byte sectors, not {ss} (--sector-size {other}?)"
+                ));
+            }
+            return Err("the primary GPT header is damaged (repair the disk first)".into());
+        };
         let mut array = vec![0u8; hdr.entry_count as usize * hdr.entry_size as usize];
         d.read_at(hdr.entries_lba * ss as u64, &mut array)?;
         if crc32(&array) != hdr.entries_crc {
@@ -193,10 +226,9 @@ pub fn plan(d: &mut impl Disk, st: &Stages, partition: u32, ss: usize) -> Result
         if be < bs {
             return Err("the BIOS boot partition's end is before its start".into());
         }
-        let per = ss as u64 / 512;
         (
-            bs * per,
-            (be - bs + 1) * per,
+            bs,
+            be - bs + 1,
             Volume::Gpt { guid, start },
             format!("GPT BIOS boot partition {bi}"),
         )
@@ -215,10 +247,9 @@ pub fn plan(d: &mut impl Disk, st: &Stages, partition: u32, ss: usize) -> Result
             .map(|x| x.start_lba as u64)
             .min()
             .unwrap();
-        let per = ss as u64 / 512;
         (
-            per,
-            (first - 1) * per,
+            1,
+            first - 1,
             Volume::Mbr {
                 index: partition as u8,
                 start: e.start_lba as u64,
@@ -226,36 +257,41 @@ pub fn plan(d: &mut impl Disk, st: &Stages, partition: u32, ss: usize) -> Result
             "the gap after the MBR".to_string(),
         )
     };
-    if stage2_sectors_512 > room512 {
+    if stage2_sectors > room {
         return Err(format!(
             "{where_} has {} KiB; stage 2 needs {} KiB",
-            room512 / 2,
-            stage2_sectors_512.div_ceil(2)
+            room * ss as u64 / 1024,
+            (stage2_sectors * ss as u64).div_ceil(1024)
         ));
     }
-    if stage2_lba512 + stage2_sectors_512 > 1 << 48 {
+    if stage2_lba + stage2_sectors > 1 << 48 {
         return Err("stage 2 would sit past the 48-bit LBA limit".into());
     }
     let (kind, idx, start, guid) = match vol {
         Volume::Gpt { guid, start } => (1u8, 0u8, start, guid),
         Volume::Mbr { index, start } => (2u8, index, start, [0; 16]),
     };
-    let s2 = patch_stage2(&st.stage2, kind, idx, start, guid);
+    let s2 = patch_stage2(&st.stage2, ss, kind, idx, start, guid);
     let mut s1 = st.stage1.clone();
-    s1[STAGE1_LBA_FIELD..STAGE1_LBA_FIELD + 8].copy_from_slice(&stage2_lba512.to_le_bytes());
-    s1[STAGE1_COUNT_FIELD..STAGE1_COUNT_FIELD + 2]
-        .copy_from_slice(&(stage2_sectors_512 as u16).to_le_bytes());
+    s1[STAGE1_LBA_FIELD..STAGE1_LBA_FIELD + 8].copy_from_slice(&stage2_lba.to_le_bytes());
+    for (field, v) in [
+        (STAGE1_COUNT_FIELD, stage2_sectors as usize),
+        (STAGE1_CHUNK_FIELD, STAGE1_CHUNK / ss),
+        (STAGE1_PARAS_FIELD, ss / 16),
+    ] {
+        s1[field..field + 2].copy_from_slice(&(v as u16).to_le_bytes());
+    }
     let mut c = Crc32::new();
     c.update(&s2[HEADER_LEN..st.stage2.len()]);
     debug_assert_eq!(c.finish(), u32_at(&s2, 0x0c));
     let summary = format!(
-        "Installed: stage 1 in sector 0, stage 2 ({} bytes) at LBA {stage2_lba512} in {where_}; boot volume partition {partition}",
+        "Installed: stage 1 in sector 0, stage 2 ({} bytes) at LBA {stage2_lba} in {where_}; boot volume partition {partition}; {ss}-byte sectors",
         st.stage2.len()
     );
     Ok(Plan {
         writes: vec![
             WriteOp {
-                offset: stage2_lba512 * 512,
+                offset: stage2_lba * ss as u64,
                 bytes: s2,
             },
             WriteOp {
@@ -288,7 +324,7 @@ mod tests {
         let mut stage2 = vec![0xabu8; s2_len];
         stage2[0..8].copy_from_slice(b"OBSTAGE2");
         stage2[8..0x40].fill(0);
-        stage2[0x30..0x34].copy_from_slice(&1u32.to_le_bytes());
+        stage2[0x30..0x34].copy_from_slice(&2u32.to_le_bytes());
         Stages {
             stage1: vec![0x90; STAGE1_LEN],
             stage2,
@@ -311,8 +347,12 @@ mod tests {
 
     /// A GPT disk: protective MBR, primary header and a 128-entry array.
     fn gpt_disk(parts: &[([u8; 16], [u8; 16], u64, u64)]) -> Mem {
-        let total = 16384u64;
-        let mut d = vec![0u8; total as usize * 512];
+        gpt_disk_ss(512, parts)
+    }
+
+    fn gpt_disk_ss(ss: usize, parts: &[([u8; 16], [u8; 16], u64, u64)]) -> Mem {
+        let total = (8 << 20) / ss as u64;
+        let mut d = vec![0u8; total as usize * ss];
         d[446 + 4] = 0xee;
         d[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
         d[446 + 12..446 + 16].copy_from_slice(&((total - 1) as u32).to_le_bytes());
@@ -326,8 +366,8 @@ mod tests {
             x[32..40].copy_from_slice(&s.to_le_bytes());
             x[40..48].copy_from_slice(&e.to_le_bytes());
         }
-        d[1024..1024 + array.len()].copy_from_slice(&array);
-        let h = &mut d[512..1024];
+        d[2 * ss..2 * ss + array.len()].copy_from_slice(&array);
+        let h = &mut d[ss..2 * ss];
         h[0..8].copy_from_slice(b"EFI PART");
         h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
         h[12..16].copy_from_slice(&92u32.to_le_bytes());
@@ -364,6 +404,10 @@ mod tests {
         assert_eq!((s1.offset, s1.bytes.len()), (0, 440));
         assert_eq!(u64_at(&s1.bytes, 0x1a8), 34);
         assert_eq!(u16_at(&s1.bytes, 0x1b0), 293);
+        // 64 sectors per 32 KiB request, 32 paragraphs per sector.
+        assert_eq!(u16_at(&s1.bytes, 0x1b2), 64);
+        assert_eq!(u16_at(&s1.bytes, 0x1b4), 32);
+        assert_eq!(u32_at(&s2.bytes, 0x14), 512);
     }
 
     #[test]
@@ -459,13 +503,90 @@ mod tests {
                 .unwrap_err()
                 .contains("MBR signature")
         );
-        // 4 KiB sectors: refused, not half-installed.
-        let mut d = mbr_disk(&[(0x0c, 256, 1000)]);
-        assert!(
-            plan(&mut d, &st, 1, 4096)
-                .unwrap_err()
-                .contains("4 KiB-sector")
+    }
+
+    #[test]
+    fn gpt_install_on_4k_sectors() {
+        let mut d = gpt_disk_ss(
+            4096,
+            &[(BIOS_BOOT_GUID, [1; 16], 6, 255), (ESP, ME, 256, 2000)],
         );
+        let st = stages(150_000);
+        let p = plan(&mut d, &st, 2, 4096).unwrap();
+        // 150 000 / 4096 = 36.6, so 37 sectors at LBA 6.
+        assert_eq!(p.writes[0].offset, 6 * 4096);
+        assert_eq!(p.writes[0].bytes.len(), 37 * 4096);
+        assert_eq!(u32_at(&p.writes[0].bytes, 8), 150_000);
+        assert_eq!(u32_at(&p.writes[0].bytes, 0x14), 4096);
+        assert_eq!(u64_at(&p.writes[0].bytes, 0x18), 256);
+        let s1 = &p.writes[1].bytes;
+        assert_eq!((p.writes[1].offset, s1.len()), (0, 440));
+        assert_eq!(u64_at(s1, 0x1a8), 6);
+        assert_eq!(u16_at(s1, 0x1b0), 37);
+        // 32 KiB is 8 sectors, and one sector is 256 paragraphs.
+        assert_eq!(u16_at(s1, 0x1b2), 8);
+        assert_eq!(u16_at(s1, 0x1b4), 256);
+        // Exactly enough room, then one sector too few (36 = 144 KiB).
+        let parts = |end| [(BIOS_BOOT_GUID, [1; 16], 6, end), (ESP, ME, 256, 2000)];
+        assert!(plan(&mut gpt_disk_ss(4096, &parts(42)), &st, 2, 4096).is_ok());
+        assert!(
+            plan(&mut gpt_disk_ss(4096, &parts(41)), &st, 2, 4096)
+                .unwrap_err()
+                .contains("has 144 KiB; stage 2 needs 148 KiB")
+        );
+    }
+
+    #[test]
+    fn mbr_install_on_4k_sectors() {
+        let st = stages(150_000);
+        let mut d = mbr_disk(&[(0x0c, 256, 1000)]);
+        let p = plan(&mut d, &st, 1, 4096).unwrap();
+        assert_eq!(p.writes[0].offset, 4096);
+        assert_eq!(u64_at(&p.writes[0].bytes, 0x18), 256);
+        assert_eq!(u64_at(&p.writes[1].bytes, 0x1a8), 1);
+        // 37 sectors after the MBR just fit below LBA 38.
+        assert!(plan(&mut mbr_disk(&[(0x0c, 38, 1000)]), &st, 1, 4096).is_ok());
+        assert!(
+            plan(&mut mbr_disk(&[(0x0c, 37, 1000)]), &st, 1, 4096)
+                .unwrap_err()
+                .contains("gap after the MBR has 144 KiB")
+        );
+    }
+
+    #[test]
+    fn wrong_sector_size_is_named() {
+        let st = stages(150_000);
+        for (real, given) in [(512usize, 4096usize), (4096, 512)] {
+            let first = (1 << 20) / real as u64;
+            let mut d = gpt_disk_ss(
+                real,
+                &[
+                    (BIOS_BOOT_GUID, [1; 16], 40, first - 1),
+                    (ESP, ME, first, 2 * first),
+                ],
+            );
+            assert!(plan(&mut d, &st, 2, real).is_ok());
+            let e = plan(&mut d, &st, 2, given).unwrap_err();
+            assert!(
+                e.contains(&format!("written for {real}-byte sectors")),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn sector_size_choice() {
+        assert_eq!(sector_size(None, None), Ok(512));
+        assert_eq!(sector_size(Some(4096), None), Ok(4096));
+        assert_eq!(sector_size(None, Some(4096)), Ok(4096));
+        assert_eq!(sector_size(Some(512), Some(512)), Ok(512));
+        assert!(
+            sector_size(Some(512), Some(4096))
+                .unwrap_err()
+                .contains("4096-byte")
+        );
+        assert!(sector_size(None, Some(2048)).is_err());
+        assert!(sector_size(Some(1024), None).is_err());
     }
 
     #[test]

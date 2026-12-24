@@ -30,7 +30,7 @@ struct Header {
     volume_kind: u8,
     mbr_index: u8,
     _r0: u16,
-    _r1: u32,
+    sector_size: u32,
     volume_lba: u64,
     gpt_guid: [u8; 16],
     version: u32,
@@ -60,7 +60,7 @@ pub fn check_self() -> Result<(), &'static str> {
     let start = h as *const Header as u64;
     let file_end = core::ptr::addr_of!(__stage2_file_end) as u64;
     let len = h.size as u64;
-    if &h.magic != b"OBSTAGE2" || h.version != 1 {
+    if &h.magic != b"OBSTAGE2" || h.version != 2 {
         return Err("stage 2 header is not valid (reinstall)");
     }
     if len != file_end - start {
@@ -136,7 +136,7 @@ impl Volume {
 
 fn open_volume(drive: u8) -> Volume {
     let h = header();
-    let mut disk = match BiosDisk::open(drive) {
+    let mut disk = match BiosDisk::open(drive, h.sector_size) {
         Ok(d) => d,
         Err(e) => fatal(format_args!("boot disk {drive:#04x}: {e}")),
     };

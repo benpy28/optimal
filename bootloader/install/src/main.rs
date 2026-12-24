@@ -3,6 +3,9 @@
 //!   optimal-boot-install bios --image <optimal-boot-bios ELF> --disk <file or device>
 //!                             --partition <N> [--sector-size 512|4096]
 //!
+//! The sector size of a block device comes from the kernel; for an image
+//! file it is 512 unless --sector-size says otherwise.
+//!
 //! Partition N (1-based) is the boot volume: the FAT file system holding
 //! /boot/optimal-boot.conf. Stage 2 goes into the BIOS boot partition on a
 //! GPT disk (type 21686148-6449-6E6F-744E-656564454649), or into the gap
@@ -15,6 +18,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::process::ExitCode;
 
 mod plan;
@@ -46,6 +50,24 @@ impl plan::Disk for FileDisk {
     }
 }
 
+/// A block device's logical sector size; None for an ordinary file.
+fn device_sector_size(f: &std::fs::File) -> Result<Option<usize>, String> {
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if !m.file_type().is_block_device() {
+        return Ok(None);
+    }
+    // Linux's dev_t: 12 + 20 bits of major, 8 + 24 bits of minor.
+    let r = m.rdev();
+    let major = (r >> 8) & 0xfff | (r >> 32) & !0xfff;
+    let minor = r & 0xff | (r >> 12) & !0xff & 0xffff_ffff;
+    let p = format!("/sys/dev/block/{major}:{minor}/queue/logical_block_size");
+    std::fs::read_to_string(&p)
+        .map_err(|e| e.to_string())
+        .and_then(|s| s.trim().parse().map_err(|_| "not a number".to_string()))
+        .map(Some)
+        .map_err(|e| format!("cannot read its sector size from {p}: {e} (is it a whole disk?)"))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) != Some("bios") {
@@ -54,7 +76,7 @@ fn main() -> ExitCode {
     let mut image = None;
     let mut disk = None;
     let mut partition = None;
-    let mut ss = 512usize;
+    let mut asked = None;
     let mut i = 1;
     while i < args.len() {
         let v = args.get(i + 1).cloned();
@@ -63,7 +85,7 @@ fn main() -> ExitCode {
             ("--disk", Some(v)) => disk = Some(v),
             ("--partition", Some(v)) => partition = v.parse::<u32>().ok(),
             ("--sector-size", Some(v)) => match v.parse() {
-                Ok(n @ (512 | 4096)) => ss = n,
+                Ok(n @ (512 | 4096)) => asked = Some(n),
                 _ => return usage(),
             },
             _ => return usage(),
@@ -96,6 +118,13 @@ fn main() -> ExitCode {
     };
     let len = match (&f).seek(SeekFrom::End(0)) {
         Ok(l) => l,
+        Err(e) => {
+            eprintln!("{disk_path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ss = match device_sector_size(&f).and_then(|dev| plan::sector_size(asked, dev)) {
+        Ok(ss) => ss,
         Err(e) => {
             eprintln!("{disk_path}: {e}");
             return ExitCode::FAILURE;

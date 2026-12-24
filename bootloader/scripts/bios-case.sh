@@ -9,6 +9,10 @@
 # Layouts and file systems:  gpt (FAT32)  gpt-fat16  gpt-fat12  mbr (FAT16)
 #                            mbr-fat32  mbr-fat12
 # Controllers and machines:  i440fx (PIIX IDE)  virtio  nvme  usb  scsi
+# 4 KiB-sector disks (NVMe): 4kn (GPT, FAT32)  4kn-fat16  4kn-fat12  4kn-mbr
+#                            4kn-gpt-primary-damaged  4kn-damaged-stage2
+#                            4kn-as-512, 512-as-4kn (the image shown to the
+#                            BIOS with the other sector size: refused)
 # Memory and options:        tiny (128 MiB)  big (6 GiB: files above 4 GiB)
 #                            kaslr-off  menu (2 entries, 1 s countdown)
 # The handoff:               smp (8 CPUs: the APs start from below 1 MiB)
@@ -27,7 +31,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
-ALL="gpt gpt-fat16 gpt-fat12 mbr mbr-fat32 mbr-fat12 i440fx virtio nvme usb scsi tiny big kaslr-off menu smp headless limine limine-smp
+ALL="gpt gpt-fat16 gpt-fat12 mbr mbr-fat32 mbr-fat12 i440fx virtio nvme usb scsi
+     4kn 4kn-fat16 4kn-fat12 4kn-mbr 4kn-gpt-primary-damaged 4kn-damaged-stage2 4kn-as-512 512-as-4kn tiny big kaslr-off menu smp headless limine limine-smp
      tampered-kernel tampered-module tampered-config missing-sig foreign-config damaged-stage2 stage2-missing
      not-installed gpt-primary-damaged gpt-both-damaged svn-below svn-raised svn-raised-below"
 cases="${*:-$ALL}"
@@ -56,12 +61,14 @@ status=0
 for c in $cases; do
     img="$OUT/bios-$c.img"
     log="$OUT/bios-$c.log"
-    LAYOUT=gpt FAT="" EXTRA_ENV=() REF=""
+    LAYOUT=gpt FAT="" SECTOR=512 EXTRA_ENV=() REF=""
     QEMU=(-machine q35 -m 512M)
     drive=(-drive format=raw,file="$img")
     expect="$GOOD"      # the line the case must print
     want=()             # further lines it must print
     want_re=""          # an extended regex it must print
+    nvme4k=(-drive format=raw,file="$img",if=none,id=d0
+        -device nvme,drive=d0,serial=ob0,logical_block_size=4096,physical_block_size=4096)
     refuse=""           # set: the case must stop with this fatal instead
     case "$c" in
         gpt) want=("Boot volume: GPT partition 2" "Files: kernel and 1 module(s) match" "ok smbios") ;;
@@ -75,6 +82,14 @@ for c in $cases; do
         nvme) drive=(-drive format=raw,file="$img",if=none,id=d0 -device nvme,drive=d0,serial=ob0) ;;
         usb) drive=(-device qemu-xhci -drive format=raw,file="$img",if=none,id=d0 -device usb-storage,drive=d0) ;;
         scsi) drive=(-device virtio-scsi-pci -drive format=raw,file="$img",if=none,id=d0 -device scsi-hd,drive=d0) ;;
+        4kn) SECTOR=4096; drive=("${nvme4k[@]}"); want=("Boot volume: GPT partition 2" "sectors of 4096 bytes at LBA 512") ;;
+        4kn-fat16) SECTOR=4096 FAT=16; drive=("${nvme4k[@]}") ;;
+        4kn-fat12) SECTOR=4096 FAT=12; drive=("${nvme4k[@]}") ;;
+        4kn-mbr) SECTOR=4096 LAYOUT=mbr; drive=("${nvme4k[@]}"); want=("Boot volume: MBR partition 1" "sectors of 4096 bytes at LBA 256") ;;
+        4kn-gpt-primary-damaged) SECTOR=4096; drive=("${nvme4k[@]}"); want=("WARNING: the primary GPT is damaged; using the backup copy") ;;
+        4kn-damaged-stage2) SECTOR=4096; drive=("${nvme4k[@]}"); refuse="stage 2 is damaged: its CRC does not match" ;;
+        4kn-as-512) SECTOR=4096; drive=(-drive format=raw,file="$img",if=none,id=d0 -device nvme,drive=d0,serial=ob0); refuse="stage 1: stage 2 missing" ;;
+        512-as-4kn) drive=("${nvme4k[@]}"); refuse="stage 1: stage 2 missing" ;;
         tiny) QEMU=(-machine q35 -m 128M) ;;
         # Files are allocated from the top of RAM, so with 6 GiB they land
         # above 4 GiB, past what stage 2's boot page tables map.
@@ -107,7 +122,7 @@ for c in $cases; do
         CMDLINE="$OB_EXPECT_CMDLINE" MODULES="$OUT/pattern" scripts/limine-image.sh "$kernel" "$img"
         drive=(-cdrom "$img")
     else
-        env LAYOUT="$LAYOUT" ${FAT:+FAT=$FAT} "${EXTRA_ENV[@]}" KERNEL="$kernel" CMDLINE="$OB_EXPECT_CMDLINE" \
+        env LAYOUT="$LAYOUT" SECTOR="$SECTOR" ${FAT:+FAT=$FAT} "${EXTRA_ENV[@]}" KERNEL="$kernel" CMDLINE="$OB_EXPECT_CMDLINE" \
             MODULES="$OUT/pattern" scripts/bios-image.sh "$img" >/dev/null
     fi
     vol=$(LAYOUT=$LAYOUT vol_of "$img")
@@ -127,11 +142,11 @@ for c in $cases; do
             mcopy -n -i "$vol" ::boot/optimal-boot.conf "$OUT/c.tmp"
             "$SIGN" sign "$OUT/foreign.secret" "$OUT/c.tmp"
             mcopy -o -i "$vol" "$OUT/c.tmp.sig" ::boot/optimal-boot.conf.sig ;;
-        # Stage 2 is at LBA 2048 (the BIOS boot partition): change a byte of its code.
-        damaged-stage2) flip "$img" $(( 2048 * 512 + 0x4000 )) ;;
-        stage2-missing) flip "$img" $(( 2048 * 512 )) ;;
+        # Stage 2 is at 1 MiB (the BIOS boot partition): change a byte of its code.
+        damaged-stage2|4kn-damaged-stage2) flip "$img" $(( 0x100000 + 0x4000 )) ;;
+        stage2-missing) flip "$img" $(( 0x100000 )) ;;
         not-installed) printf '\0\0' | dd of="$img" bs=1 seek=$((0x1b0)) conv=notrunc status=none ;;
-        gpt-primary-damaged) flip "$img" $(( 512 + 60 )) ;;
+        gpt-primary-damaged|4kn-gpt-primary-damaged) flip "$img" $(( SECTOR + 60 )) ;;
         gpt-both-damaged)
             flip "$img" $(( 512 + 60 ))
             flip "$img" $(( $(stat -c %s "$img") - 512 + 60 )) ;;

@@ -42,9 +42,9 @@ s1_norm:
     movw    $0x0800, s1_dap_seg
 s1_loop:
     mov     %cx, %ax
-    cmp     $64, %ax                # 32 KiB per request (512-byte sectors)
+    cmp     s1_chunk, %ax           # 32 KiB per request
     jbe     1f
-    mov     $64, %ax
+    mov     s1_chunk, %ax
 1:  mov     %ax, s1_dap_count
     push    %cx
     push    %ax
@@ -67,7 +67,7 @@ s1_loop:
     adcw    $0, s1_dap_lba + 2
     adcw    $0, s1_dap_lba + 4
     adcw    $0, s1_dap_lba + 6
-    shl     $5, %ax                 # sectors * 512 / 16 = paragraphs
+    mulw    s1_paras                # sectors to paragraphs (at most 0x800)
     add     %ax, s1_dap_seg
     test    %cx, %cx
     jnz     s1_loop
@@ -127,7 +127,9 @@ s1_drive:     .byte 0
 
     # The disk address packet, with the installer's fields (DESIGN.md,
     # BIOS stage) at fixed offsets: stage 2's first LBA at 0x1A8 and its
-    # length in 512-byte sectors at 0x1B0.
+    # length in sectors at 0x1B0. INT 13h counts in the disk's own sectors,
+    # so the installer also records how many make 32 KiB (0x1B2) and how
+    # many 16-byte paragraphs one is (0x1B4).
     .org    0x1a0
 s1_dap:
     .byte   16, 0
@@ -140,5 +142,9 @@ s1_dap_seg:
 s1_dap_lba:
     .quad   0
 s1_sectors:
+    .word   0
+s1_chunk:
+    .word   0
+s1_paras:
     .word   0
     .org    0x1b8
