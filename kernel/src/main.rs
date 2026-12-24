@@ -16,6 +16,7 @@ mod boot;
 mod bootinfo;
 mod clock;
 mod crashtest;
+mod dma;
 mod iommu;
 mod irq;
 #[cfg(feature = "ktest")]
@@ -112,6 +113,10 @@ extern "C" fn kmain_on_own_tables() -> ! {
     timer::report(timer::init(t));
     pci::report(pci::init(info));
     iommu::report(iommu::init(info));
+    let quiet = dma::init(info);
+    dma::report(quiet);
+    iommu::report_blocking(iommu::block(info, quiet));
+    iommu::poll_faults();
     // With a faked CPUID claim the clock runs wrong until the refinement
     // replaces it, so the tests start after it (crate::time::fake).
     #[cfg(feature = "ktest")]
@@ -148,6 +153,7 @@ fn idle() -> ! {
         arch::cpu::halt_forever();
     }
     loop {
+        iommu::poll_faults();
         // Checked with interrupts off, then enabled and halted in one
         // step, so news that arrives in between still wakes us.
         arch::cpu::interrupts_disable();

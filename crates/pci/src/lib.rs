@@ -23,8 +23,10 @@
 extern crate alloc;
 
 pub mod addr;
+pub mod bars;
 pub mod caps;
 pub mod header;
+pub mod quiesce;
 pub mod scan;
 
 #[cfg(test)]

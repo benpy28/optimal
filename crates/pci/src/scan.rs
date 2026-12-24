@@ -45,6 +45,25 @@ pub struct Function {
     pub express: Option<Express>,
 }
 
+impl Function {
+    /// Is this Intel integrated graphics (a display controller on bus 0;
+    /// Intel's discrete cards are behind a root port)? Its framebuffer is
+    /// at an address in its BAR, but the memory behind that is RAM set
+    /// aside for it, so it needs DMA to keep the screen on.
+    pub fn scans_out_of_ram(&self) -> bool {
+        self.id.vendor == 0x8086 && self.class.is_display() && self.bdf.bus() == 0
+    }
+
+    /// Is `bus` below this function, by the range its bridge numbers
+    /// claim? Only for a range below its own bus: numbers firmware left at
+    /// 0, or that lead back up, lead nowhere.
+    pub fn leads_to(&self, bus: u8) -> bool {
+        self.bridge.is_some_and(|b| {
+            b.secondary > self.bdf.bus() && (b.secondary..=b.subordinate).contains(&bus)
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Warning {
     /// A bridge's bus numbers contradict where it is: primary is not its

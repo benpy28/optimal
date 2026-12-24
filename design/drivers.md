@@ -300,7 +300,10 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   USB host controller is taken over from the firmware (the xHCI/EHCI/OHCI
   ownership handshake, which ends the firmware's legacy keyboard emulation)
   only when the Optimal driver that runs it starts: the polled xHCI reader in
-  4a, the full host-controller drivers in Phase 6. Until then it and the
+  4a, the full host-controller drivers in Phase 6. Not every controller
+  says in configuration space whether the firmware still uses it, so every
+  UHCI, OHCI, EHCI or xHCI function whose BME the firmware left on counts
+  as firmware-owned. Until then it and the
   bridges on its path (AMD chipset USB sits behind the chipset's bridges,
   add-in cards behind a root port) keep BME, and it gets its own domain that
   maps only its RMRRs, so firmware legacy emulation keeps feeding the
@@ -336,7 +339,23 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   reprogrammed while IommuEn=1, the core keeps the inherited device table
   (its pages stay reserved for the life of the boot) and rewrites its
   entries in place, the firmware display's scanout range and the RMRRs
-  mapped first, invalidating each entry after its write. Optimal Boot
+  mapped first, with an invalidation between the steps of each write
+  (below). If the memory map gives that table's memory to the kernel as
+  free, the kernel has written over it by the time it looks, and what the
+  unit lets through is chance; and if the control register has anything on
+  past bits 12:0, the table may be in several parts (DevTblSegEn), which
+  rewriting one part would leave open. Only in these cases is IommuEn cleared, and set again
+  with the kernel's own table, after bus mastering is off on every device
+  that isn't a named exception, with a warning in the boot log.
+  Three AMD register fields are unconfirmed, because the text of sections
+  3.4 and 3.4.x of specification 48882 couldn't be read when the code was
+  written: IASup (INVALIDATE_IOMMU_ALL works) and HATS (page-table levels)
+  in the extended feature register, and DevTblSegEn in the control
+  register. The kernel depends on none of them: it empties caches entry by
+  entry, uses 4 levels, which the first edition already has, and
+  treats every control bit past 12 alike. Reading those register tables in
+  the current specification, and a boot on an AMD machine whose firmware
+  leaves the unit on, would confirm them. Optimal Boot
   builds its tables in the mode the kernel will choose (next bullet), so a
   loader hand-off never forces the kernel into the other mode.
 - **Translation mode, PASID and PRI.** On Intel, with translation off at
@@ -389,7 +408,14 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   device scanning it out and the bridges on its path keep BME so the screen
   stays on; every function below a kept bridge is named in the exposure and
   counts in the EBS-gap window. A framebuffer in a device BAR needs no
-  exception. Once the
+  exception. The core tells the two apart from the BARs' bases alone,
+  because finding a BAR's size means moving it, which would blank a screen
+  in use: an address belongs to the nearest BAR at or below it if that
+  BAR's base is aligned well enough to reach it. If it belongs to none, the
+  framebuffer is in RAM and every display controller with BME on keeps it.
+  Intel integrated graphics keeps it always: its framebuffer has an address
+  in its BAR, but the memory behind it is RAM set aside by the firmware.
+  Once the
   IOMMU is live, its domain maps only the framebuffer range, read-only, plus
   its RMRRs. Until then (and always on D2) this is a named exposure,
   "firmware display DMA", in the boot log and on the scorecard.

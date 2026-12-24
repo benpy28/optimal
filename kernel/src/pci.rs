@@ -8,7 +8,8 @@
 //! first 256 bytes of each function. Every bus a segment's configuration
 //! space reaches is scanned (`optimal_pci::scan`).
 //!
-//! Nothing here writes configuration space: enumeration only reads.
+//! Enumeration only reads. The one register written here is the command
+//! register, by [`Pci::set_command`], for `crate::dma`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,6 +19,7 @@ use optimal_acpi::mcfg::Ecam;
 use optimal_mm::PAGE_SIZE;
 use optimal_pci::addr::{self, Bdf};
 use optimal_pci::caps::WalkError;
+use optimal_pci::header;
 use optimal_pci::scan::{self, Scan, Space, Warning};
 
 use crate::arch::port;
@@ -78,10 +80,6 @@ impl Pci {
 
     /// Read a configuration dword (all ones if nothing answers or the
     /// mechanism cannot reach it).
-    #[cfg_attr(
-        not(feature = "ktest"),
-        expect(dead_code, reason = "first user outside tests is DMA blocking (1c4b2)")
-    )]
     pub fn read(&self, segment: u16, bdf: Bdf, offset: u16) -> u32 {
         match self.mechanism {
             Mechanism::Ecam => self
@@ -93,6 +91,33 @@ impl Pci {
             _ => u32::MAX,
         }
     }
+
+    /// Write a function's command register, and read it back, so the write
+    /// has reached the function when this returns. The status register in
+    /// the other half of the dword is written as 0, which changes nothing
+    /// in it (its bits are read-only or cleared by writing 1).
+    ///
+    /// Returns what it now reads: all ones if the function is gone or the
+    /// mechanism cannot reach it.
+    pub fn set_command(&self, segment: u16, bdf: Bdf, command: u16) -> u16 {
+        let at = header::COMMAND_STATUS;
+        let value = u32::from(command);
+        match self.mechanism {
+            Mechanism::Ecam => {
+                if let Some(s) = self.segments.iter().find(|s| s.number == segment)
+                    && let Some(a) = ecam_address(&s.windows, bdf, at)
+                {
+                    // SAFETY: `a` is this function's command and status
+                    // dword, mapped uncached and writable; see
+                    // `legacy_write_command` for what the write can do.
+                    unsafe { core::ptr::write_volatile(a as *mut u32, value) }
+                }
+            }
+            Mechanism::Legacy if segment == 0 => legacy_write_command(bdf, value),
+            _ => {}
+        }
+        self.read(segment, bdf, at) as u16
+    }
 }
 
 static PCI: Once<Pci> = Once::new();
@@ -102,23 +127,26 @@ pub fn get() -> &'static Pci {
     PCI.get().expect("PCI read before init")
 }
 
-fn ecam_read(windows: &[Window], bdf: Bdf, offset: u16) -> u32 {
-    let Some(w) = windows
+/// The virtual address of a configuration dword, if a window has it.
+fn ecam_address(windows: &[Window], bdf: Bdf, offset: u16) -> Option<u64> {
+    let w = windows
         .iter()
-        .find(|w| (w.entry.start_bus..=w.entry.end_bus).contains(&bdf.bus()))
-    else {
-        return u32::MAX;
-    };
-    match addr::ecam_offset(&w.entry, bdf, offset) {
+        .find(|w| (w.entry.start_bus..=w.entry.end_bus).contains(&bdf.bus()))?;
+    let o = addr::ecam_offset(&w.entry, bdf, offset).ok()?;
+    Some(w.virt + o)
+}
+
+fn ecam_read(windows: &[Window], bdf: Bdf, offset: u16) -> u32 {
+    match ecam_address(windows, bdf, offset) {
         // SAFETY: the window maps the entry's whole bus range uncached, and
         // `ecam_offset` gives an aligned dword inside it; a configuration
         // read has no side effects on any function.
-        Ok(o) => unsafe { core::ptr::read_volatile((w.virt + o) as *const u32) },
-        Err(_) => u32::MAX,
+        Some(a) => unsafe { core::ptr::read_volatile(a as *const u32) },
+        None => u32::MAX,
     }
 }
 
-/// Serialises the 0xCF8 write and the 0xCFC read that go with it.
+/// Serialises the 0xCF8 write and the 0xCFC access that go together.
 static LEGACY: IrqSpinLock<()> = IrqSpinLock::new(());
 
 const CONFIG_ADDRESS: u16 = 0xCF8;
@@ -134,6 +162,22 @@ fn legacy_read(bdf: Bdf, offset: u16) -> u32 {
     unsafe {
         port::outl(CONFIG_ADDRESS, a);
         port::inl(CONFIG_DATA)
+    }
+}
+
+fn legacy_write_command(bdf: Bdf, value: u32) {
+    let Ok(a) = addr::legacy_address(bdf, header::COMMAND_STATUS) else {
+        return;
+    };
+    let _g = LEGACY.lock();
+    // SAFETY: mechanism #1 is present, as in `legacy_read`. The command
+    // register turns a function's I/O and memory decoding, its DMA and its
+    // error reporting on and off: it can stop a device, or let one do DMA
+    // where firmware last told it to, which is what this kernel starts
+    // with; it moves nothing in the memory map.
+    unsafe {
+        port::outl(CONFIG_ADDRESS, a);
+        port::outl(CONFIG_DATA, value);
     }
 }
 
@@ -233,7 +277,7 @@ pub fn init(info: &BootInfo) -> &'static Pci {
     })
 }
 
-fn bdf_name(segment: u16, b: Bdf) -> String {
+pub fn bdf_name(segment: u16, b: Bdf) -> String {
     alloc::format!("{segment:04x}:{:02x}:{:02x}.{}", b.bus(), b.dev(), b.func())
 }
 
