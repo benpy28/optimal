@@ -55,6 +55,9 @@ jobs:
       - name: In-kernel tests and crash tests (BIOS + UEFI, 1 and 4 cores)
         run: ./scripts/kernel-tests.sh
 
+      - name: Clock-drift exchange over the serial port (that it works, not how good the clock is)
+        run: ./scripts/drift-test.sh
+
       - name: Boot test matrix in QEMU (64 virtual PCs, each booted 3 times)
         env:
           REPEAT: "3"

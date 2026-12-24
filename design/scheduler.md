@@ -209,7 +209,15 @@ thread on that CPU.
   as a line on the 16550 UART (polled, no DMA), and a host-side program
   timestamps each line's arrival with `CLOCK_MONOTONIC_RAW`; drift is the
   slope of a least-squares fit of guest time against host time, so serial
-  latency jitter averages out. On bare metal (Phase 2, when the rig exists)
+  latency jitter averages out. As built (`drift=<seconds>` on the command
+  line, `kernel/src/drift.rs`, `scripts/drift-test.py`): the run starts once
+  the 10 s refinement is over; the clock is read with the transmitter empty
+  and interrupts off, right before the line's first byte, whose arrival is
+  what the host times; and the slope passes only if it is inside the limit
+  with two standard errors added. CI's shared runners show that the exchange
+  works and that a clock made 200 ppm fast is found; they are no measurement
+  of the clock, and the 1 ppm gate has not been run yet (it waits for the
+  dedicated host). On bare metal (Phase 2, when the rig exists)
   the controller host, disciplined by a GPS receiver, drives a PPS pulse
   onto the UART's DCD pin; the kernel timestamps each DCD edge from the
   modem-status interrupt and fits the same slope (with CPUID 0x15 the result

@@ -101,6 +101,13 @@ python3 scripts/microcode-test-blob.py "$BUILD/microcode-test"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode.iso" "" "$BUILD/microcode-test/good.bin"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-cut.iso" "" "$BUILD/microcode-test/cut.bin"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-twice.iso" "" "$BUILD/microcode-test/good.bin" "$BUILD/microcode-test/good.bin"
+# The normal kernel, writing its clock on the serial port once a second for
+# scripts/drift-test.py: 10 minutes for a measurement, 1 to see it work.
+make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-drift.iso" "drift=600"
+make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-drift-short.iso" "drift=60"
+# And with its clock 200 ppm fast, under what the watchdog acts on: the
+# script has to find that.
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-drift-fast.iso" "tscfake=invariant,skew+200 drift=60"
 for name in "${!CRASHTESTS[@]}"; do
     make_iso "$BUILD/optimal-kernel" "$BUILD/crash-$name.iso" "crashtest=$name"
 done

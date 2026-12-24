@@ -22,7 +22,19 @@ pub fn init() {
     }
 }
 
-fn write_byte(byte: u8) {
+/// Wait until everything written has left the port, its last stop bit too.
+/// Bounded, as in [`write_byte`].
+pub fn drain() {
+    let mut spins = 0u32;
+    // SAFETY: reading COM1's line status register changes only error bits
+    // the kernel does not use. Bit 6: transmitter empty.
+    while unsafe { inb(COM1 + 5) } & 0x40 == 0 && spins < 1_000_000 {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+}
+
+pub fn write_byte(byte: u8) {
     // SAFETY: reading the line status register and writing the data register
     // of COM1 are the documented way to send a byte.
     unsafe {

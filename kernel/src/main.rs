@@ -17,6 +17,7 @@ mod bootinfo;
 mod clock;
 mod crashtest;
 mod dma;
+mod drift;
 mod iommu;
 mod irq;
 #[cfg(feature = "ktest")]
@@ -144,6 +145,9 @@ extern "C" fn kmain_on_own_tables() -> ! {
     ktest::run_all();
 
     crate::println!("{BOOT_OK}");
+    if let Some(seconds) = boot::arg(cmdline, "drift") {
+        drift::run(seconds);
+    }
     idle();
 }
 
