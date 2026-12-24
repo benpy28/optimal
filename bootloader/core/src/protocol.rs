@@ -189,8 +189,9 @@ pub const KERNEL_BASE_MIN: u64 = 0xffff_ffff_8000_0000;
 
 // ---- Optimal Boot's boot slot response (DESIGN.md item 3) ----
 //
-// Response revision 1, six u64 words: revision, slot, reason, state
-// version, tries left, loader copy (added in revision 1). The boot disk's
+// Response revision 2, seven u64 words: revision, slot, reason, state
+// version, tries left, loader copy (added in revision 1), stored floor
+// (added in revision 2). The boot disk's
 // GPT GUID is not repeated here: the executable file response carries it
 // (`File::gpt_disk_uuid`), and the slots live on the same ESP as the kernel.
 
@@ -251,16 +252,22 @@ pub struct BootSlot {
     /// Which copy of the loader ran (LOADER_COPY_*), so user space marks
     /// the copy it is trying good only after a boot that used it.
     pub loader_copy: u64,
+    /// The anti-rollback floor stored in the TPM counter or, without a TPM,
+    /// in the floor variable, after any raise this boot made; 0 with
+    /// neither. The OS cannot read the variable, so this is how user space
+    /// learns whether the raise it asked for was made.
+    pub stored_floor: u64,
 }
 
 impl BootSlot {
     pub const NONE: BootSlot = BootSlot {
-        revision: 1,
+        revision: 2,
         slot: BOOT_SLOT_NONE,
         reason: BOOT_REASON_NONE,
         state_version: 0,
         tries_left: 0,
         loader_copy: LOADER_COPY_OTHER,
+        stored_floor: 0,
     };
 }
 
@@ -413,7 +420,7 @@ mod tests {
         assert_eq!(size_of::<RequestHeader>(), 48);
         assert_eq!(offset_of!(BootSlot, tries_left), 32);
         assert_eq!(offset_of!(BootSlot, loader_copy), 40);
-        assert_eq!(size_of::<BootSlot>(), 48);
+        assert_eq!(size_of::<BootSlot>(), 56);
     }
 
     #[test]

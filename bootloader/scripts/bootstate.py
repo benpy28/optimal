@@ -6,10 +6,15 @@ tests check the loader against a second implementation of the layout.
 
   bootstate.py get <vars.fd>
       prints each variable as `<name> <version> <active> <triesA> <triesB>
-      <flagsA> <flagsB>` or `<name> invalid` / `<name> missing`
+      <flagsA> <flagsB>` (then `commit <n>` and `resume <slot>` if set) or
+      `<name> invalid` / `<name> missing`
+  bootstate.py get-floor <vars.fd>
+      prints the floor variable: its value, `missing`, `invalid` or
+      `attributes <hex>`
   bootstate.py set <vars.fd> <out.fd> <var 1|2> <version> <active A|B>
-                   <triesA> <triesB> <flagsA> <flagsB>
-      flags: g (good), b (bad), gb, or -
+                   <triesA> <triesB> <flagsA> <flagsB> [<n> [<A|B>]]
+      flags: g (good), b (bad), gb, or -; n: a pending "commit SVN n"
+      request; the last: the slot a hibernation image was made by
   bootstate.py raw <vars.fd> <out.fd> <var 1|2> <hex bytes>
       stores arbitrary bytes (a torn or forged record)
   bootstate.py srk <vars.fd> <out.fd> <hex SRK name>
@@ -55,7 +60,7 @@ def flags(s):
     return (1 if "g" in s else 0) | (2 if "b" in s else 0)
 
 
-def encode(version, active, ta, tb, fa, fb, srk=b""):
+def encode(version, active, ta, tb, fa, fb, srk=b"", commit=0, resume=None):
     b = bytearray(LEN)
     b[0:8] = b"OPTBST01"
     b[8:16] = struct.pack("<Q", version)
@@ -63,7 +68,9 @@ def encode(version, active, ta, tb, fa, fb, srk=b""):
     b[17], b[18], b[19], b[20] = ta, tb, flags(fa), flags(fb)
     b[21] = 3  # loader tries
     assert len(srk) <= 66
+    b[22] = {None: 0, "A": 1, "B": 2}[resume]
     b[23] = len(srk)
+    b[24:32] = struct.pack("<Q", commit)
     b[40:40 + len(srk)] = srk
     b[252:256] = struct.pack("<I", crc32c(bytes(b[:252])))
     return bytes(b)
@@ -75,8 +82,10 @@ def decode(b):
     if struct.unpack("<I", b[252:256])[0] != crc32c(b[:252]):
         return None
     f = lambda x: ("g" if x & 1 else "") + ("b" if x & 2 else "") or "-"
+    commit = struct.unpack("<Q", b[24:32])[0]
     return "%d %s %d %d %s %s" % (
-        struct.unpack("<Q", b[8:16])[0], "AB"[b[16]], b[17], b[18], f(b[19]), f(b[20]))
+        struct.unpack("<Q", b[8:16])[0], "AB"[b[16]], b[17], b[18], f(b[19]), f(b[20])) + (
+        " commit %d" % commit if commit else "") + (" resume " + " AB"[b[22]] if b[22] else "")
 
 
 def store_var(src, dst, which, data, name=None, attr=ATTRS):
@@ -106,8 +115,11 @@ def main():
             else:
                 print(name, decode(bytes(var.data)) or "invalid")
     elif cmd == "set":
-        src, dst, which, version, active, ta, tb, fa, fb = sys.argv[2:]
-        store_var(src, dst, which, encode(int(version), active, int(ta), int(tb), fa, fb))
+        src, dst, which, version, active, ta, tb, fa, fb = sys.argv[2:11]
+        commit = int(sys.argv[11]) if len(sys.argv) > 11 else 0
+        resume = sys.argv[12] if len(sys.argv) > 12 else None
+        store_var(src, dst, which,
+                  encode(int(version), active, int(ta), int(tb), fa, fb, commit=commit, resume=resume))
     elif cmd == "raw":
         src, dst, which, hexdata = sys.argv[2:]
         store_var(src, dst, which, bytes.fromhex(hexdata))
@@ -121,6 +133,16 @@ def main():
         if len(sys.argv) > 6 and sys.argv[6] == "damaged":
             data[19] ^= 1
         store_var(src, dst, None, bytes(data), name="OptimalBootFloor", attr=attr)
+    elif cmd == "get-floor":
+        var = autodetect.open_varstore(sys.argv[2]).get_varlist().get("OptimalBootFloor")
+        if var is None or str(var.guid) != GUID:
+            print("missing")
+        elif var.attr != 0x3:
+            print("attributes %#x" % var.attr)
+        else:
+            data = bytes(var.data)
+            floor = struct.unpack("<Q", data[8:16])[0] if len(data) == 20 else 0
+            print(floor if data == encode_floor(floor) else "invalid")
     elif cmd == "loaders":
         src, dst, order, nxt = sys.argv[2:]
         store = autodetect.open_varstore(src)

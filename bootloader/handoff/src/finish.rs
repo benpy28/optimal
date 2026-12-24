@@ -876,6 +876,7 @@ pub fn finish<F: Firmware>(fw: &mut F, input: Input) -> Result<Infallible, Strin
                 b.state_version,
                 b.tries_left,
                 b.loader_copy,
+                b.stored_floor,
             ],
         );
         respond(Feature::OptimalBootSlot, p);

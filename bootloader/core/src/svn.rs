@@ -124,6 +124,16 @@ pub fn counts_configs(authority: Authority) -> bool {
     }
 }
 
+/// The floor a counter or variable holds, without the built-in minimum or
+/// the configs on the ESP; 0 with neither.
+pub fn stored(authority: Authority) -> u64 {
+    match authority {
+        Authority::TpmCounter { counter, base } => counter.saturating_sub(base),
+        Authority::Variable(v) => v,
+        Authority::None(_) => 0,
+    }
+}
+
 /// A config below the floor is refused before any file it names is read.
 pub fn admits(floor: Floor, config_svn: u64) -> bool {
     config_svn >= floor.value

@@ -82,9 +82,117 @@ pub fn authority(read: Read, recorded: bool) -> Authority {
     }
 }
 
+/// What to do about a "commit SVN n" request in the loader state on a
+/// machine without a TPM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raise {
+    /// Leave the request for the next boot.
+    Wait,
+    /// The variable is already at or above n: only clear the request (the
+    /// power went between the two writes).
+    Done,
+    /// An image is below n or its config does not verify: clear the
+    /// request, leave the floor.
+    Drop,
+    /// Write n to the variable, then clear the request. `replace`: delete
+    /// the bad variable first, since `SetVariable` refuses to change the
+    /// attributes of one that exists.
+    Write { replace: bool },
+}
+
+/// The second stage of a floor raise (boot.md, "Updates"). `n` is the SVN
+/// asked for, `images` the config SVN of each slot and recovery copy, None
+/// where the config or its signature is bad. The floor only moves if every
+/// image is at n or above, so none of them is locked out, and never down.
+///
+/// The request is as writable by root as the rest of the loader state. All
+/// a forged one can do is raise the floor to a value every image on the
+/// machine already meets.
+pub fn raise(n: u64, authority: Authority, images: [Option<u64>; 4]) -> Raise {
+    let replace = match authority {
+        Authority::Variable(v) if v >= n => return Raise::Done,
+        Authority::Variable(_) | Authority::None(NoAuthority::NotSetUp) => false,
+        Authority::None(NoAuthority::VariableBad) => true,
+        // The TPM's counter is the floor, and the kernel raises it. The same
+        // goes for a machine whose TPM is missing today.
+        Authority::TpmCounter { .. }
+        | Authority::None(NoAuthority::TpmCleared | NoAuthority::TpmUnreadable) => {
+            return Raise::Wait;
+        }
+    };
+    if images.iter().all(|i| i.is_some_and(|svn| svn >= n)) {
+        Raise::Write { replace }
+    } else {
+        Raise::Drop
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raise_hand_worked() {
+        use Authority::{None as No, Variable};
+        let all = |a, b, c, d| [Some(a), Some(b), Some(c), Some(d)];
+        let write = Raise::Write { replace: false };
+        // Floor 2, asked for 3, every image at 3 or 4.
+        assert_eq!(raise(3, Variable(2), all(3, 3, 3, 4)), write);
+        // Each image in turn one below, or not verified.
+        for i in 0..4 {
+            let mut images = all(3, 3, 3, 3);
+            images[i] = Some(2);
+            assert_eq!(raise(3, Variable(2), images), Raise::Drop, "image {i}");
+            images[i] = None;
+            assert_eq!(raise(3, Variable(2), images), Raise::Drop, "image {i}");
+        }
+        // Already there, or above: never written down.
+        assert_eq!(raise(3, Variable(3), all(3, 3, 3, 3)), Raise::Done);
+        assert_eq!(raise(3, Variable(9), all(9, 9, 9, 9)), Raise::Done);
+        // The first raise creates the variable; a bad one is replaced.
+        let first = No(NoAuthority::NotSetUp);
+        assert_eq!(raise(3, first, all(3, 3, 3, 3)), write);
+        let bad = No(NoAuthority::VariableBad);
+        assert_eq!(
+            raise(3, bad, all(3, 3, 3, 3)),
+            Raise::Write { replace: true }
+        );
+        // The TPM's floor is the kernel's to raise.
+        for a in [
+            Authority::TpmCounter {
+                counter: 5,
+                base: 3,
+            },
+            No(NoAuthority::TpmCleared),
+            No(NoAuthority::TpmUnreadable),
+        ] {
+            assert_eq!(raise(3, a, all(3, 3, 3, 3)), Raise::Wait);
+        }
+    }
+
+    #[test]
+    fn fuzz_raise() {
+        fuzzkit::run("floor raise", 0xf1008, |rng| {
+            let n = 1 + rng.below(6);
+            let old = rng.below(7);
+            let images = core::array::from_fn(|_| (rng.below(8) != 0).then(|| rng.below(8)));
+            let r = raise(n, Authority::Variable(old), images);
+            let new = if r == (Raise::Write { replace: false }) {
+                n
+            } else {
+                old
+            };
+            // Never down, and never past an image that met the old floor.
+            assert!(new >= old);
+            if new != old {
+                assert!(images.iter().all(|i| i.unwrap_or(0) >= new));
+            }
+            // A raise that could be made was.
+            if images.iter().all(|i| i.is_some_and(|s| s >= n)) {
+                assert_eq!(new, old.max(n));
+            }
+        });
+    }
     use crate::fuzzkit;
     use crate::svn::{self, Rule};
 

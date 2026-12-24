@@ -507,11 +507,10 @@ each must fail before its code lands.
 
 **Not done yet:**
 
-- With A/B slots (item 3), "the bootable configs on the ESP" becomes every
-  slot's config whose kernel and modules are present and match their
-  hashes. With one config today, it is that config.
-- **Raises:** the loader never raises the floor. User space does, after a
-  health check, exactly as boot.md orders it.
+- **Raising the TPM counter:** the kernel's part (boot.md, "Updates"). The
+  loader leaves the request alone on a machine with a TPM, and does not yet
+  hand the kernel the SVNs it found in the other images. Raising the
+  variable is done: see "Raising the floor" in item 3.
 - **Key revocation:** a revoked config-signing key is removed from the
   trusted set by a loader SVN bump. Its key id is in PCR 8, so the TPM
   policy also sees which key signed. A config signed by a key the loader
@@ -563,7 +562,9 @@ requirements; this is how the loader meets them.
   version exhausted, write failed, newer, unusable), the version of the state now in the
   variables (so user space writes the next one), the slot's tries left
   and, since revision 1 of the response, which copy of the loader is
-  running (other, A, B or fallback; see "Loader updates"). The boot disk's GPT GUID is not repeated: the executable file
+  running (other, A, B or fallback; see "Loader updates"), and since
+  revision 2 the floor stored in the TPM counter or the floor variable (0
+  with neither). The boot disk's GPT GUID is not repeated: the executable file
   response already carries it, and the slots share the kernel's ESP. The
   BIOS stage and single-config volumes answer "none".
 - **Floor without an authority** (item 2: no TPM counter or floor
@@ -625,6 +626,29 @@ requirements; this is how the loader meets them.
     tell a trial that worked from one that fell back. It never writes
     `BootNext`, `BootOrder` or a `Boot####` entry.
   - All copies read the same slots and the same loader state.
+- **Raising the floor (no TPM).** The second of boot.md's two stages. After
+  the first, user space leaves "commit SVN n" in the state. The next normal
+  boot settles it once the image to boot is loaded and checked:
+  1. It reads the signed configs of both slots and both recovery copies. If
+     all four verify and are at SVN n or above, it writes n to
+     `OptimalBootFloor`, reads it back, then clears the request. A variable
+     that is damaged or that the OS made is deleted first.
+  2. If one is older or does not verify, the request is cleared, the floor
+     stays and the console says so. A variable already at n or above is
+     never lowered; only the request is cleared.
+  3. If the power goes between the two writes, the next boot finds the
+     variable at n and clears the request. If either write fails, the
+     request stays for the next boot.
+  - A resume from hibernation, a safe-mode boot and a machine with a TPM
+    leave the request alone.
+  - The OS cannot read the variable, so the kernel is told the stored floor
+    in the boot slot response. That is how user space learns whether its
+    request was granted or dropped.
+  - A forged request can only raise the floor to an SVN that every image on
+    the machine already meets. On a machine with no floor variable yet, the
+    raise replaces the newest-config rule with n, which may be lower than
+    the newest config; whoever can forge the request could also delete that
+    config.
 - **Not trusted for security:** a forged state can only pick between
   signed, above-floor slots and the recovery image.
 - **Tests:** host tests work the record layout and every decision by hand,
@@ -659,12 +683,16 @@ requirements; this is how the loader meets them.
   boot is copy A, a copy B that hangs after `ExitBootServices` (the
   injector's `hang`) is followed by copy A, a copy B cut short is refused
   by the firmware and copy A runs on the same boot, and with both copies
-  gone the fallback copy boots. Twenty-six mutants must each be caught by a
-  case.
+  gone the fallback copy boots. Eleven cases cover the floor raise: granted
+  (and the boot after it), granted with no variable yet, on a trial boot
+  and over a variable the OS made; dropped for an older image and for a
+  config that does not verify; already done; and left alone when writes are
+  refused, on a resume, in safe mode and with a TPM. Thirty-six mutants must
+  each be caught by a case.
 
 **Not done yet:**
 
-- A power cut during the state write on a real boot (the torn-write
+- A power cut during the state or floor write on a real boot (the torn-write
   property is tested on the host; the failing write is tested on a boot).
 - Offering safe mode after a slot already marked good crashes or fails its
   health check: that needs user space to leave a note in the loader state

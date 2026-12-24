@@ -13,6 +13,7 @@ use crate::fs::Volume;
 use crate::println;
 use alloc::vec::Vec;
 use optimal_boot_core::bootstate::{self, Decision, Slot, State, Target, Var, Why};
+use optimal_boot_core::floorvar;
 use optimal_boot_core::protocol as lp;
 
 /// Optimal Boot's vendor GUID for its own variables.
@@ -178,6 +179,37 @@ impl Chosen {
     }
 }
 
+impl Chosen {
+    /// The "commit SVN n" request this boot should settle. None without one,
+    /// or on a resume from hibernation, which leaves it for the next normal
+    /// boot.
+    pub fn request(&self) -> Option<u64> {
+        let d = self.decided.as_ref()?;
+        let n = d.written.unwrap_or(d.state).commit_svn;
+        (n != 0 && d.why != Some(Why::Resume)).then_some(n)
+    }
+
+    /// Clears the request. If the write fails it stays, and the next boot
+    /// settles it again.
+    pub fn clear_request(&mut self) {
+        let Some(d) = &mut self.decided else { return };
+        let to = if d.written.is_some() {
+            d.next.other()
+        } else {
+            d.next
+        };
+        if let Some(s) = bootstate::clear_request(&d.written.unwrap_or(d.state))
+            && write_var(to, &s.encode())
+        {
+            (d.written, d.next) = (Some(s), to);
+        } else {
+            println!(
+                "Floor: WARNING: the loader state could not be written; the raise request stays"
+            );
+        }
+    }
+}
+
 /// One directory that can hold a bootable config.
 #[derive(Clone, Copy)]
 pub enum Place {
@@ -305,6 +337,24 @@ pub fn read_floor_var(buf: &mut [u8; 64]) -> (u32, efi::Status, usize) {
         buf.as_mut_ptr() as *mut _,
     );
     (attrs, s, size)
+}
+
+/// Writes the floor variable, first deleting the one there if `replace`.
+pub fn write_floor_var(floor: u64, replace: bool) -> bool {
+    let set = |attrs: u32, data: &[u8]| {
+        (runtime_services().set_variable)(
+            VAR_FLOOR.as_ptr(),
+            &VENDOR_GUID,
+            attrs,
+            data.len(),
+            data.as_ptr() as *const _,
+        )
+    };
+    if replace {
+        // No attributes and no data delete a variable (UEFI 2.10, 8.2).
+        set(0, &[]);
+    }
+    set(floorvar::ATTRS, &floorvar::encode(floor)) == efi::SUCCESS
 }
 
 /// The SRK name the loader state records (empty if none, or if neither

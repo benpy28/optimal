@@ -73,13 +73,30 @@
 #   loader-torn    loader-b is cut short: loader-a runs in the same boot
 #   loader-lost    neither loader directory is there: the fallback runs
 #
+# Raising the floor without a TPM ("commit SVN n" in the state). The request
+# is for 3, the floor variable at 2, A active and good, and every image at
+# SVN 3 unless said:
+#   raise          the variable goes to 3 and the request is cleared; the
+#                  next boot has the floor at 3 and writes nothing
+#   raise-first    no floor variable yet: it is created
+#   raise-trial    B on trial: the try and the raise are both written
+#   raise-old      recovery-1 still at SVN 2: dropped, the floor stays
+#   raise-torn     recovery-2's config does not match its signature: dropped
+#   raise-done     the variable is already at 3 (the power went before the
+#                  request was cleared): only the request is cleared
+#   raise-planted  the variable has RUNTIME_ACCESS (made by the OS): replaced
+#   raise-refused  SetVariable refused: nothing changes, the request stays
+#   raise-resume   resuming a hibernation image: the request stays
+#   raise-safe     safe mode picked in the menu: the request stays
+#   raise-tpm      a TPM is there, so the raise is the kernel's: it stays
+#
 # Then the mutants: one-line breaks the cases must catch.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 OUT=$(mkdir -p ../build/ob && cd ../build/ob && pwd)
 CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 VARS_TEMPLATE=${OVMF_VARS_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.fd}
-ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new newer-slot newer-spent newer-torn newer-recovery newer-both newer-refused newer-variable bad-config bad-kernel bad-trial bad-slots bad-recovery below-floor bad-all bad-measured safe-offered safe-chosen safe-not-due loader-trial loader-hang loader-torn loader-lost"
+ALL="no-state good trial-fallback bad-flag both-failed recovery-torn torn-second newer-second write-fails write-fails-new newer-slot newer-spent newer-torn newer-recovery newer-both newer-refused newer-variable bad-config bad-kernel bad-trial bad-slots bad-recovery below-floor bad-all bad-measured safe-offered safe-chosen safe-not-due loader-trial loader-hang loader-torn loader-lost raise raise-first raise-trial raise-old raise-torn raise-done raise-planted raise-refused raise-resume raise-safe raise-tpm"
 cases="${*:-$ALL mutants}"
 SIGN=target/release/optimal-boot-sign
 ST="python3 -I scripts/bootstate.py"
@@ -191,6 +208,34 @@ ran() {
     [ "$vars" = "order A next -" ] || { echo "  boot variables: $vars"; return 1; }
     expect "$1" "A (marked good;" slot-a "A reason good state version 9 tries left 3" \
         && state_is "OptimalBootState1 9 A 3 3 g -|OptimalBootState2 missing"
+}
+# raise_due [<state args>]: every image at SVN 3, the floor variable at 2 and
+# a request for 3 in the state.
+raise_due() {
+    newer recovery-1 3
+    if [ $# = 0 ]; then set -- 1 9 A 3 3 g g 3; fi
+    set_state "$@" && $ST floor "$W/vars.fd" "$W/vars.fd" 2
+}
+# floor_left <log name> <variable> <told>: the floor variable afterwards, and
+# the stored floor the kernel was told.
+floor_left() {
+    local got
+    got=$($ST get-floor "$W/vars.fd")
+    [ "$got" = "$2" ] || { echo "  floor variable: $got, wanted $2"; return 1; }
+    grep -aqx "OPTIMAL-CONFORMANCE: stored floor $3" <(tr -d '\r' < "$D/$1.log") \
+        || { echo "  $(grep -a 'stored floor' "$D/$1.log"), wanted $3"; return 1; }
+}
+# with_tpm <command...>: runs it with a fresh swtpm on the machine.
+with_tpm() {
+    local tpm pid ok
+    tpm=$(mktemp -d)
+    swtpm socket --tpmstate dir="$tpm" --ctrl type=unixio,path="$tpm/sock" --tpm2 &
+    pid=$!
+    sleep 1
+    QEMU_MORE=(-chardev socket,id=chrtpm,path="$tpm/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0)
+    "$@"; ok=$?
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -rf "$tpm"
+    return $ok
 }
 # tear <directory name>: its config no longer matches its signature.
 tear() {
@@ -383,15 +428,9 @@ one() {
                 && ! grep -aq "OPTIMAL-CONFORMANCE" "$D/bad-all.log" ;;
         bad-measured)
             tear slot-a; REPORT_PCRS=1 newer slot-b 3; set_state 1 9 A 3 3 g g || return 1
-            local tpm pid ok=0 want got
-            tpm=$(mktemp -d)
-            swtpm socket --tpmstate dir="$tpm" --ctrl type=unixio,path="$tpm/sock" --tpm2 &
-            pid=$!
-            sleep 1
-            QEMU_MORE=(-chardev socket,id=chrtpm,path="$tpm/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0)
-            boot bad-measured && expect bad-measured "B (the first choice could not boot;" slot-b \
+            local ok=0 want got
+            with_tpm boot bad-measured && expect bad-measured "B (the first choice could not boot;" slot-b \
                 "B reason unusable state version 9 tries left 3" && ok=1
-            kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -rf "$tpm"
             want=$(replay "$W/slot-b.conf" "$OUT/conformance-slots")
             got=$(grep -a "^OPTIMAL-BOOT: PCR[89] sha256 " "$D/bad-measured.log" | awk '{print $4}' | tr '\n' ' ')
             [ "$got" = "$want " ] || { echo "  PCR 8 and 9: $got"; echo "  replay:      $want"; ok=0; }
@@ -438,6 +477,55 @@ one() {
                 && boot loader-lost \
                 && grep -aqx "OPTIMAL-CONFORMANCE: loader copy fallback" "$D/loader-lost.log" \
                 && expect loader-lost "A (marked good;" slot-a "A reason good state version 9 tries left 3" ;;
+        raise)
+            raise_due && boot raise && expect raise "A (marked good;" slot-a "A reason good state version 10 tries left 3" \
+                && floor_is raise 3 2 "the floor variable" && grep -aqx "Floor: raised to 3" "$D/raise.log" \
+                && floor_left raise 3 3 \
+                && state_is "OptimalBootState1 9 A 3 3 g g commit 3|OptimalBootState2 10 A 3 3 g g" \
+                && boot raise-2 && floor_is raise-2 3 3 "the floor variable" && floor_left raise-2 3 3 \
+                && state_is "OptimalBootState1 9 A 3 3 g g commit 3|OptimalBootState2 10 A 3 3 g g" ;;
+        raise-first)
+            newer recovery-1 3; set_state 1 9 A 3 3 g g 3 && boot raise-first && floor_left raise-first 3 3 \
+                && state_is "OptimalBootState1 9 A 3 3 g g commit 3|OptimalBootState2 10 A 3 3 g g" ;;
+        raise-trial)
+            raise_due 1 9 B 3 3 g - 3 && boot raise-trial \
+                && expect raise-trial "B (on trial; tries left A 3 B 2; state version 10)" slot-b \
+                "B reason trial state version 11 tries left 2" && floor_left raise-trial 3 3 \
+                && state_is "OptimalBootState1 11 B 3 2 g -|OptimalBootState2 10 B 3 2 g - commit 3" ;;
+        raise-old)
+            raise_due && newer recovery-1 2 && boot raise-old && floor_left raise-old 2 2 \
+                && grep -aq "^Floor: WARNING: not raised to 3" "$D/raise-old.log" \
+                && state_is "OptimalBootState1 9 A 3 3 g g commit 3|OptimalBootState2 10 A 3 3 g g" ;;
+        raise-torn)
+            raise_due && tear recovery-2 && boot raise-torn && floor_left raise-torn 2 2 \
+                && state_is "OptimalBootState1 9 A 3 3 g g commit 3|OptimalBootState2 10 A 3 3 g g" ;;
+        raise-done)
+            raise_due && $ST floor "$W/vars.fd" "$W/vars.fd" 3 && boot raise-done && floor_left raise-done 3 3 \
+                && ! grep -aq "^Floor:" "$D/raise-done.log" \
+                && state_is "OptimalBootState1 9 A 3 3 g g commit 3|OptimalBootState2 10 A 3 3 g g" ;;
+        raise-planted)
+            raise_due && $ST floor "$W/vars.fd" "$W/vars.fd" 9 7 && boot raise-planted && floor_left raise-planted 3 3 \
+                && state_is "OptimalBootState1 9 A 3 3 g g commit 3|OptimalBootState2 10 A 3 3 g g" ;;
+        raise-refused)
+            raise_due && refuse_writes && boot raise-refused && floor_left raise-refused 2 2 \
+                && grep -aq "^OPTIMAL-QUIRK: detail: [1-9][0-9]* SetVariable calls refused" "$D/raise-refused.log" \
+                && grep -aq "^Floor: WARNING: the floor variable could not be written" "$D/raise-refused.log" \
+                && expect raise-refused "A (marked good;" slot-a "A reason good state version 9 tries left 3" \
+                && state_is "OptimalBootState1 9 A 3 3 g g commit 3|OptimalBootState2 missing" ;;
+        raise-resume)
+            raise_due 1 9 A 3 3 g g 3 B && boot raise-resume && floor_left raise-resume 2 2 \
+                && expect raise-resume "B (resuming its hibernation image;" slot-b "B reason resume state version 9 tries left 3" \
+                && state_is "OptimalBootState1 9 A 3 3 g g commit 3 resume B|OptimalBootState2 missing" ;;
+        raise-safe)
+            SAFE_ENTRY=1 newer slot-a 3; raise_due 1 9 A 2 3 - g 3 || return 1
+            QEMU_MORE=(-monitor "unix:$W/mon,server,nowait")
+            rm -f "$D/raise-safe.log"
+            press raise-safe down ret &
+            boot raise-safe && grep -aqx "Booting: slot-a in safe mode" "$D/raise-safe.log" && floor_left raise-safe 2 2 \
+                && state_is "OptimalBootState1 11 A 2 3 - g commit 3|OptimalBootState2 10 A 1 3 - g commit 3" ;;
+        raise-tpm)
+            raise_due && with_tpm boot raise-tpm && floor_left raise-tpm 2 0 \
+                && state_is "OptimalBootState1 9 A 3 3 g g commit 3|OptimalBootState2 missing" ;;
         *) echo "unknown case $1"; return 2 ;;
     esac
 }
@@ -490,11 +578,21 @@ if [[ " $cases " == *" mutants "* ]]; then
       "safe-always-offered#loader/src/boot.rs#s/chosen\.after_failure\(\)/true/#safe-not-due"
       "loader-copy-not-told#loader/src/boot.rs#s/boot_slot\.loader_copy = loader_copy;/let _ = \&mut boot_slot;/#loader-trial"
       "loader-copies-swapped#core/src/devpath.rs#s/loader-a\" => lp::LOADER_COPY_A/loader-a\" => lp::LOADER_COPY_B/#loader-trial"
+      "raise-unchecked#core/src/floorvar.rs#s/if images\.iter\(\)\.all\(/if true || images.iter().all(/#raise-old"
+      "raise-unsigned-counts#core/src/floorvar.rs#s/i\.is_some_and\(\|svn\| svn >= n\)\) \{\n        Raise/i.is_none_or(|svn| svn >= n)) {\n        Raise/#raise-torn"
+      "raise-not-cleared#loader/src/boot.rs#s/(raised to \{n\}\"\);\n\s*)chosen\.clear_request\(\);/\$1/#raise"
+      "raise-same-var#$L#s/(fn clear_request.*?)d\.next\.other\(\)/\$1d.next/s#raise-trial"
+      "raise-in-place#core/src/floorvar.rs#s/=> true,/=> false,/#raise-planted"
+      "raise-on-resume#$L#s/ && d\.why != Some\(Why::Resume\)//#raise-resume"
+      "raise-with-tpm#loader/src/boot.rs#s/else if tpm\.is_none\(\)/else if true/#raise-tpm"
+      "raise-in-safe-mode#loader/src/boot.rs#s/(chosen\.safe_mode\(\);\n\s*)authority/\$1raise_floor(\&vol, \&mut chosen, authority)/#raise-safe"
+      "raise-write-ignored#loader/src/boot.rs#s/if slots::write_floor_var\(n, replace\) && floor_variable\(false\) == raised/if slots::write_floor_var(n, replace) || true/#raise-refused"
+      "raise-not-told#loader/src/boot.rs#s/boot_slot\.stored_floor = svn::stored\(authority\);//#raise"
       "first-wins#$C#s/\(Some\(a\), Some\(b\)\) if b\.version > a\.version => \(b, Var::First\),//#newer-second"
     )
     backup=$(mktemp -d)
-    cp "$L" "$C" loader/src/boot.rs core/src/devpath.rs "$backup/"
-    restore() { cp "$backup/slots.rs" "$L"; cp "$backup/bootstate.rs" "$C"; cp "$backup/boot.rs" loader/src/boot.rs; cp "$backup/devpath.rs" core/src/devpath.rs; }
+    cp "$L" "$C" loader/src/boot.rs core/src/devpath.rs core/src/floorvar.rs "$backup/"
+    restore() { cp "$backup/slots.rs" "$L"; cp "$backup/bootstate.rs" "$C"; cp "$backup/boot.rs" loader/src/boot.rs; cp "$backup/devpath.rs" core/src/devpath.rs; cp "$backup/floorvar.rs" core/src/floorvar.rs; }
     trap 'restore; rm -rf "$backup"' EXIT
     booted=()
     rm -rf "$D"/mutant-*

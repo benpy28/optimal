@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::ptr;
 use optimal_boot_core::acpi::PhysRead;
-use optimal_boot_core::bootstate::Why;
+use optimal_boot_core::bootstate::{Slot, Why};
 use optimal_boot_core::memmap::{self, EfiRegion, Override};
 use optimal_boot_core::protocol as lp;
 use optimal_boot_core::rng::Drbg;
@@ -171,6 +171,67 @@ impl Picked {
                 true
             }
             Err(_) => false,
+        }
+    }
+}
+
+/// The floor on a machine without a TPM (`floorvar::authority`).
+fn floor_variable(recorded: bool) -> svn::Authority {
+    let mut buf = [0u8; 64];
+    let (attrs, s, size) = slots::read_floor_var(&mut buf);
+    let read = match s {
+        efi::NOT_FOUND => floorvar::Read::Missing,
+        efi::SUCCESS if size <= buf.len() => floorvar::Read::Present {
+            attrs,
+            data: &buf[..size],
+        },
+        _ => floorvar::Read::Failed,
+    };
+    floorvar::authority(read, recorded)
+}
+
+/// The second stage of a floor raise without a TPM (`floorvar::raise`):
+/// settles the pending request, if there is one. The variable is written and
+/// read back before the request is cleared, so a power cut in between is
+/// settled by the next boot. Returns the floor's source from here on.
+fn raise_floor(vol: &Volume, chosen: &mut Chosen, authority: svn::Authority) -> svn::Authority {
+    let Some(n) = chosen.request() else {
+        return authority;
+    };
+    let images = [
+        Place::Slot(Slot::A),
+        Place::Slot(Slot::B),
+        Place::Recovery(0),
+        Place::Recovery(1),
+    ]
+    .map(|p| {
+        Picked::read(vol, p.dir(), p.dir_index())
+            .ok()
+            .map(|p| p.cfg.svn)
+    });
+    match floorvar::raise(n, authority, images) {
+        floorvar::Raise::Wait => authority,
+        floorvar::Raise::Done => {
+            chosen.clear_request();
+            authority
+        }
+        floorvar::Raise::Drop => {
+            println!(
+                "Floor: WARNING: not raised to {n}: an image is older or its config does not verify"
+            );
+            chosen.clear_request();
+            authority
+        }
+        floorvar::Raise::Write { replace } => {
+            let raised = svn::Authority::Variable(n);
+            if slots::write_floor_var(n, replace) && floor_variable(false) == raised {
+                println!("Floor: raised to {n}");
+                chosen.clear_request();
+                raised
+            } else {
+                println!("Floor: WARNING: the floor variable could not be written; not raised");
+                floor_variable(false)
+            }
         }
     }
 }
@@ -695,19 +756,7 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
         }
         // No TPM (B2): the floor variable, non-volatile and
         // boot-services-only, so the OS cannot write it.
-        None => {
-            let mut buf = [0u8; 64];
-            let (attrs, s, size) = slots::read_floor_var(&mut buf);
-            let read = match s {
-                efi::NOT_FOUND => floorvar::Read::Missing,
-                efi::SUCCESS if size <= buf.len() => floorvar::Read::Present {
-                    attrs,
-                    data: &buf[..size],
-                },
-                _ => floorvar::Read::Failed,
-            };
-            floorvar::authority(read, !srk_rec.is_empty())
-        }
+        None => floor_variable(!srk_rec.is_empty()),
     };
     if authority == svn::Authority::None(svn::NoAuthority::VariableBad) {
         println!(
@@ -783,11 +832,19 @@ pub fn run(image: efi::Handle) -> Result<Infallible, efi::Status> {
         cfg,
     } = picked;
     let entry = cfg.entry(files.entry);
-    if entry.is_safe() {
+    // Safe mode leaves the tries and the floor alone.
+    let authority = if entry.is_safe() {
         chosen.safe_mode();
-    }
+        authority
+    } else if tpm.is_none() {
+        raise_floor(&vol, &mut chosen, authority)
+    } else {
+        // The kernel raises the TPM's counter.
+        authority
+    };
     let mut boot_slot = chosen.booted(dir_index);
     boot_slot.loader_copy = loader_copy;
+    boot_slot.stored_floor = svn::stored(authority);
     let kref = entry.kernel();
 
     // ---- Measurements, only of the image that boots ----

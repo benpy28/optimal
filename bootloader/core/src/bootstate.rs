@@ -380,6 +380,16 @@ pub fn give_back(written: &State, slot: Slot) -> Option<State> {
     Some(s)
 }
 
+/// The state to write once a "commit SVN n" request is settled: `stored`
+/// without it. None if the version is at its maximum.
+pub fn clear_request(stored: &State) -> Option<State> {
+    Some(State {
+        version: stored.version.checked_add(1)?,
+        commit_svn: 0,
+        ..*stored
+    })
+}
+
 /// Whether an earlier boot seems to have failed, so the menu offers safe
 /// mode: this one is a fallback, or `slot` is on trial and has already used
 /// a try in `before`, the state before this boot's own try.
@@ -460,6 +470,25 @@ mod tests {
             bad,
             ..State::initial()
         }
+    }
+
+    #[test]
+    fn clear_request_hand_worked() {
+        let mut s = State::initial();
+        (s.version, s.commit_svn, s.tries, s.good) = (9, 3, [2, 1], [true, false]);
+        let c = clear_request(&s).unwrap();
+        assert_eq!((c.version, c.commit_svn), (10, 0));
+        // Nothing else changes.
+        assert_eq!(
+            State {
+                version: 9,
+                commit_svn: 3,
+                ..c
+            },
+            s
+        );
+        s.version = u64::MAX;
+        assert_eq!(clear_request(&s), None);
     }
 
     #[test]
