@@ -168,19 +168,41 @@ artifact.
   background writeback (DESIGN "Not done yet", concurrency).
 - **syncfs-1g write phase: 9 to 16× slower,** for the same reason. The
   total of write plus syncfs is about even (ratios 1.02 and 1.08).
-- **Cold random reads, P99: 1.1 to 1.2× worse, and cold stat of 100,000
-  files: 1.2 to 1.5× slower.** Cold tree walks read one 4 KiB node per
-  request, and nothing is read ahead. In a local run on a loop device, the
-  cold stat of 100,000 files issued about 6,500 single-block reads on
-  OptimalFS. ext4 issued 542 at half scale (the CI artifacts carry the
-  counts per run as `stat_dev_reads`). Leaf readahead for scans, and keeping a
-  directory's inodes next to its entries, are the candidate fixes. Both
-  are open.
+- **Cold random reads, P99: 1.1 to 1.2× worse.** Reads that also need a
+  tree node make a second request. Read-around (next section) makes that
+  rarer, but the P99 is still above ext4's. Cold stat of 100,000 files was
+  1.2 to 1.5× slower in this run, for the same reason, and is now faster
+  than ext4. Keeping a directory's inodes next to its entries is a further
+  candidate.
 - **Random overwrites, encrypted: 0.72× the rate,** and 1.16× the bytes
   in both modes. Copy-on-write writes new tree paths with the data. The
   plain result (3.1× the rate) and the encrypted result disagree by
   machine type: the ranges span 0.64 to 3.3. This workload has no
   consistent result yet.
+
+## After tree-node read-around
+
+Reading a tree node together with its nearby siblings (DESIGN, "Data
+structures") changes the cold-read rows. Same harness and method, 15 paired
+runs per mode each: before is run 50691741189 on main at 54d3743, after is
+run 51501190507 (24 Dec 2026) at c52e6f0. The two ran on different VMs, so
+compare the ratios to ext4, not the absolute times between the two. Cells
+are OptimalFS / ext4, median of paired ratios [range].
+
+| Workload, metric | plain, before | plain, after | encrypted, before | encrypted, after |
+|---|---|---|---|---|
+| meta: cold stat of 100,000 | 0.99 [0.75-1.83] | 0.41 [0.31-0.63] | 1.55 [0.87-1.96] | 0.35 [0.31-0.38] |
+| rand-4k: cold random read P50 | 1.04 [0.99-1.13] | 1.04 [1.00-1.20] | 1.02 [0.98-1.17] | 0.99 [0.95-1.02] |
+| rand-4k: cold random read P99 | 1.36 [0.14-6.80] | 1.18 [0.60-1.41] | 1.30 [0.95-1.72] | 1.13 [0.70-1.65] |
+| rand-4k: random read after overwrites, P99 | 1.35 [0.43-2.13] | 1.26 [0.84-2.28] | 1.44 [1.05-1.69] | 1.22 [0.96-1.68] |
+
+The cold stat gain is clear in both modes. It took a median of 890 (plain)
+and 838 (encrypted) device read requests, against 1,094 and 1,098 for ext4
+and about 6,500 without read-around, and read 1.2× ext4's bytes. ext4 pays
+system calls here and OptimalFS does not (see Method), so the request
+counts are the firmer comparison. The P99 of random reads has a better
+median in all four cells, but the ranges overlap, so this run does not
+settle how much read-around helps there.
 
 ## Published syncfs bound
 
