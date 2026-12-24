@@ -237,6 +237,14 @@ Mitigations depend on the microcode revision, so microcode loads first:
 - The loaded revision is logged and shown on the scorecard. If the revision
   is older than the one the mitigation table needs, the kernel picks the
   safer software mitigation and says so.
+- The image carries AMD's current updates and Intel's for 64-bit CPUs, each
+  vendor file whole and unmodified with its licence
+  ([firmware/microcode](../firmware/microcode/README.md)). Two groups of
+  Intel CPUs are left out and stay on their firmware's microcode: the Xeons
+  from Ice Lake on, whose files are 12 MB of Intel's 19 (Limine on UEFI can't
+  load that much on a 128 MiB PC), and Broadwell-EP (06-4f-01), which Intel
+  keeps apart as needing special handling. The Xeons come back when the
+  loader reads only the file its CPU needs.
 - Microcode and device firmware are redistributable vendor binaries, not our
   code. They are allowed as data under the firmware policy in the
   [ROADMAP licence section](../ROADMAP.md#core-architecture-decisions).

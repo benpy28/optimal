@@ -312,8 +312,9 @@ jobs:
     # random blobs, and random mixes against a plain reading of the rules
     # (50,000 cases per property); then the vendors' real releases, pinned
     # by hash (every Intel file must serve the CPU it is named for, and
-    # AMD's patches must be exactly those its README lists); then mutation
-    # tests: every mutant must make a test fail or hang.
+    # AMD's patches must be exactly those its README lists) and the blob
+    # the image is given; then mutation tests: every mutant must make a test
+    # fail or hang.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:
