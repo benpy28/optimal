@@ -4,6 +4,7 @@
 pub mod build;
 pub mod fault;
 pub mod queue;
+pub mod remap;
 pub mod table;
 
 /// Version (32 bits).
@@ -31,6 +32,9 @@ pub const PROTECTED_MEMORY: u64 = 0x64;
 pub const QUEUE_HEAD: u64 = 0x80;
 pub const QUEUE_TAIL: u64 = 0x88;
 pub const QUEUE_ADDRESS: u64 = 0x90;
+/// Interrupt remapping table address (64 bits): see
+/// [`remap::address_register`].
+pub const INTERRUPT_TABLE: u64 = 0xB8;
 
 fn bit(v: u64, n: u32) -> bool {
     v >> n & 1 != 0
@@ -132,9 +136,8 @@ impl Status {
     }
 }
 
-/// What the global command register can be told. Turning translation (or
-/// anything else that blocks something) off is left out on purpose: the
-/// kernel never does it.
+/// What the global command register can be told. Turning translation off is
+/// left out on purpose: the kernel never does it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// TE: translate DMA through the root table.
@@ -148,6 +151,16 @@ pub enum Command {
     /// QIE cleared: the queue firmware left on stops, so that its address
     /// can be changed.
     DisableQueue,
+    /// SIRTP: take the interrupt table address register's value.
+    SetInterruptTable,
+    /// IRE: send interrupts through the table.
+    EnableRemapping,
+    /// IRE cleared: only for remapping the firmware left on that the kernel
+    /// can't take over as it is.
+    DisableRemapping,
+    /// CFI cleared: with remapping on, interrupts in the old format, which
+    /// name no table entry, are blocked.
+    BlockCompatibility,
 }
 
 impl Command {
@@ -158,14 +171,23 @@ impl Command {
             Command::SetRootTable => 1 << 30,
             Command::FlushWriteBuffer => 1 << 27,
             Command::EnableQueue | Command::DisableQueue => 1 << 26,
+            Command::EnableRemapping | Command::DisableRemapping => 1 << 25,
+            Command::SetInterruptTable => 1 << 24,
+            Command::BlockCompatibility => 1 << 23,
         }
     }
+    /// Does it turn something off?
+    fn clears(self) -> bool {
+        matches!(
+            self,
+            Command::DisableQueue | Command::DisableRemapping | Command::BlockCompatibility
+        )
+    }
     /// Does the global status register say it is done? The status bit
-    /// becomes 1, but 0 for turning the queue off, and for the write buffer
+    /// becomes 1, but 0 for turning something off, and for the write buffer
     /// flush, whose bit is 1 while it runs.
     pub fn done(self, gsts: u32) -> bool {
-        (gsts & self.bit() != 0)
-            != matches!(self, Command::FlushWriteBuffer | Command::DisableQueue)
+        (gsts & self.bit() != 0) != (self.clears() || self == Command::FlushWriteBuffer)
     }
 }
 
@@ -179,9 +201,10 @@ const KEEPS: u32 = 1 << 31 | 1 << 28 | 1 << 26 | 1 << 25 | 1 << 23;
 /// repeated. They are left out by naming the bits to keep, not with the
 /// specification's mask, which its revision 5.0 changed.
 pub fn command(gsts: u32, c: Command) -> u32 {
-    match c {
-        Command::DisableQueue => gsts & KEEPS & !c.bit(),
-        _ => gsts & KEEPS | c.bit(),
+    if c.clears() {
+        gsts & KEEPS & !c.bit()
+    } else {
+        gsts & KEEPS | c.bit()
     }
 }
 

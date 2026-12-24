@@ -376,6 +376,75 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   (devices behind one such bridge are one group anyway); on AMD-Vi
   each device table entry has its own interrupt remapping table, so an MSI
   is looked up only in its sender's table.
+- **Interrupt remapping, as built (1c4b3).** It is turned on before the
+  timer is set up, so at that moment no pin or message is in use except
+  NMIs the firmware wired to an I/O APIC pin, which are masked while it
+  happens. (Turning it on later would need every live source moved to the
+  new format while it fires.)
+  On Intel each unit has one table of 4096 entries. The first ones belong
+  to the I/O APIC pins the unit handles, one per pin for good; a device's
+  message gets a free one when it is claimed. The table starts out empty,
+  which blocks everything. Then: mask the pins, load the table (SIRTP),
+  empty the interrupt entry cache, turn compatibility-format interrupts
+  off, turn remapping on, read back that IRES is set and CFIS clear, and
+  put the pins back. Changing an entry clears its present bit and
+  invalidates it first, and invalidates again after it is filled in, which
+  units with caching mode need. Destinations are 32 bits wide (EIME) only
+  where the kernel runs the local APIC in x2APIC mode and the unit has EIM.
+  On AMD each source that may interrupt has a table of 256 entries, one
+  per vector, and an entry keeps the vector it is looked up by. So messages
+  and I/O APIC entries stay as they are, and an EOI, which finds its pin by
+  the vector, still does. Only the 32-bit entry format with 8-bit APIC IDs
+  is used; a CPU with a higher ID is refused as a target. NMIs, which no
+  table entry can carry, pass only for an I/O APIC that has an NMI pin.
+  All other requester IDs have IntCtl=00b.
+  If the firmware's table leaves out an I/O APIC the kernel uses, its
+  messages would be blocked along with the keyboard, so nothing is
+  remapped, on any unit, and the boot log says that any device can then
+  raise any interrupt; the same line appears if the units have no
+  remapping. Such a machine is D2 (below). If it leaves out an HPET, only
+  the HPET's own messages are refused, and it uses an I/O APIC pin instead.
+  Not confirmed: the layout of Intel's entries, table address register and
+  invalidation descriptor, and of a remapped I/O APIC entry, and the number
+  of AMD's INVALIDATE_INTERRUPT_TABLE command, couldn't be read in the
+  specifications when the code was written; they were written from
+  knowledge of them, and work in QEMU. The AMD entry fields were read in
+  the older edition of the specification, 34434 rev 1.20.
+  What QEMU 8.2 can't show: its Intel unit lets compatibility-format
+  messages through even when it reports them blocked; its AMD unit turns
+  every level-triggered interrupt it remaps into an edge, whatever RqEoi
+  says, so there the kernel's own clearing of Remote IRR does the EOI's
+  work; neither unit's ACPI table names the HPET, so messages
+  claimed for one are tested with edu in its place, not with a real HPET; and no test there has shown that a missing
+  invalidation of an interrupt entry would be noticed. A boot on a real Intel and a real AMD machine has to
+  confirm all of these.
+  The 1c test: edu, the test device, raises an interrupt it was given,
+  then forges others by writing to the message address: a vector or entry
+  that is free, an I/O APIC pin's, another device's, and its own after it
+  was given back. Only the one it was given arrives.
+- **Domains, as built (1c, with the test DMA driver).** A driver claims a
+  device, which turns on its bus mastering and that of the bridges above
+  it; dropping the claim turns them off again, except bridges another
+  claimed device or a firmware-run one needs, and blocks the device's
+  requester IDs. Devices firmware still runs can't be claimed. Functions
+  that share a requester ID, directly or through others, are one group and
+  one domain; ports without ACS don't join groups yet, because the kernel
+  doesn't read ACS yet. A group's domain and its page tables are kept for
+  good, so a buffer a driver leaks stays mapped to memory no one reuses.
+  Addresses given to devices are first-fit pages from 1 MiB to 4 GiB,
+  only where the machine has RAM and outside the group's firmware
+  reserved ranges: a bridge would send an address inside a device's memory
+  window to that device, past the unit, and no such window overlaps RAM.
+  One unmapped page follows each buffer. A buffer's memory is freed only
+  after the domain's translations were invalidated and the unit reported
+  that done, which on Intel also waits for requests under way; if the unit
+  doesn't answer, the memory is leaked, with a warning. The whole domain is
+  invalidated each time, not single pages: simpler, and its cost is not
+  measured yet. A device no unit covers gets its buffers from a region of
+  4 MiB that holds nothing else, by physical address.
+  Values are copied in and out of a buffer, never borrowed, because the
+  device may change them at any time. Not built yet: `DescRing`, streaming
+  maps, pools smaller than a page, and the claim rules for hotplug ports.
 - **Multi-word entries.** VT-d context entries are 128 bits (legacy) or 256
   bits (scalable), PASID entries 512 bits and AMD-Vi device table entries
   256 bits, and the IOMMU doesn't read

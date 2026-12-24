@@ -17,6 +17,7 @@ mod bootinfo;
 mod clock;
 mod crashtest;
 mod dma;
+mod drift;
 mod iommu;
 mod irq;
 #[cfg(feature = "ktest")]
@@ -110,13 +111,16 @@ extern "C" fn kmain_on_own_tables() -> ! {
     let t = time::init(info);
     time::report(t);
     clock::init(t);
-    timer::report(timer::init(t));
     pci::report(pci::init(info));
     iommu::report(iommu::init(info));
     let quiet = dma::init(info);
     dma::report(quiet);
     iommu::report_blocking(iommu::block(info, quiet));
     iommu::poll_faults();
+    // After the IOMMUs: until interrupts go through them no pin or message
+    // is in use, so none has to be moved while it is. The HPET's message
+    // also depends on what they do.
+    timer::report(timer::init(t));
     // With a faked CPUID claim the clock runs wrong until the refinement
     // replaces it, so the tests start after it (crate::time::fake).
     #[cfg(feature = "ktest")]
@@ -141,6 +145,9 @@ extern "C" fn kmain_on_own_tables() -> ! {
     ktest::run_all();
 
     crate::println!("{BOOT_OK}");
+    if let Some(seconds) = boot::arg(cmdline, "drift") {
+        drift::run(seconds);
+    }
     idle();
 }
 

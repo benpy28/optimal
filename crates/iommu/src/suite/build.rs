@@ -8,6 +8,13 @@ use crate::mem::{Memory, Range, Refused};
 use crate::vtd::Caps;
 use crate::vtd::build::Tables;
 
+/// `allow` for one source, without the domain it made.
+macro_rules! allow {
+    ($t:expr, $mem:expr, $source:expr, $ranges:expr) => {
+        $t.allow(&mut $mem, &[$source], $ranges).map(|_| ())
+    };
+}
+
 /// Pages at made-up addresses; at most `left` more.
 pub struct Pages {
     /// As far as anything was written; the rest is zero.
@@ -67,7 +74,13 @@ const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// Where the unit sends a request, and its domain; `None` if it blocks it.
 /// Panics on a reserved bit.
-fn request(mem: &Pages, root: u64, source: u16, address: u64, write: bool) -> Option<(u64, u16)> {
+pub fn request(
+    mem: &Pages,
+    root: u64,
+    source: u16,
+    address: u64,
+    write: bool,
+) -> Option<(u64, u16)> {
     let (bus, devfn) = (u64::from(source >> 8), u64::from(source & 0xFF));
     let entry = (root & ADDRESS) + bus * 16;
     let (mut table, width, domain);
@@ -147,7 +160,7 @@ fn new(mem: &mut Pages, caps: &Caps) -> Option<Tables> {
 
 /// The same for an AMD unit, from its device table base register. An entry
 /// with V or TV clear would let the request through, so that panics.
-fn amd_request(
+pub fn amd_request(
     mem: &Pages,
     base: u64,
     source: u16,
@@ -164,8 +177,8 @@ fn amd_request(
         (bits(e, 1, 0), bits(e, 8, 2), bits(e, 60, 52), e >> 63),
         (3, 0, 0, 0)
     );
-    // The upper half: no interrupt fields yet.
-    assert_eq!((mem.get(entry + 16), mem.get(entry + 24)), (0, 0));
+    // The upper half blocks interrupts: IV alone.
+    assert_eq!((mem.get(entry + 16), mem.get(entry + 24)), (1, 0));
     let allowed = |e: u64| bits(e, if write { 62 } else { 61 }, if write { 62 } else { 61 }) == 1;
     if !allowed(e) {
         return None;
@@ -191,7 +204,7 @@ fn amd_request(
     Some((table | (address % 4096), mem.get(entry + 8) as u16))
 }
 
-fn caps(levels: [bool; 3], address_bits: u8, scalable: bool, domain_bits: u8) -> Caps {
+pub fn caps(levels: [bool; 3], address_bits: u8, scalable: bool, domain_bits: u8) -> Caps {
     Caps {
         domain_bits,
         address_bits,
@@ -220,7 +233,7 @@ fn hand_worked() {
         let mut mem = Pages::new(100);
         let mut t = new(&mut mem, &caps([true, false, false], 39, scalable, 4)).unwrap();
         assert_eq!(
-            t.allow(&mut mem, 0xA0, &[rw(0x8A00_0000, 0x8A00_1FFF)]),
+            allow!(t, mem, 0xA0, &[rw(0x8A00_0000, 0x8A00_1FFF)]),
             Ok(())
         );
         let root = t.root_register().unwrap();
@@ -273,31 +286,31 @@ fn refusals() {
     let mut t = new(&mut mem, &c).unwrap();
     // Backwards; beyond 39 bits; and the last page below it.
     assert_eq!(
-        t.allow(&mut mem, 1, &[rw(0x2000, 0x1000)]),
+        allow!(t, mem, 1, &[rw(0x2000, 0x1000)]),
         Err(Refused::Range)
     );
     assert_eq!(
-        t.allow(&mut mem, 1, &[rw(0, 0xFFF), rw(1 << 39, 1 << 39)]),
+        allow!(t, mem, 1, &[rw(0, 0xFFF), rw(1 << 39, 1 << 39)]),
         Err(Refused::Range)
     );
     assert_eq!(
-        t.allow(&mut mem, 1, &[rw((1 << 39) - 1, (1 << 39) - 1)]),
+        allow!(t, mem, 1, &[rw((1 << 39) - 1, (1 << 39) - 1)]),
         Ok(())
     );
     // 16 domain IDs, less 0: 14 more.
     for s in 2..16 {
-        assert_eq!(t.allow(&mut mem, s, &[]), Ok(()));
+        assert_eq!(allow!(t, mem, s, &[]), Ok(()));
     }
-    assert_eq!(t.allow(&mut mem, 16, &[]), Err(Refused::Domains));
+    assert_eq!(allow!(t, mem, 16, &[]), Err(Refused::Domains));
     // The unit's own address width can be less than its tables'.
     let mut t = new(&mut mem, &caps([false, true, false], 40, false, 4)).unwrap();
     assert_eq!(
-        t.allow(&mut mem, 1, &[rw(1 << 40, 1 << 40)]),
+        allow!(t, mem, 1, &[rw(1 << 40, 1 << 40)]),
         Err(Refused::Range)
     );
     // No table depth at all: still blocks, gives nothing.
     let mut t = new(&mut mem, &caps([false; 3], 39, false, 4)).unwrap();
-    assert_eq!(t.allow(&mut mem, 1, &[rw(0, 1)]), Err(Refused::Range));
+    assert_eq!(allow!(t, mem, 1, &[rw(0, 1)]), Err(Refused::Range));
     // Scalable mode without second-stage tables is not used.
     let mut only = caps([true, false, false], 39, true, 4);
     only.scalable_second_stage = false;
@@ -305,24 +318,13 @@ fn refusals() {
     assert_eq!(t.mode(), crate::vtd::table::Mode::Legacy);
 }
 
-#[test]
-fn by_requester_hand_worked() {
-    let (a, b) = (rw(0x1000, 0x1FFF), rw(0x5000, 0x5FFF));
-    let by = crate::mem::by_requester(&[(&[0x218, 0x200], &[a]), (&[0x200, 0x100], &[b])]);
-    let got: Vec<_> = by.into_iter().collect();
-    assert_eq!(
-        got,
-        [(0x100, vec![b]), (0x200, vec![a, b]), (0x218, vec![a])]
-    );
-}
-
 /// One page for 00:14.0 (A0h) on AMD, and what each table then holds.
 #[test]
 fn amdvi_hand_worked() {
     let mut mem = Pages::new(100);
-    let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+    let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
     assert_eq!(
-        t.allow(&mut mem, 0xA0, &[rw(0x8A00_0000, 0x8A00_0FFF)]),
+        allow!(t, mem, 0xA0, &[rw(0x8A00_0000, 0x8A00_0FFF)]),
         Ok(())
     );
     // The table is at 7_0000_0000h, the pages from 2 MiB after it.
@@ -348,25 +350,25 @@ fn amdvi_hand_worked() {
 #[test]
 fn amdvi_refusals() {
     let mut mem = Pages::new(100);
-    let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+    let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
     assert_eq!(
-        t.allow(&mut mem, 1, &[rw(0x2000, 0x1000)]),
+        allow!(t, mem, 1, &[rw(0x2000, 0x1000)]),
         Err(Refused::Range)
     );
     assert_eq!(
-        t.allow(&mut mem, 1, &[rw(1 << 48, 1 << 48)]),
+        allow!(t, mem, 1, &[rw(1 << 48, 1 << 48)]),
         Err(Refused::Range)
     );
     assert_eq!(
-        t.allow(&mut mem, 1, &[rw((1 << 48) - 1, (1 << 48) - 1)]),
+        allow!(t, mem, 1, &[rw((1 << 48) - 1, (1 << 48) - 1)]),
         Ok(())
     );
-    assert!(amdvi::build::Tables::new(&mut Pages::new(0)).is_none());
+    assert!(amdvi::build::Tables::new(&mut Pages::new(0), true).is_none());
     // Out of memory at any point: the source stays blocked.
     for left in 1..8 {
         let mut mem = Pages::new(left);
-        let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
-        let got = t.allow(&mut mem, 7, &[rw(0x5000, 0x5FFF)]);
+        let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
+        let got = allow!(t, mem, 7, &[rw(0x5000, 0x5FFF)]);
         let reach = amd_request(&mem, t.base_register().unwrap(), 7, 0x5000, true);
         assert_eq!(
             got,
@@ -380,11 +382,11 @@ fn amdvi_refusals() {
     }
     // 65,535 domains, 1 to FFFFh.
     let mut mem = Pages::new(1 << 17);
-    let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+    let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
     for s in 1..=0xFFFF {
-        assert_eq!(t.allow(&mut mem, s, &[]), Ok(()));
+        assert_eq!(allow!(t, mem, s, &[]), Ok(()));
     }
-    assert_eq!(t.allow(&mut mem, 0, &[]), Err(Refused::Domains));
+    assert_eq!(allow!(t, mem, 0, &[]), Err(Refused::Domains));
 }
 
 /// Running out of memory at any point leaves the source blocked, and
@@ -399,8 +401,8 @@ fn out_of_memory_blocks() {
                 assert_eq!(left, 0);
                 continue;
             };
-            let first = t.allow(&mut mem, 0x10, &[rw(0x5000, 0x5FFF)]);
-            let second = t.allow(&mut mem, 0x18, &[rw(0x6000, 0x6FFF)]);
+            let first = allow!(t, mem, 0x10, &[rw(0x5000, 0x5FFF)]);
+            let second = allow!(t, mem, 0x18, &[rw(0x6000, 0x6FFF)]);
             let root = t.root_register().unwrap();
             for (s, a, got) in [(0x10, 0x5000, first), (0x18, 0x6000, second)] {
                 let reach = request(&mem, root, s, a, true).is_some();
@@ -423,14 +425,14 @@ proptest! {
         others in prop::collection::vec(any::<u16>(), 4),
     ) {
         let mut mem = Pages::new(10_000);
-        let mut t = amdvi::build::Tables::new(&mut mem).unwrap();
+        let mut t = amdvi::build::Tables::new(&mut mem, true).unwrap();
         for (&source, ranges) in &devices {
             let r: Vec<Range> = ranges.iter().map(|&(p, n, write)| Range {
                 first: (base + p) * 4096 + 7,
                 last: (base + p + n) * 4096 + 9,
                 write,
             }).collect();
-            prop_assert_eq!(t.allow(&mut mem, source, &r), Ok(()));
+            prop_assert_eq!(allow!(t, mem, source, &r), Ok(()));
         }
         let table = t.base_register().unwrap();
         for source in devices.keys().copied().chain(others) {
@@ -470,7 +472,7 @@ proptest! {
                 last: (base + p + n) * 4096 + 9,
                 write,
             }).collect();
-            prop_assert_eq!(t.allow(&mut mem, source, &r), Ok(()));
+            prop_assert_eq!(allow!(t, mem, source, &r), Ok(()));
         }
         let root = t.root_register().unwrap();
         for source in devices.keys().copied().chain(others) {

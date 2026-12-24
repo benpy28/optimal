@@ -2,8 +2,9 @@
 //! remapping unit covers which device ([`cover`]), what a unit's registers
 //! say it can do and what firmware left on ([`vtd`], [`amdvi`]), and the
 //! tables, commands and fault records it shares with software in memory
-//! ([`vtd::table`], [`vtd::queue`], [`vtd::fault`], [`amdvi::table`],
-//! [`amdvi::queue`], [`amdvi::event`], [`ring`]).
+//! ([`vtd::table`], [`vtd::remap`], [`vtd::queue`], [`vtd::fault`],
+//! [`amdvi::table`], [`amdvi::remap`], [`amdvi::queue`], [`amdvi::event`],
+//! [`ring`]).
 //!
 //! No hardware access: the kernel reads the ACPI tables, enumerates PCI
 //! and reads the registers, and hands the values in.
@@ -20,8 +21,11 @@ extern crate alloc;
 
 pub mod amdvi;
 pub mod cover;
+pub mod domain;
+pub mod interrupt;
 pub mod mem;
 pub mod ring;
+pub mod space;
 pub mod vtd;
 
 /// `phys` as the 4 KiB aligned address field (bits 51:12) every root

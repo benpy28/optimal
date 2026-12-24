@@ -30,7 +30,10 @@ make_iso() {
     local root
     root="$(mktemp -d "$BUILD/iso_root.XXXXXX")"
     mkdir -p "$root/boot/limine" "$root/EFI/BOOT"
-    cp "$kernel" "$root/boot/optimal-kernel"
+    # Without the debug sections: Limine reads the whole file into memory, and
+    # with them (nine tenths of it) a UEFI PC with 128 MiB ran out. They stay
+    # in build/ for debugging.
+    objcopy --strip-debug "$kernel" "$root/boot/optimal-kernel"
     sed "s|^\(    kernel_path:.*\)$|\1\n    cmdline: ${cmdline}|" boot/limine.conf > "$root/boot/limine/limine.conf"
     local blob n=0
     for blob in "$@"; do
@@ -69,7 +72,7 @@ make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest.iso"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-irqdirt.iso" "irqdirt=pic,ioapic,lapic"
 # The test suite with an IOMMU that the "firmware" left on, with DMA getting
 # through it (kernel/src/iommu/dirt.rs).
-for word in legacy scalable table small lost parts; do
+for word in legacy scalable remap table small lost parts; do
     make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-iommudirt-$word.iso" "iommudirt=$word"
 done
 # The TSC taken as invariant (so it is the clock under TCG), and with a
@@ -112,6 +115,13 @@ make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-cut.iso" 
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-twice.iso" "" "$BUILD/microcode-test/good.bin" "$BUILD/microcode-test/good.bin"
 # And the vendors' real files, as the shipped image has them.
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-vendor.iso" "" "$VENDOR_UCODE/microcode.bin"
+# The normal kernel, writing its clock on the serial port once a second for
+# scripts/drift-test.py: 10 minutes for a measurement, 1 to see it work.
+make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-drift.iso" "drift=600"
+make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-drift-short.iso" "drift=60"
+# And with its clock 200 ppm fast, under what the watchdog acts on: the
+# script has to find that.
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-drift-fast.iso" "tscfake=invariant,skew+200 drift=60"
 for name in "${!CRASHTESTS[@]}"; do
     make_iso "$BUILD/optimal-kernel" "$BUILD/crash-$name.iso" "crashtest=$name"
 done

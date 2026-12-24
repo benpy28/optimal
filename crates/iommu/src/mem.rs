@@ -1,19 +1,25 @@
 //! The memory a unit's tables are built in, and the memory they allow.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-/// Join what several devices want by the ID their requests carry: devices
-/// behind one bridge to conventional PCI share its ID, so each of them
-/// reaches what any of them is given. In order of ID.
-pub fn by_requester(wanted: &[(&[u16], &[Range])]) -> BTreeMap<u16, Vec<Range>> {
-    let mut by: BTreeMap<u16, Vec<Range>> = BTreeMap::new();
-    for (ids, ranges) in wanted {
-        for id in *ids {
-            by.entry(*id).or_default().extend_from_slice(ranges);
+/// Every ID in the same group as `of`. `requesters` holds, for each device
+/// there is, the IDs its requests may carry. Devices that share one can't
+/// be told apart by it, so they have to reach the same memory, and so must
+/// whatever shares another ID with any of them. In order.
+pub fn group(requesters: &[Vec<u16>], of: &[u16]) -> Vec<u16> {
+    let mut ids: BTreeSet<u16> = of.iter().copied().collect();
+    loop {
+        let before = ids.len();
+        for device in requesters {
+            if device.iter().any(|id| ids.contains(id)) {
+                ids.extend(device);
+            }
+        }
+        if ids.len() == before {
+            return ids.into_iter().collect();
         }
     }
-    by
 }
 
 /// Pages the unit can read. The kernel's makes every write reach memory
@@ -47,4 +53,6 @@ pub enum Refused {
     Range,
     /// The unit has no domain ID left.
     Domains,
+    /// Something else is mapped there.
+    Taken,
 }

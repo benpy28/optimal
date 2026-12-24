@@ -727,8 +727,10 @@ scenario "pci-pc-legacy-ports" "boot:^acpi: .*; 0 warnings\$ && ^pci: legacy por
 # and QEMU offers x2APIC destinations (eim) only under KVM.
 IOMMU_OK='0 reserved ranges, 0 scopes for absent devices; 0 warnings'
 UNITS_ON='^iommu: blocking DMA with 1 of 1 units; 0 devices reach memory reserved for them; 0 warnings$'
-intel() { echo "boot:^acpi: .* DMAR .*; 0 warnings\$ && ^iommu 0: at 0xfed90000, segment 0, $1 functions; $2; firmware left translation off, interrupt remapping off, protected memory off\$ && ^iommu: vt-d, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$ && ${3:-$UNITS_ON}"; }
-amd() { echo "boot:^acpi: .* IVRS .*; 0 warnings\$ && ^iommu 0: at 0xfed80000, segment 0, $1 functions; .*; firmware left it off\$ && ^iommu: amd-vi, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$ && ${2:-$UNITS_ON} && ^dma: 0000:[0-9a-f:.]+ left on: it is an IOMMU\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings\$"; }
+# Then interrupts go through it: the 15 ISA lines' pins and nothing else.
+REMAPS='^iommu: remapping interrupts with 1 of 1 units; 15 I/O APIC pins let through; (8|32)-bit APIC IDs$'
+intel() { echo "boot:^acpi: .* DMAR .*; 0 warnings\$ && ^iommu 0: at 0xfed90000, segment 0, $1 functions; $2; firmware left translation off, interrupt remapping off, protected memory off\$ && ^iommu: vt-d, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$ && $REMAPS && ${3:-$UNITS_ON}"; }
+amd() { echo "boot:^acpi: .* IVRS .*; 0 warnings\$ && ^iommu 0: at 0xfed80000, segment 0, $1 functions; .*; firmware left it off\$ && ^iommu: amd-vi, 1 units; cover $1 of $1 functions, 1 of 1 I/O APICs, 0 HPETs; $IOMMU_OK\$ && $REMAPS && ${2:-$UNITS_ON} && ^dma: 0000:[0-9a-f:.]+ left on: it is an IOMMU\$ && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings\$"; }
 dma_line() { echo "^iommu: 0000:[0-9a-f:.]+ $1\$"; }
 Q35_SPLIT=q35,kernel-irqchip=split
 VTD_PLAIN='version 1\.0, 39-bit addresses, 3 levels, legacy mode, interrupt remapping yes \(x2APIC no\), queued invalidation yes, coherent no, caching mode no'
@@ -751,7 +753,7 @@ EDU=(-device edu,dma_mask=0xffffffffffffffff,addr=8 -device edu,dma_mask=0xfffff
 EDU_ON="$(dma_line 'reads and writes 0x[0-9a-f]+000-0x[0-9a-f]+fff only') && $(dma_line 'reads 0x[0-9a-f]+000-0x[0-9a-f]+fff only') && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; 0 warnings\$"
 # QEMU 8.2's AMD unit blocks without recording it, so only Intel's is read.
 EDU_BLOCKED=' && ^iommu 0: blocked [0-9a-f:.]+: .* 0x[0-9a-f]+000'
-EDU_PASS=' && ^KTEST PASS .*iommu_blocks_a_real_devices_dma$'
+EDU_PASS=' && ^KTEST PASS .*iommu_blocks_a_real_devices_dma$ && ^KTEST PASS .*iommu_blocks_a_real_devices_forged_interrupts$ && ^KTEST PASS .*iommu_lets_a_listed_hpets_messages_through$ && ^KTEST PASS .*dma_driver_moves_data_through_its_buffers$ && ^KTEST PASS .*dma_driver_reaches_nothing_it_gave_back$ && ^KTEST PASS .*dma_driver_addresses_fit_the_device$'
 VTD_SCALABLE='version [0-9.]+, 48-bit addresses, 3/4 levels, scalable mode, .*, caching mode yes'
 scenario "dma-attack-no-iommu" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 30 kvm -- "${EDU[@]}"
 scenario "dma-attack-intel" "$(intel 8 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"
@@ -763,23 +765,40 @@ has_uefi && scenario "dma-attack-amd-uefi" "$(amd 8 "$EDU_ON")$EDU_PASS" "$ISO" 
 # QEMU 8.2's AMD unit takes a device behind a bridge for 00:00.0, so what
 # is given to one can't be shown there, only that nothing gets through.
 scenario "dma-attack-amd-behind-bridge" "$(amd 10 "$EDU_ON")$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on -device edu,dma_mask=0xffffffffffffffff,addr=8 -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2
+# The test DMA driver: a device behind a hotplug-capable root port with no
+# IOMMU, and two behind one bridge to conventional PCI, which share an ID
+# and so a domain.
+scenario "dma-driver-root-port" "boot:^iommu: none .*; 0 warnings\$$EDU_PASS" "$ISO" bios q35 512M 2 40 kvm -- -device pcie-root-port,id=rp,chassis=9,slot=9 -device edu,dma_mask=0xffffffffffffffff,bus=rp
+BRIDGED=(-device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-pci-bridge,id=pb,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=2 -device edu,dma_mask=0xffffffffffffffff,bus=pb,addr=3)
+scenario "dma-driver-intel-one-bridge" "$(intel 10 "$VTD_PLAIN" "$EDU_ON")$EDU_BLOCKED$EDU_PASS" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off "${BRIDGED[@]}"
 # Units that firmware left on (iommudirt=, kernel/src/iommu/dirt.rs): the
 # device writes RAM through the firmware's tables, and after the kernel took
 # the unit over, which stays on throughout, it can't write the same page
 # again. In both Intel modes, the plain one also where the kernel would
 # pick the other; on AMD with a whole device table to rewrite, with one for
 # bus 0 only, with one in memory the kernel had already taken as free, and
-# with a feature on that the kernel does not know.
-left_on() { echo "boot:^iommudirt: applied: $1; edu wrote .* && ^iommu 0: at 0x[0-9a-f]+, segment 0, 8 functions; .*firmware left ($2) && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; ${3:-0} warnings\$$EDU_PASS"; }
+# with a feature on that the kernel does not know. One Intel unit has
+# interrupt remapping on too, with a table that blocks everything.
+left_on() { echo "boot:^iommudirt: applied: $1; edu wrote .* && $REMAPS && ^iommu 0: at 0x[0-9a-f]+, segment 0, 8 functions; .*firmware left ($2) && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; ${3:-0} warnings\$$EDU_PASS"; }
 AMD_SELF=' && ^dma: .*; left on: 1 functions, 0 bridges above them, 0 exposed; 0 warnings$'
 LEFT=build/optimal-ktest-iommudirt
 scenario "iommu-left-on-legacy" "$(left_on legacy 'translation on')$EDU_BLOCKED" "$LEFT-legacy.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"
 scenario "iommu-left-on-legacy-of-both" "$(left_on legacy 'translation on')$EDU_BLOCKED" "$LEFT-legacy.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off,x-scalable-mode=on,aw-bits=48,caching-mode=on "${EDU[@]}"
 scenario "iommu-left-on-scalable" "$(left_on scalable 'translation on')$EDU_BLOCKED" "$LEFT-scalable.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off,x-scalable-mode=on,aw-bits=48,caching-mode=on "${EDU[@]}"
+scenario "iommu-left-on-remap" "$(left_on remap 'translation on, interrupt remapping on')$EDU_BLOCKED" "$LEFT-remap.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off "${EDU[@]}"
 scenario "iommu-left-on-amd" "$(left_on table 'it on')$AMD_SELF" "$LEFT-table.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
 scenario "iommu-left-on-amd-small" "$(left_on small 'it on')$AMD_SELF" "$LEFT-small.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
 scenario "iommu-left-on-amd-lost" "$(left_on lost 'it on' 1)$AMD_SELF && ^iommu: warning: firmware left the unit at 0xfed80000 on, and its device table can't be kept" "$LEFT-lost.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
 scenario "iommu-left-on-amd-parts" "$(left_on parts 'it on' 1)$AMD_SELF && ^iommu: warning: firmware left the unit at 0xfed80000 on, and its device table can't be kept \(the unit uses features the kernel does not know" "$LEFT-parts.iso" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device amd-iommu,intremap=on "${EDU[@]}"
+# Timer events from the HPET through the unit: the firmware's table names no
+# ID for the HPET, so its messages (hpet.msi=on) are not used, and it raises
+# them on an I/O APIC pin, whose entry the kernel has to change for that. And
+# units that can't remap interrupts, which the boot log has to say.
+NO_FSB="^iommu: warning: interrupt not remapped: the firmware's table names no unit for HPET 0$"
+HPET_PIN='^timer: .*hpet comparator [0-9]+ on GSI [0-9]+ .*events hpet one-shot;'
+scenario "iommu-intel-hpet" "$(intel 6 "$VTD_PLAIN") && $HPET_PIN && $NO_FSB" build/optimal-ktest-notimer-lapic.iso bios "$Q35_SPLIT" 512M 2 30 kvm -- -global hpet.msi=on -device intel-iommu,intremap=on,eim=off
+scenario "iommu-amd-hpet" "$(amd 6) && $HPET_PIN && $NO_FSB" build/optimal-ktest-notimer-lapic.iso bios "$Q35_SPLIT" 512M 2 30 kvm -- -global hpet.msi=on -device amd-iommu,intremap=on
+scenario "iommu-intel-no-remapping" "boot:$UNITS_ON && ^iommu: interrupts not remapped \(no unit can\), so any device can raise any interrupt\$" "$ISO" bios "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=off
 has_uefi && scenario "iommu-intel-display-uefi" "boot:$(dma_line 'reads 0x[0-9a-f]+-0x[0-9a-f]+ only') && ^iommu: blocking DMA with 1 of 1 units; 1 devices reach memory reserved for them; 0 warnings\$ && ^dma: .*; left on: 2 functions, 0 bridges above them, 0 exposed; framebuffer in RAM; 0 warnings\$" "$ISO" uefi "$Q35_SPLIT" 512M 2 30 kvm -- -device intel-iommu,intremap=on,eim=off -vga none -device ramfb -device virtio-gpu-pci,addr=4 -device usb-ehci,id=ehci,addr=5 -device usb-kbd,bus=ehci.0
 
 # Bus mastering off at boot (step 1c4b2). USB controllers firmware left

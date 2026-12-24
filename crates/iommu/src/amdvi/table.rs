@@ -22,8 +22,11 @@ pub const TABLE_BYTES: u64 = ENTRIES * ENTRY_BYTES;
 pub const BLOCKED: [u64; 4] = [0b11, 0, 1, 0];
 
 /// [`BLOCKED`] for DMA only: with IV clear, interrupt messages still pass
-/// unmapped. For use until interrupts have remapping tables, because the
-/// I/O APIC's and the HPET's go through this table too.
+/// unmapped. For machines whose firmware does not say which ID an I/O
+/// APIC's messages carry, which would be blocked too.
+///
+/// [`super::remap::device_half`] has the interrupt half for a source that
+/// may raise some.
 pub const DMA_BLOCKED: [u64; 4] = [0b11, 0, 0, 0];
 
 /// The device table base register's value for a full table at `phys`.

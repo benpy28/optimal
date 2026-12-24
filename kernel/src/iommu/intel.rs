@@ -3,36 +3,48 @@
 //!
 //! Each unit gets a root table with nothing present, so every request a
 //! device makes is refused and recorded, but for the devices
-//! `super::allowed` names. Interrupt messages are not DMA and still pass:
-//! remapping them is step 1c4b3.
+//! `super::allowed` names. Then its interrupts go through a table of the
+//! kernel's too ([`Live::remap`], step 1c4b3).
 //!
 //! A unit the firmware left on stays on while it is taken over: it is
 //! pointed at the kernel's root table, in the format its old one had
 //! (that can't change while it is on), and then told to forget everything.
+//! Interrupt remapping it left on gets the kernel's table the same way.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use optimal_iommu::domain::Domain;
+use optimal_iommu::interrupt::Interrupt;
 use optimal_iommu::ring::Commands;
 use optimal_iommu::vtd::build::{self, Tables};
 use optimal_iommu::vtd::fault::{self, Fault};
 use optimal_iommu::vtd::queue::{self, Invalidate, Scope, Width};
+use optimal_iommu::vtd::remap::{self as entries, Sender, Table};
 use optimal_iommu::vtd::table::{Mode, read_root_register};
 use optimal_iommu::vtd::{self, Command};
 use optimal_mm::PAGE_SIZE;
 
 use super::memory::{Pages, flush};
+use super::remap::{self, IoApic};
 use super::{Allowed, Regs, State, Unit, until};
+use crate::irq;
 use crate::mm::frames::phys_to_virt;
 
 /// A unit that is on.
 pub struct Live {
     regs: Regs,
     caps: vtd::Caps,
-    #[expect(dead_code, reason = "first used when drivers map memory")]
+    tables: Tables,
     queue: Queue,
+    /// Interrupts go through this.
+    interrupts: Option<Table>,
 }
+
+/// The interrupt table: 4,096 entries, 64 KiB. That is every pin of dozens
+/// of I/O APICs, and 16 messages each for over 200 devices.
+const TABLE_ORDER: u8 = 12;
 
 /// The invalidation queue: one page of descriptors, and a page the unit
 /// writes its answers in.
@@ -88,7 +100,7 @@ pub fn turn_on_in(
     const NO_MEMORY: &str = "no memory for its tables";
     let mut pages = Pages;
     let mut tables = Tables::new(&mut pages, &caps, mode).ok_or(NO_MEMORY)?;
-    super::allow_all(allowed, |id, ranges| tables.allow(&mut pages, id, ranges));
+    super::domains::allow_all(allowed, |ids, ranges| tables.allow(&mut pages, ids, ranges));
     let root = tables.root_register().ok_or("root table out of reach")?;
     let width = match mode {
         Mode::Legacy => Width::Narrow,
@@ -121,7 +133,13 @@ pub fn turn_on_in(
     }
     queue.submit(regs, Invalidate::Translations(Scope::All))?;
     queue.wait(regs)?;
-    let mut live = Live { regs, caps, queue };
+    let mut live = Live {
+        regs,
+        caps,
+        tables,
+        queue,
+        interrupts: None,
+    };
     live.take_faults(|_| {});
     command(regs, Command::EnableTranslation)?;
     // The firmware's protected regions blocked DMA until now.
@@ -194,6 +212,156 @@ impl Queue {
 }
 
 impl Live {
+    /// Send interrupts through a table that lets the pins of `ioapics`
+    /// through and nothing else, with 32-bit APIC IDs if `wide` and the unit
+    /// has them. Returns the first entry of each I/O APIC, by MADT index.
+    ///
+    /// With `None`, or if the unit can't, or on an error, interrupts pass,
+    /// also if firmware had this on: its table knows none of the kernel's.
+    pub fn remap(
+        &mut self,
+        ioapics: Option<&[&IoApic]>,
+        wide: bool,
+    ) -> Result<Vec<(usize, u16)>, String> {
+        let c = irq::controllers();
+        let Some(ioapics) = ioapics.filter(|_| self.caps.interrupt_remapping) else {
+            return self.stop_remapping().map(|()| Vec::new());
+        };
+        let of_all = |f: &dyn Fn(&IoApic, &irq::Controllers)| {
+            // Without controllers there are no I/O APICs either.
+            ioapics
+                .iter()
+                .for_each(|io| f(io, c.expect("interrupts are on")));
+        };
+        of_all(&|io, c| irq::mask_pins(c, io.index));
+        match self.start_remapping(ioapics, wide && self.caps.x2apic) {
+            Ok(first) => {
+                for (io, (_, first)) in ioapics.iter().zip(&first) {
+                    irq::restore_pins(c.expect("interrupts are on"), io.index, Some(*first));
+                }
+                Ok(first)
+            }
+            Err(e) => {
+                self.interrupts = None;
+                let stopped = self.stop_remapping();
+                of_all(&|io, c| irq::restore_pins(c, io.index, None));
+                Err(match stopped {
+                    Ok(()) => e,
+                    Err(s) => format!("{e}; and {s}"),
+                })
+            }
+        }
+    }
+
+    fn stop_remapping(&mut self) -> Result<(), String> {
+        let now = vtd::Status::decode(self.regs.read32(vtd::GLOBAL_STATUS));
+        if now.interrupt_remapping {
+            command(self.regs, Command::DisableRemapping)?;
+        }
+        Ok(())
+    }
+
+    fn start_remapping(
+        &mut self,
+        ioapics: &[&IoApic],
+        wide: bool,
+    ) -> Result<Vec<(usize, u16)>, String> {
+        let regs = self.regs;
+        // Zeroed, so every entry blocks.
+        let bytes = entries::ENTRY_BYTES << TABLE_ORDER;
+        let phys = super::memory::zeroed((bytes / PAGE_SIZE).ilog2() as usize)
+            .ok_or("no memory for its interrupt table")?;
+        let count: usize = ioapics.iter().map(|io| io.pins.len()).sum();
+        let table = Table::new(phys, TABLE_ORDER, wide, count as u32)
+            .ok_or("its interrupt table can't hold every pin")?;
+        let mut first = Vec::new();
+        let mut index = 0;
+        for io in ioapics {
+            first.push((io.index, index));
+            for pin in &io.pins {
+                if let Some(i) = remap::interrupt(pin) {
+                    let e = entries::entry(i, Sender::Id(io.source.id), wide)
+                        .ok_or("no entry can hold a pin's interrupt")?;
+                    table.fill(&mut Pages, index, e);
+                }
+                index += 1;
+            }
+        }
+        let register = table.register().ok_or("interrupt table out of reach")?;
+        let left = vtd::Status::decode(regs.read32(vtd::GLOBAL_STATUS));
+        // Whether the format of the entries may change while they are in
+        // use is not something to try out: then it is off for a moment. No
+        // device can send an interrupt now (bus mastering is off).
+        if left.interrupt_remapping && entries::extended(regs.read64(vtd::INTERRUPT_TABLE)) != wide
+        {
+            self.stop_remapping()?;
+        }
+        self.flush_writes()?;
+        regs.write64(vtd::INTERRUPT_TABLE, register);
+        command(regs, Command::SetInterruptTable)?;
+        self.queue.submit(regs, Invalidate::Interrupts)?;
+        self.queue.wait(regs)?;
+        command(regs, Command::BlockCompatibility)?;
+        command(regs, Command::EnableRemapping)?;
+        // Never claim protection that is not there.
+        let now = vtd::Status::decode(regs.read32(vtd::GLOBAL_STATUS));
+        if !now.interrupt_remapping || now.compatibility_interrupts {
+            return Err(format!("it did not take its settings ({now:?})"));
+        }
+        self.interrupts = Some(table);
+        Ok(first)
+    }
+
+    /// Let what was written to tables reach memory.
+    fn flush_writes(&self) -> Result<(), String> {
+        if self.caps.write_buffer_flush {
+            command(self.regs, Command::FlushWriteBuffer)?;
+        }
+        Ok(())
+    }
+
+    pub fn remaps(&self) -> bool {
+        self.interrupts.is_some()
+    }
+
+    /// Can its interrupts go to 32-bit APIC IDs?
+    pub fn wide_ids(&self) -> bool {
+        self.interrupts.as_ref().is_some_and(|t| t.extended())
+    }
+
+    /// An entry no pin or message has.
+    pub fn free_interrupt(&self) -> Option<u16> {
+        self.interrupts.as_ref()?.free(&Pages)
+    }
+
+    /// Make entry `index` let `sender` raise `to`, or nothing. The entry is
+    /// blocked, and forgotten by the unit, before it changes.
+    pub fn set_interrupt(
+        &mut self,
+        index: u16,
+        to: Option<Interrupt>,
+        sender: Sender,
+    ) -> Result<(), String> {
+        let table = self.interrupts.as_ref().ok_or("it remaps nothing")?;
+        let new = to
+            .map(|i| entries::entry(i, sender, table.extended()).ok_or("no entry can hold it"))
+            .transpose()?;
+        table.block(&mut Pages, index);
+        self.forget_interrupt(index)?;
+        if let (Some(new), Some(table)) = (new, &self.interrupts) {
+            table.fill(&mut Pages, index, new);
+            // Units with caching mode remember blocked entries too.
+            self.forget_interrupt(index)?;
+        }
+        Ok(())
+    }
+
+    fn forget_interrupt(&mut self, index: u16) -> Result<(), String> {
+        self.flush_writes()?;
+        self.queue.submit(self.regs, Invalidate::Interrupt(index))?;
+        self.queue.wait(self.regs)
+    }
+
     /// Is it still translating?
     #[cfg(feature = "ktest")]
     pub fn on(&self) -> bool {
@@ -224,5 +392,60 @@ impl Live {
                 .write32(vtd::FAULT_STATUS, fault::Status::CLEAR_OVERFLOW);
         }
         status.overflow
+    }
+}
+
+/// Devices in and out of domains ([`super::domains`]).
+#[cfg_attr(
+    not(feature = "ktest"),
+    expect(dead_code, reason = "first used outside tests by drivers")
+)]
+impl Live {
+    pub fn domain(&mut self) -> Result<Domain, String> {
+        let domain = self.tables.domain(&mut Pages);
+        domain.map_err(|e| format!("no domain for it: {e:?}"))
+    }
+
+    /// Put a blocked source in a domain.
+    pub fn attach(&mut self, source: u16, domain: &mut Domain) -> Result<(), String> {
+        let done = self.tables.attach(&mut Pages, source, domain);
+        done.map_err(|e| format!("can't be put in a domain: {e:?}"))?;
+        self.forget_sources()
+    }
+
+    /// Block a source again.
+    pub fn detach(&mut self, source: u16) -> Result<(), String> {
+        let done = self.tables.detach(&mut Pages, source);
+        done.map_err(|e| format!("can't be blocked: {e:?}"))?;
+        self.forget_sources()
+    }
+
+    /// Forget who is in which domain. All of it: this is rare, and what a
+    /// unit tags the entries it cached with depends on its mode.
+    fn forget_sources(&mut self) -> Result<(), String> {
+        self.flush_writes()?;
+        self.queue
+            .submit(self.regs, Invalidate::Contexts(Scope::All))?;
+        if self.tables.mode() == Mode::Scalable {
+            self.queue
+                .submit(self.regs, Invalidate::Pasids(Scope::All))?;
+        }
+        self.queue
+            .submit(self.regs, Invalidate::Translations(Scope::All))?;
+        self.queue.wait(self.regs)
+    }
+
+    /// Forget a domain's translations, and wait for the requests using them.
+    /// `only_added`: pages were mapped where nothing was, which only units
+    /// with caching mode remember.
+    pub fn forget_domain(&mut self, domain: u16, only_added: bool) -> Result<(), String> {
+        self.flush_writes()?;
+        if only_added && !self.caps.caching_mode {
+            return Ok(());
+        }
+        let scope = Scope::Domain(domain);
+        self.queue
+            .submit(self.regs, Invalidate::Translations(scope))?;
+        self.queue.wait(self.regs)
     }
 }

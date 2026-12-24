@@ -55,6 +55,10 @@ pub enum Invalidate {
     /// Cached translations. Reads and writes already under way with an
     /// old translation finish first, on units that can wait for them.
     Translations(Scope),
+    /// Every cached interrupt remapping entry.
+    Interrupts,
+    /// The one with this index.
+    Interrupt(u16),
     /// Write `value` to `status` (4-byte aligned) once every descriptor
     /// before this one has completed.
     Wait { status: u64, value: u32 },
@@ -79,6 +83,10 @@ impl Invalidate {
             Invalidate::Pasids(s) => [7 | scope(s, 3, 0), 0],
             // DW and DR (bits 6 and 7): wait for writes and reads.
             Invalidate::Translations(s) => [2 | 1 << 6 | 1 << 7 | scope(s, 1, 2), 0],
+            // Granularity (bit 4): 0 all, 1 by index (47:32), of which the
+            // mask (31:27) says to ignore no bits.
+            Invalidate::Interrupts => [4, 0],
+            Invalidate::Interrupt(index) => [4 | 1 << 4 | u64::from(index) << 32, 0],
             Invalidate::Wait { status, value } => {
                 if !status.is_multiple_of(4) {
                     return None;

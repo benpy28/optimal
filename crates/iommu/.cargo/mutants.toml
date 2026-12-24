@@ -8,11 +8,22 @@
 #   flags, an opcode), and on disjoint bits OR and XOR give the same value,
 #   so these mutants are equivalent. The layouts are pinned by hand-worked
 #   values and by cutting every field back out in src/suite/formats.rs.
-#   In `map` the old entry is ORed with a new one that is put together the
-#   same way, and `^` binds tighter than `|`, so there too only disjoint
-#   bits are XORed. Built tables are read back by the model unit in
-#   src/suite/build.rs. (vtd::command, whose fields can overlap, is not excluded.)
+#   In `Domain::map_same` only the second `|` (the pattern names its column)
+#   is excluded: `^` binds tighter than `|`, so it XORs the address and the
+#   flags of the new entry, which are disjoint. The first one ORs in the old
+#   entry, which can hold the same address, and a test catches it.
+#   Built tables are read back by the model unit in src/suite/build.rs.
+#   (vtd::command, whose fields can overlap, is not excluded.)
+# - The same for the interrupt remapping entries: `entry` and `device_half`
+#   OR fields that own disjoint bits (vector, destination, trigger, delivery
+#   mode, sender; a 128-byte aligned address, length, NMIPass, IntCtl), and
+#   `set` puts an entry into the half of a word it has just cleared. Pinned
+#   by the hand-worked values, the field-by-field property and the model
+#   unit in src/suite/remap.rs.
 exclude_re = [
-    "replace \\| with \\^ in (address_register|base_register|root_register|root_legacy|root_scalable|Invalidate::encode|Command::encode|Tables::allow|child|map|control_from_flags|queues_off)",
+    "replace \\| with \\^ in (address_register|base_register|root_register|root_legacy|root_scalable|Invalidate::encode|Command::encode|Tables::allow|child|Format::table|Format::page|Domain::entry|dma_half|Tables::attach|control_from_flags|queues_off)",
+    "replace \\| with \\^ in Domain::map$",
+    "domain\\.rs:\\d+:50: replace \\| with \\^ in Domain::map_same$",
+    "replace \\| with \\^ in (entry|set|device_half)$",
     "vtd\\.rs:\\d+:\\d+: replace \\| with \\^$",
 ]

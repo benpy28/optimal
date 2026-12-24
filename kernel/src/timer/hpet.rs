@@ -10,11 +10,9 @@
 //!    vector, with comparator 1 (whose interrupt would go to IRQ 8) held
 //!    quiet beside it.
 //!
-//! The FSB message is in compatibility format (optimal_apic::msi). When
-//! interrupt remapping comes on (ROADMAP 1c's IOMMU step; design/
-//! threat-model.md D1 puts every HPET in scope and blocks compatibility
-//! format), it must become a remappable message with an IRTE for the
-//! HPET's source ID from the DMAR or IVRS table, or FSB events stop.
+//! Where an IOMMU remaps interrupts, the FSB message gets an entry for the
+//! HPET's source ID from the DMAR or IVRS table (crate::iommu::route_msi).
+//! If the table names no ID for it, FSB delivery is not used.
 //!
 //! Chosen: FSB first. It uses no I/O APIC input, so it takes none from
 //! the PCI INTx lines that later phases route, and nothing but the local
@@ -499,7 +497,10 @@ fn claim(
         Route::Fsb => {
             let on = regs::fsb_one_shot(config, true).expect("picked for its FSB capability");
             let off = regs::fsb_one_shot(config, false).expect("picked for its FSB capability");
-            let m = match level::claim_msi(vectors::HPET_TIMER, interrupt) {
+            let acpi = crate::acpi::get().as_ref().ok();
+            let number = acpi.and_then(|a| Some(a.hpet.as_ref()?.number));
+            let sender = crate::iommu::Sender::Hpet(number.unwrap_or(0));
+            let m = match level::claim_msi(vectors::HPET_TIMER, sender, interrupt) {
                 Ok(m) => m,
                 Err(e) => {
                     h.unclaim(n);

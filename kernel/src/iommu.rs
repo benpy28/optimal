@@ -5,7 +5,9 @@
 //!
 //! [`init`] only reads registers (step 1c4b1). After `crate::dma` has quietened the
 //! devices, [`block`] turns the units on with every device's DMA blocked
-//! ([`intel`], [`amd`]), or takes over those firmware left on (1c4b2).
+//! ([`intel`], [`amd`]), or takes over those firmware left on (1c4b2), and
+//! with every interrupt blocked but for those the kernel gave out
+//! ([`remap`], 1c4b3).
 
 use alloc::format;
 use alloc::string::String;
@@ -14,9 +16,10 @@ use core::fmt::Write;
 
 use optimal_acpi::dmar::{Dmar, Units};
 use optimal_acpi::ivrs::Ivrs;
+use optimal_iommu::amdvi::build::Tables;
 use optimal_iommu::amdvi::event;
 use optimal_iommu::cover::{self, By, Cover, Segment, Source};
-use optimal_iommu::mem::{self, Range, Refused};
+use optimal_iommu::mem::{Range, Refused};
 use optimal_iommu::vtd::fault;
 use optimal_iommu::{amdvi, vtd};
 use optimal_mm::PAGE_SIZE;
@@ -27,8 +30,10 @@ use crate::mm::paging;
 use crate::sync::{IrqSpinLock, Once};
 
 mod amd;
+pub mod domains;
 mod intel;
 mod memory;
+mod remap;
 
 #[cfg(feature = "ktest")]
 mod dirt;
@@ -36,6 +41,8 @@ mod dirt;
 mod edu;
 #[cfg(feature = "ktest")]
 mod tests;
+
+pub use remap::{Route, Sender, change_pin, pin_index, route_msi, unroute_msi};
 
 /// Which vendor's units this machine has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,6 +389,8 @@ pub struct Allowed {
     pub source: Source,
     /// Every ID its requests may carry ([`cover::requesters`]).
     pub requesters: Vec<u16>,
+    /// Every ID in its group ([`domains::group`]).
+    pub group: Vec<u16>,
     pub unit: usize,
     pub ranges: Vec<Range>,
     /// Why it was blocked after all.
@@ -401,22 +410,6 @@ fn until(mut done: impl FnMut() -> bool) -> bool {
             return false;
         }
         core::hint::spin_loop();
-    }
-}
-
-/// Give each device its ranges with `allow`, under every ID it may use. If
-/// one is refused, the devices using it are marked so.
-fn allow_all(allowed: &mut [Allowed], mut allow: impl FnMut(u16, &[Range]) -> Result<(), Refused>) {
-    let wanted: Vec<_> = allowed
-        .iter()
-        .map(|a| (&a.requesters[..], &a.ranges[..]))
-        .collect();
-    for (id, ranges) in mem::by_requester(&wanted) {
-        if let Err(why) = allow(id, &ranges) {
-            for a in allowed.iter_mut().filter(|a| a.requesters.contains(&id)) {
-                a.refused = Some(why);
-            }
-        }
     }
 }
 
@@ -478,7 +471,29 @@ pub struct Blocking {
     /// One for each of [`Iommus::units`]; `None` if it is not on.
     units: Vec<Option<IrqSpinLock<Blocked>>>,
     pub allowed: Vec<Allowed>,
+    /// The I/O APICs whose pins may have to be let through, and why no
+    /// interrupt is remapped.
+    ioapics: Vec<remap::IoApic>,
+    not_remapped: Option<String>,
+    /// Intel: for I/O APICs whose pins name entries of an interrupt table,
+    /// their MADT index and their first pin's entry.
+    pins: Vec<(usize, u16)>,
     pub warnings: Vec<String>,
+}
+
+impl Blocking {
+    /// Does unit `n` remap interrupts?
+    fn remaps(&self, n: usize) -> bool {
+        let unit = self.units.get(n).and_then(|u| u.as_ref());
+        unit.is_some_and(|u| match &u.lock().live {
+            Live::Intel(l) => l.remaps(),
+            Live::Amd(l) => l.remaps(),
+        })
+    }
+    /// How many do.
+    fn remapping(&self) -> usize {
+        (0..self.units.len()).filter(|n| self.remaps(*n)).count()
+    }
 }
 
 struct Blocked {
@@ -567,6 +582,7 @@ fn allowed(i: &Iommus, info: &BootInfo, dma: &Dma, w: &mut Vec<String>) -> Vec<A
                 v.push(Allowed {
                     source,
                     requesters: requesters(source),
+                    group: domains::group(source),
                     unit,
                     ranges,
                     refused: None,
@@ -578,7 +594,8 @@ fn allowed(i: &Iommus, info: &BootInfo, dma: &Dma, w: &mut Vec<String>) -> Vec<A
 }
 
 /// After `dma::init`: turn on every unit the kernel can, with all DMA
-/// blocked but for what [`allowed`] lists.
+/// blocked but for what [`allowed`] lists, and all interrupts but for the
+/// I/O APICs' pins the kernel uses.
 pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
     let i = get();
     let mut warnings = Vec::new();
@@ -587,8 +604,18 @@ pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
     all.extend(edu::allowed(i));
     let mut units = Vec::new();
     let mut done = Vec::new();
+    let (ioapics, not_remapped) = match remap::ioapics() {
+        Ok(v) => (v, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
+    if i.kind != Kind::None
+        && let Some(why) = &not_remapped
+    {
+        warnings.push(format!("interrupts can't be remapped: {why}"));
+    }
+    let mut pins = Vec::new();
     // AMD: each segment's device table, once built.
-    let mut tables: Vec<(u16, Result<u64, String>)> = Vec::new();
+    let mut tables: Vec<(u16, Result<Tables, String>)> = Vec::new();
     for (n, u) in i.units.iter().enumerate() {
         // Intel's tables are a unit's own, AMD's a segment's.
         let here = |a: &Allowed| match i.kind {
@@ -599,17 +626,33 @@ pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
         all = rest;
         let on = match i.kind {
             Kind::AmdVi => {
+                let here = |io: &&remap::IoApic| io.source.segment == u.segment;
+                let here: Vec<_> = ioapics.iter().filter(here).collect();
+                let sources = not_remapped.is_none().then_some(&here[..]);
                 if !tables.iter().any(|t| t.0 == u.segment) {
-                    tables.push((u.segment, amd::tables(&mut mine)));
+                    tables.push((u.segment, amd::tables(&mut mine, sources)));
                 }
                 let table = tables.iter().find(|t| t.0 == u.segment);
                 match table.map(|t| t.1.clone()) {
-                    Some(Ok(t)) => amd::turn_on(info, u, t, &mut warnings).map(Live::Amd),
+                    Some(Ok(t)) => match t.base_register() {
+                        Some(base) => {
+                            amd::turn_on(info, u, base, t, sources, &mut warnings).map(Live::Amd)
+                        }
+                        None => Err("device table out of reach".into()),
+                    },
                     Some(Err(e)) => Err(e),
                     None => Err("no device table".into()),
                 }
             }
-            _ => intel::turn_on(u, &mut mine).map(Live::Intel),
+            _ => intel::turn_on(u, &mut mine).map(|mut live| {
+                let here: Vec<_> = ioapics.iter().filter(|io| io.unit == n).collect();
+                let sources = not_remapped.is_none().then_some(&here[..]);
+                match live.remap(sources, remap::x2apic()) {
+                    Ok(mut of) => pins.append(&mut of),
+                    Err(e) => warnings.push(format!("unit {n} does not remap interrupts: {e}")),
+                }
+                Live::Intel(live)
+            }),
         };
         done.append(&mut mine);
         units.push(match on {
@@ -631,6 +674,9 @@ pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
     BLOCKING.set(Blocking {
         units,
         allowed: done,
+        ioapics,
+        not_remapped,
+        pins,
         warnings,
     })
 }
@@ -752,4 +798,5 @@ pub fn report_blocking(b: &Blocking) {
     crate::println!(
         "iommu: blocking DMA with {on} of {of} units; {reach} devices reach memory reserved for them; {warnings} warnings"
     );
+    remap::report();
 }

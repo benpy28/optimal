@@ -4,6 +4,7 @@
 pub mod build;
 pub mod event;
 pub mod queue;
+pub mod remap;
 pub mod table;
 
 /// Device table base: see [`table::base_register`].
