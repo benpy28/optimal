@@ -7,7 +7,9 @@
 //! map, the command line and the framebuffer description into statics, and
 //! afterwards only these copies are used.
 
+use limine::framebuffer::MemoryModel;
 use limine::memory_map::EntryType;
+use optimal_console::screen::{Channel, Mode, Refused, Screen};
 
 use crate::boot;
 use crate::sync::Once;
@@ -77,6 +79,8 @@ pub struct Framebuffer {
     pub height: u64,
     pub pitch: u64,
     pub bpp: u16,
+    /// Its shape and pixel format, if it can be drawn on.
+    pub screen: Result<Screen, Refused>,
 }
 
 /// The module line's string that marks the CPU microcode blob
@@ -199,12 +203,36 @@ pub fn capture() -> &'static BootInfo {
         .get_response()
         .and_then(|r| r.framebuffers().next())
     {
+        let screen = if fb.memory_model() == MemoryModel::RGB {
+            Screen::new(&Mode {
+                width: fb.width(),
+                height: fb.height(),
+                pitch: fb.pitch(),
+                bits_per_pixel: fb.bpp(),
+                red: Channel {
+                    size: fb.red_mask_size(),
+                    shift: fb.red_mask_shift(),
+                },
+                green: Channel {
+                    size: fb.green_mask_size(),
+                    shift: fb.green_mask_shift(),
+                },
+                blue: Channel {
+                    size: fb.blue_mask_size(),
+                    shift: fb.blue_mask_shift(),
+                },
+            })
+        } else {
+            // Limine knows no other model today.
+            Err(Refused::Channels)
+        };
         info.framebuffer = Some(Framebuffer {
             phys: (fb.addr() as u64).wrapping_sub(hhdm),
             width: fb.width(),
             height: fb.height(),
             pitch: fb.pitch(),
             bpp: fb.bpp(),
+            screen,
         });
     }
     // Base revision 3 gives the RSDP's physical address. Older Limine

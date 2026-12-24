@@ -9,6 +9,8 @@ publish = false
 limine = "0.5"
 # Frame allocator, zones and page-table logic, tested on the host.
 optimal-mm = { path = "../crates/mm" }
+# The text screen: font, pixel formats, scrolling log and crash report, tested on the host.
+optimal-console = { path = "../crates/console" }
 # CPU microcode: walking the vendors' files, choosing and checking an update, tested on the host.
 optimal-ucode = { path = "../crates/ucode" }
 # ACPI table parsing, tested on the host.
