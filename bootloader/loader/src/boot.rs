@@ -9,6 +9,7 @@ use crate::tpm::{self, Tpm};
 use crate::{
     LOADER_SVN, MIN_CONFIG_SVN, NAME, TRUSTED_KEYS, VERSION, fatal, gop, hw, menu, println,
 };
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -133,6 +134,13 @@ fn read_signed_config(vol: &Volume, dir: &str) -> Result<(&'static [u8], usize),
     Ok((cfg_bytes, key))
 }
 
+/// Parses a config onto the heap. Not inlined, so the copy on the stack is
+/// gone when it returns.
+#[inline(never)]
+fn parse_boxed(bytes: &'static [u8]) -> Result<Box<config::Config<'static>>, config::ConfigError> {
+    config::parse(bytes).map(Box::new)
+}
+
 /// A config with a valid signature that parses.
 struct Picked {
     dir: &'static str,
@@ -140,13 +148,15 @@ struct Picked {
     dir_index: usize,
     bytes: &'static [u8],
     key: usize,
-    cfg: config::Config<'static>,
+    /// On the heap: a parsed config is about 27 KiB, a boot can hold several,
+    /// and UEFI promises only 128 KiB of stack (2.3.4).
+    cfg: Box<config::Config<'static>>,
 }
 
 impl Picked {
     fn read(vol: &Volume, dir: &'static str, dir_index: usize) -> Result<Picked, String> {
         let (bytes, key) = read_signed_config(vol, dir)?;
-        let cfg = config::parse(bytes).map_err(|e| {
+        let cfg = parse_boxed(bytes).map_err(|e| {
             format!(
                 "{dir}/optimal-boot.conf line {}: {}",
                 e.line,
