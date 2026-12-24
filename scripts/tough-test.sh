@@ -800,6 +800,14 @@ scenario "acs-switch-off" "$(acs 12 '0 of 3' 2 '0000:00:03\.0 0000:01:00\.0 0000
 scenario "acs-switch" "$(acs 12 '1 of 3' 2 '0000:02:00\.0 0000:02:01\.0 0000:03:00\.0 0000:04:00\.0')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 "${SPLIT_SWITCH[@]}"
 scenario "acs-functions" "$(acs 9 '1 of 1' 2 '0000:01:00\.0 0000:01:00\.1')" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device edu,dma_mask=0xffffffffffffffff,bus=rp,addr=0.0,multifunction=on -device edu,dma_mask=0xffffffffffffffff,bus=rp,addr=0.1
 scenario "acs-ports" "$(acs 10 '1 of 2' 1)" "$ISO" bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off -device pcie-root-port,id=rp,chassis=9,slot=9 -device pcie-root-port,id=rq,chassis=8,slot=8,disable-acs=on -device edu,dma_mask=0xffffffffffffffff,bus=rp -device edu,dma_mask=0xffffffffffffffff,bus=rq
+# A device that causes faults as fast as it can (kernel/src/iommu/storm.rs):
+# stopped at the 101st, no longer recorded, and the unit not listened to
+# while it floods, in both Intel modes and on AMD.
+STORM="^iommu 0: 00:08\\.0 caused [0-9]+ faults, more than 100 in a second; blocked and not recorded since [0-9]+ ms; stopped 0000:00:08\\.0\$ && ^iommu 0: more than 1000 faults in a second; looking every millisecond\$ && ^iommu 0: under 1000 faults in a second again\$ && ^faultstorm: passed\$"
+STORM_EDU=(-device "$EDU_DEVICE,addr=8")
+scenario "iommu-storm-intel" "$(intel 7 "$VTD_PLAIN" "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off "${STORM_EDU[@]}"
+scenario "iommu-storm-intel-scalable" "$(intel 7 "$VTD_SCALABLE" "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device intel-iommu,intremap=on,eim=off,x-scalable-mode=on,aw-bits=48,caching-mode=on "${STORM_EDU[@]}"
+scenario "iommu-storm-amd" "$(amd 7 "$EDU_ON") && $STORM" build/optimal-ktest-faultstorm.iso bios "$Q35_SPLIT" 512M 2 40 kvm -- -device amd-iommu,intremap=on "${STORM_EDU[@]}"
 # Units that firmware left on (iommudirt=, kernel/src/iommu/dirt.rs): the
 # device writes RAM through the firmware's tables, and after the kernel took
 # the unit over, which stays on throughout, it can't write the same page

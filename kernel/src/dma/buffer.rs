@@ -61,7 +61,7 @@ pub(super) fn above(segment: u16, bdf: Bdf) -> impl Iterator<Item = Bdf> {
 }
 
 /// Turn a function's bus mastering on or off; true if it now is that way.
-pub(super) fn bus_mastering(segment: u16, bdf: Bdf, on: bool) -> bool {
+pub fn bus_mastering(segment: u16, bdf: Bdf, on: bool) -> bool {
     let pci = crate::pci::get();
     let is_on = |c: u16| c != u16::MAX && c & command::BUS_MASTER != 0;
     let now = pci.read(segment, bdf, COMMAND_STATUS) as u16;

@@ -508,6 +508,34 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   device there at boot is refused below a hotplug port and works below one
   without hotplug. QEMU doesn't enforce a bridge's BME, so the tests read
   the bit; that a port with it clear stops DMA is for the 4a FPGA test.
+- **Fault storms, as built (1c).** The limits are those of the rule below:
+  the 101st fault of one requester ID in a second, and the 1,001st of a
+  unit. A second starts with the first fault counted in it, so up to 200
+  can pass around the end of one. Up to 1,024 IDs are counted at a time;
+  past that only the unit's limit holds.
+  A storming ID is blocked in the unit whatever it was given, its faults are
+  no longer recorded, bus mastering goes off on every function that can
+  carry it, and claims of those are refused until the next boot. On Intel
+  the context entry gets FPD=1 and stays not present. The specification's
+  first edition says the field counts whether or not the entry is present,
+  so no empty table is needed; whether later editions still say so could not
+  be read, and QEMU 8.2 does it in both modes. On AMD the entry gets SA=1,
+  and IG=1 for its interrupts. Not built: FPD in Intel's interrupt entries.
+  A device that is stopped sends no messages, and one that ignores its BME
+  meets the unit's limit.
+  Intel units raise an interrupt for faults. Its handler masks it and wakes
+  the idle loop, which reads the records and unmasks it, so there is one
+  interrupt for each look. A flooded unit stays masked and is looked at
+  every 1 ms until a second has passed under the limit. Not built: AMD's
+  event log interrupt. An AMD unit's log, 256 entries, is read when the CPU
+  wakes, at least once a second; past 256 faults between two looks it
+  overflows, which is counted. There is no Settings page yet; the log names
+  the first 8 storming IDs of each unit, with their time and fault count.
+  Tested on QEMU with an edu device that forges interrupts: it is stopped at
+  the 101st, its DMA is then refused without a record, and the unit is
+  flooded and calms down, on Intel in both modes. QEMU's AMD unit records
+  nothing, so there the test writes the log itself, and SA and IG have not
+  been seen to work.
 - **Multi-word entries.** VT-d context entries are 128 bits (legacy) or 256
   bits (scalable), PASID entries 512 bits and AMD-Vi device table entries
   256 bits, and the IOMMU doesn't read
@@ -654,9 +682,9 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   further fault reporting for it (Fault Processing Disable in its context
   and interrupt remapping entries on Intel, SA in its device table entry on
   AMD) and stops its driver (below), which clears BME and empties its
-  mappings. An unassigned requester ID past the same limit gets a present
+  mappings. An unassigned requester ID past the same limit gets an
   entry that still blocks everything with reporting off (on Intel a context
-  entry pointing at an empty table with FPD=1; on AMD SA=1 added to its
+  entry that is not present, with FPD=1; on AMD SA=1 added to its
   blocking entry). A global cap covers a spoofer cycling through many IDs:
   past 1,000 fault events in one second on one IOMMU unit, the core masks
   that unit's fault interrupt (FECTL.IM on Intel, EventIntEn in the AMD

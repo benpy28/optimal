@@ -17,6 +17,7 @@
 //! off and on again with the kernel's own table and nothing unknown on,
 //! with a warning.
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -65,6 +66,8 @@ pub struct Live {
     /// Interrupts are blocked but for what [`Live::set_interrupt`] let
     /// through.
     interrupts: bool,
+    /// Sources whose faults it no longer logs.
+    silent: BTreeSet<u16>,
 }
 
 /// Build a segment's device table.
@@ -188,6 +191,7 @@ pub fn turn_on(
         table: old.unwrap_or(own),
         tables,
         interrupts: ioapics.is_some(),
+        silent: BTreeSet::new(),
     };
     // Both queues off while their registers change, should firmware have
     // left one on.
@@ -442,6 +446,34 @@ impl Live {
         status.overflow
     }
 
+    /// Block a source for good, and log no more of its faults.
+    pub fn silence(&mut self, source: u16) -> Result<(), String> {
+        self.silent.insert(source);
+        self.set_dma(source, table::DMA_SILENT)?;
+        let row = u64::from(source);
+        let [low, high] = self.table.half(row, 1);
+        let quiet = [low | table::INTERRUPTS_SILENT, high];
+        self.table.put(row, 1, quiet);
+        self.forget_entries(&[row])
+    }
+
+    /// Between blocked and one domain a single write of the entry's DMA half
+    /// is the whole change.
+    fn set_dma(&mut self, source: u16, half: [u64; 2]) -> Result<(), String> {
+        let row = u64::from(source);
+        if row >= self.table.entries {
+            return Err(format!("the device table has no entry for ID {source:#x}"));
+        }
+        if !cpu::has_cmpxchg16b() {
+            return Err("the CPU can't write half an entry at once".into());
+        }
+        let old = self.table.half(row, 0)[1] as u16;
+        self.table.put(row, 0, half);
+        self.submit(Command::DeviceEntry(source))?;
+        self.submit(Command::Domain(old))?;
+        self.wait()
+    }
+
     /// A log that filled up starts again only by going off and on.
     fn restart_log(&self) {
         let regs = self.regs;
@@ -487,25 +519,11 @@ impl Live {
 
     /// Block a source again.
     pub fn detach(&mut self, source: u16) -> Result<(), String> {
+        if self.silent.contains(&source) {
+            return Ok(());
+        }
         let [low, high, ..] = table::DMA_BLOCKED;
         self.set_dma(source, [low, high])
-    }
-
-    /// Between blocked and one domain a single write of the entry's DMA half
-    /// is the whole change.
-    fn set_dma(&mut self, source: u16, half: [u64; 2]) -> Result<(), String> {
-        let row = u64::from(source);
-        if row >= self.table.entries {
-            return Err(format!("the device table has no entry for ID {source:#x}"));
-        }
-        if !cpu::has_cmpxchg16b() {
-            return Err("the CPU can't write half an entry at once".into());
-        }
-        let old = self.table.half(row, 0)[1] as u16;
-        self.table.put(row, 0, half);
-        self.submit(Command::DeviceEntry(source))?;
-        self.submit(Command::Domain(old))?;
-        self.wait()
     }
 
     /// Forget a domain's translations, and wait for the requests using them.

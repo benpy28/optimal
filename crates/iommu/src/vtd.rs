@@ -25,6 +25,10 @@ pub const FAULT_STATUS: u64 = 0x34;
 pub const FAULT_CONTROL: u64 = 0x38;
 /// FECTL.IM: fault events raise no interrupt.
 pub const FAULT_INTERRUPT_MASKED: u32 = 1 << 31;
+/// The message fault events send (32 bits each): data, and address.
+pub const FAULT_DATA: u64 = 0x3C;
+pub const FAULT_ADDRESS: u64 = 0x40;
+pub const FAULT_ADDRESS_UPPER: u64 = 0x44;
 /// Protected memory enable (32 bits), on units with [`Caps::pmr`].
 pub const PROTECTED_MEMORY: u64 = 0x64;
 /// Invalidation queue head and tail (64 bits, byte offsets) and address

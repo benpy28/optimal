@@ -279,6 +279,41 @@ fn hand_worked() {
     }
 }
 
+/// A source that is silenced is blocked, was in a domain or not, and says so
+/// in the bit the unit looks at before it records a fault.
+#[test]
+fn silenced() {
+    for scalable in [false, true] {
+        let mut mem = Pages::new(100);
+        let mut t = new(&mut mem, &caps([true, false, false], 39, scalable, 4)).unwrap();
+        assert_eq!(
+            allow!(t, mem, 0xA0, &[rw(0x8A00_0000, 0x8A00_0FFF)]),
+            Ok(())
+        );
+        assert_eq!(
+            allow!(t, mem, 0xA1, &[rw(0x8A00_0000, 0x8A00_0FFF)]),
+            Ok(())
+        );
+        for source in [0xA0, 0x1FF] {
+            t.silence(&mut mem, source).unwrap();
+        }
+        let root = t.root_register().unwrap();
+        let ask = |s| request(&mem, root, s, 0x8A00_0000, true);
+        assert_eq!((ask(0xA0), ask(0x1FF)), (None, None));
+        assert_eq!(ask(0xA1), Some((0x8A00_0000, 2)));
+        // Each entry by hand: bus 0, function A0h; bus 1, function FFh.
+        for (bus, devfn) in [(0, 0xA0), (1, 0xFF)] {
+            let at = if scalable {
+                let half = mem.get((root & ADDRESS) + 16 * bus + 8);
+                (half & ADDRESS) + 32 * (devfn - 0x80)
+            } else {
+                (mem.get((root & ADDRESS) + 16 * bus) & ADDRESS) + 16 * devfn
+            };
+            assert_eq!((mem.get(at), mem.get(at + 8)), (2, 0));
+        }
+    }
+}
+
 #[test]
 fn refusals() {
     let c = caps([true, false, false], 39, false, 4);

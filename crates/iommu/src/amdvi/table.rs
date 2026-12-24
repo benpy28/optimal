@@ -29,6 +29,13 @@ pub const BLOCKED: [u64; 4] = [0b11, 0, 1, 0];
 /// may raise some.
 pub const DMA_BLOCKED: [u64; 4] = [0b11, 0, 0, 0];
 
+/// The DMA half of [`BLOCKED`], and the unit logs none of what it refuses
+/// this source (SA, bit 98).
+pub const DMA_SILENT: [u64; 2] = [BLOCKED[0], 1 << (98 - 64)];
+
+/// In the interrupt half: nor its refused interrupts (IG, bit 133).
+pub const INTERRUPTS_SILENT: u64 = 1 << (133 - 128);
+
 /// The device table base register's value for a full table at `phys`.
 /// `None` if the register can't hold it.
 pub fn base_register(phys: u64) -> Option<u64> {

@@ -152,6 +152,9 @@ pub fn enter(source: Source) -> Result<Option<Place>, String> {
         return Ok(None);
     };
     let ids = requesters(source);
+    if ids.iter().any(|id| super::storm::silenced(unit, *id)) {
+        return Err("it was stopped for causing too many faults".into());
+    }
     let group = group(source);
     let mut all = DOMAINS.lock();
     let known = |s: &Shared| s.segment == source.segment && s.group == group;

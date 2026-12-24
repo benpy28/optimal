@@ -20,6 +20,7 @@ use optimal_iommu::amdvi::build::Tables;
 use optimal_iommu::amdvi::event;
 use optimal_iommu::cover::{self, By, Cover, Segment, Source};
 use optimal_iommu::mem::{Range, Refused};
+use optimal_iommu::storm::Meter;
 use optimal_iommu::vtd::fault;
 use optimal_iommu::{amdvi, vtd};
 use optimal_mm::PAGE_SIZE;
@@ -34,11 +35,12 @@ pub mod domains;
 mod intel;
 mod memory;
 mod remap;
+pub mod storm;
 
 #[cfg(feature = "ktest")]
 mod dirt;
 #[cfg(feature = "ktest")]
-mod edu;
+pub mod edu;
 #[cfg(feature = "ktest")]
 mod tests;
 
@@ -449,7 +451,24 @@ impl Fault {
     }
 }
 
+impl Fault {
+    /// The requester ID that caused it, if one did.
+    fn source(&self) -> Option<u16> {
+        match self {
+            Fault::Intel(f) => Some(f.source),
+            Fault::Amd(e) => e.source,
+        }
+    }
+}
+
 impl Live {
+    /// Block a source for good, and record no more of its faults.
+    fn silence(&mut self, source: u16) -> Result<(), String> {
+        match self {
+            Live::Intel(l) => l.silence(source),
+            Live::Amd(l) => l.silence(source),
+        }
+    }
     #[cfg(feature = "ktest")]
     fn on(&self) -> bool {
         match self {
@@ -501,6 +520,11 @@ struct Blocked {
     /// Faults since it was turned on, and times it lost some.
     faults: u64,
     overflows: u64,
+    meter: Meter,
+    /// Times it was flooded.
+    floods: u64,
+    /// It is, so [`storm`] looks at it on a clock.
+    flooded: bool,
     #[cfg(feature = "ktest")]
     last: Option<Fault>,
 }
@@ -660,6 +684,9 @@ pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
                 live,
                 faults: 0,
                 overflows: 0,
+                meter: Meter::default(),
+                floods: 0,
+                flooded: false,
                 #[cfg(feature = "ktest")]
                 last: None,
             })),
@@ -682,19 +709,29 @@ pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
 }
 
 /// Take what the units recorded since the last call: log the first
-/// [`LOGGED`] of each, count the rest. Called whenever the idle loop wakes
-/// (their interrupt is a later step).
+/// [`LOGGED`] of each, count the rest, and deal with storms ([`storm`]).
+/// Called whenever the idle loop wakes, which a fault makes it do on units
+/// that can say so.
 pub fn poll_faults() {
     let Some(b) = BLOCKING.get() else { return };
+    storm::looking();
     for (n, unit) in b.units.iter().enumerate() {
         let Some(unit) = unit else { continue };
-        let mut u = unit.lock();
-        let u = &mut *u;
+        let mut unit_guard = unit.lock();
+        let u = &mut *unit_guard;
         let faults = &mut u.faults;
+        let meter = &mut u.meter;
+        let now = crate::clock::now_ns();
+        let mut storms = Vec::new();
         #[cfg(feature = "ktest")]
         let last = &mut u.last;
         let lost = u.live.take(|f| {
             *faults += 1;
+            match f.source() {
+                Some(source) if meter.fault(now, source) => storms.push(source),
+                Some(_) => {}
+                None => meter.lost(now),
+            }
             #[cfg(feature = "ktest")]
             {
                 *last = Some(f);
@@ -710,11 +747,28 @@ pub fn poll_faults() {
         if lost && u.overflows == 1 {
             crate::println!("iommu {n}: more faults than it can record; some were lost");
         }
+        if lost {
+            u.meter.lost(now);
+        }
+        let failed: Vec<_> = storms
+            .iter()
+            .map(|source| u.live.silence(*source).err())
+            .collect();
+        storm::watch(n, u, now);
+        drop(unit_guard);
+        for (source, failed) in storms.into_iter().zip(failed) {
+            storm::stop(n, source, failed);
+        }
     }
 }
 
+/// A requester ID as the log shows it.
+fn id_name(id: u16) -> String {
+    format!("{:02x}:{:02x}.{}", id >> 8, id >> 3 & 31, id & 7)
+}
+
 fn log_fault(n: usize, f: &Fault) {
-    let name = |id: u16| format!("{:02x}:{:02x}.{}", id >> 8, id >> 3 & 31, id & 7);
+    let name = id_name;
     match f {
         Fault::Intel(f) => {
             let why = match fault::reason(f.reason) {

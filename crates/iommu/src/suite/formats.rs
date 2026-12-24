@@ -493,3 +493,12 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn amdvi_silent_entry() {
+    use crate::amdvi::table::{DMA_SILENT, INTERRUPTS_SILENT};
+    // V, TV; and SA, bit 98, which is bit 34 of the second word.
+    assert_eq!(DMA_SILENT, [3, 0x4_0000_0000]);
+    // IG, bit 133: bit 5 of the third word.
+    assert_eq!(INTERRUPTS_SILENT, 0x20);
+}

@@ -120,6 +120,7 @@ extern "C" fn kmain_on_own_tables() -> ! {
     iommu::report_blocking(iommu::block(info, quiet));
     iommu::poll_faults();
     dma::ports::init(found);
+    iommu::storm::init();
     // After the IOMMUs: until interrupts go through them no pin or message
     // is in use, so none has to be moved while it is. The HPET's message
     // also depends on what they do.
@@ -147,6 +148,10 @@ extern "C" fn kmain_on_own_tables() -> ! {
     #[cfg(feature = "ktest")]
     if boot::arg(cmdline, "hotplug").is_some() {
         dma::swap::run();
+    }
+    #[cfg(feature = "ktest")]
+    if boot::arg(cmdline, "faultstorm").is_some() {
+        iommu::edu::storm();
     }
     #[cfg(feature = "ktest")]
     ktest::run_all();
@@ -179,6 +184,10 @@ fn idle() -> ! {
                 time::refine::report();
             }
             time::watchdog::report();
+            continue;
+        }
+        if !iommu::storm::rest() {
+            arch::cpu::interrupts_enable();
             continue;
         }
         arch::cpu::enable_and_halt();

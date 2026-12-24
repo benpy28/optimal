@@ -161,6 +161,17 @@ impl Tables {
         Ok(())
     }
 
+    /// [`Tables::detach`], and the unit no longer records this source's DMA
+    /// faults: Fault Processing Disable (bit 1), which counts whether or not
+    /// the entry is present (specification rev 1.0, table 6-2). Interrupt
+    /// faults are still recorded.
+    pub fn silence(&self, mem: &mut impl Memory, source: u16) -> Result<(), Refused> {
+        let context = self.context(mem, source)?;
+        mem.write(context, 1 << 1);
+        mem.write(context + 8, 0);
+        Ok(())
+    }
+
     /// Where a source's context entry is, with its table made.
     fn context(&self, mem: &mut impl Memory, source: u16) -> Result<u64, Refused> {
         let (bus, devfn) = (u64::from(source >> 8), u64::from(source & 0xFF));
