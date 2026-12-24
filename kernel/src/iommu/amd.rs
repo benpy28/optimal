@@ -5,22 +5,32 @@
 //! the 65,536 IDs, because an entry left out or not valid would let DMA
 //! through. Interrupt messages still pass: remapping them is step 1c4b3.
 //!
-//! A unit the firmware left on is left as it is, with a warning, as on
-//! Intel ([`super::intel`]).
+//! A unit the firmware left on stays on while it is taken over. The table's
+//! address can't change then, so the kernel keeps the firmware's table and
+//! rewrites its entries in place. The firmware may have kept that table in
+//! memory it handed over as free, though, which the kernel has been using
+//! since: such a table is lost, whatever it still lets through is chance,
+//! and the unit is turned off and on again with the kernel's own, with a
+//! warning.
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use optimal_iommu::amdvi::build::Tables;
 use optimal_iommu::amdvi::event::Event;
 use optimal_iommu::amdvi::queue::{self, Command};
-use optimal_iommu::amdvi::{self, Enable, Features, Status};
+use optimal_iommu::amdvi::table;
+use optimal_iommu::amdvi::{self, Control, Enable, Features, Status};
 use optimal_iommu::ring::{Commands, Log};
 use optimal_mm::PAGE_SIZE;
 
 use super::memory::{self, Pages};
 use super::{Allowed, Regs, State, Unit, until};
+use crate::arch::cpu;
+use crate::bootinfo::BootInfo;
 use crate::mm::frames::phys_to_virt;
+use crate::mm::paging;
 
 /// Entries in a page of commands or events: 256.
 const ORDER: u8 = 8;
@@ -48,23 +58,65 @@ pub fn tables(allowed: &mut [Allowed]) -> Result<u64, String> {
         .ok_or_else(|| "device table out of reach".into())
 }
 
-/// Turn a unit on, with the device table `table` ([`tables`]).
-pub fn turn_on(unit: &Unit, table: u64) -> Result<Live, String> {
+/// A device table the firmware left in use.
+struct Inherited {
+    virt: u64,
+    entries: u64,
+}
+
+/// The table of a unit that is on, if the kernel can rewrite it.
+fn inherited(info: &BootInfo, regs: Regs) -> Result<Inherited, String> {
+    if Control::decode(regs.read64(amdvi::CONTROL)).segmented {
+        return Err("it is in several parts".into());
+    }
+    if !cpu::has_cmpxchg16b() {
+        return Err("the CPU can't write half an entry at once".into());
+    }
+    let (phys, entries) = table::read_base_register(regs.read64(amdvi::DEVICE_TABLE));
+    #[cfg(feature = "ktest")]
+    if super::dirt::kept_table() == Some(phys) {
+        let virt = phys_to_virt(phys);
+        return Ok(Inherited { virt, entries });
+    }
+    // Refuses anything the memory map does not say is reserved.
+    let pages = entries * table::ENTRY_BYTES / PAGE_SIZE;
+    match paging::map_mmio(info, phys, pages) {
+        Ok(virt) => Ok(Inherited { virt, entries }),
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+/// Turn a unit on, with the device table `table` ([`tables`]), or with that
+/// table's contents if it is on already.
+pub fn turn_on(
+    info: &BootInfo,
+    unit: &Unit,
+    table: u64,
+    warnings: &mut Vec<String>,
+) -> Result<Live, String> {
     let Some((
         regs,
         State::AmdVi {
-            control,
-            features,
-            flags,
+            features, flags, ..
         },
     )) = &unit.state
     else {
         return Err("its registers can't be used".into());
     };
-    if control.enabled {
-        return Err("firmware left it on, and the kernel can't take it over yet".into());
-    }
     let regs = *regs;
+    let control = regs.read64(amdvi::CONTROL);
+    let old = if Control::decode(control).enabled {
+        inherited(info, regs)
+            .map_err(|e| {
+                warnings.push(format!(
+                    "firmware left the unit at {:#x} on, and its device table can't be kept ({e}); it was off for a moment",
+                    unit.base
+                ));
+            })
+            .ok()
+    } else {
+        None
+    };
     const NO_MEMORY: &str = "no memory for its queues";
     let ring = |phys| queue::base_register(phys, ORDER).ok_or("queue out of reach");
     let mut live = Live {
@@ -77,14 +129,19 @@ pub fn turn_on(unit: &Unit, table: u64) -> Result<Live, String> {
         log: Log::new(PAGE_SIZE, queue::ENTRY_BYTES).ok_or(NO_MEMORY)?,
     };
     // Both queues off while their registers change, should firmware have
-    // left one on; the unit itself is off, so this lets nothing through.
-    let base = control_base(regs.read64(amdvi::CONTROL), *flags);
+    // left one on.
+    let base = match old {
+        Some(_) => amdvi::queues_off(control),
+        None => amdvi::fresh(control, *flags),
+    };
     regs.write64(amdvi::CONTROL, base);
     let idle = |s: Status| !s.event_log_running && !s.commands_running;
     if !until(|| idle(Status::decode(regs.read64(amdvi::STATUS)))) {
         return Err("its queues do not stop".into());
     }
-    regs.write64(amdvi::DEVICE_TABLE, table);
+    if old.is_none() {
+        regs.write64(amdvi::DEVICE_TABLE, table);
+    }
     // Writing a base register also sets that ring's head and tail to 0.
     regs.write64(amdvi::COMMAND_BUFFER, ring(live.commands)?);
     regs.write64(amdvi::EVENT_LOG, ring(live.events)?);
@@ -102,19 +159,61 @@ pub fn turn_on(unit: &Unit, table: u64) -> Result<Live, String> {
         .fold(base, |c, e| e.with(c));
     regs.write64(amdvi::CONTROL, on);
     // From here on DMA is blocked, by tables the unit has never read
-    // before; what it might still have cached goes now.
+    // before (or, taken over, after the rewrite); what it might still have cached goes now.
     live.forget_all(features)?;
+    if let Some(old) = old {
+        let beyond = live.rewrite(features, &old, table)?;
+        if beyond > 0 {
+            warnings.push(format!(
+                "the device table firmware left has {} entries; {beyond} IDs beyond them stay blocked",
+                old.entries
+            ));
+        }
+    }
     Ok(live)
 }
 
-/// The control register to start from: what firmware asks for in the IVHD
-/// flags, and whatever it left set there itself, but no queue.
-fn control_base(control: u64, flags: u8) -> u64 {
-    let queues = Enable::Commands.with(Enable::EventLog.with(0));
-    control & !queues | amdvi::control_from_flags(flags)
-}
-
 impl Live {
+    /// Give the entries of the table in use the contents of `new`. Returns
+    /// how many IDs `new` gives memory that the old table has no entry for:
+    /// the unit refuses those everything.
+    ///
+    /// The unit may read an entry half by half while it changes, and an
+    /// entry that is not valid would let DMA through. So the first half, a
+    /// whole translation in itself, blocks before the interrupt half is
+    /// written, and only then gets its new value, with the unit told to
+    /// forget the entry in between (design/drivers.md, "Multi-word
+    /// entries"). The few IDs with memory go first, to be without it for as
+    /// short as possible.
+    fn rewrite(&mut self, f: &Features, old: &Inherited, new: u64) -> Result<usize, String> {
+        let first = |id: u64| {
+            let at = phys_to_virt(table::read_base_register(new).0 + id * table::ENTRY_BYTES);
+            // SAFETY: an entry of the kernel's own full table.
+            unsafe { (at as *const [u64; 2]).read_volatile() }
+        };
+        let put = |id: u64, half: u64, value: [u64; 2]| {
+            let at = old.virt + id * table::ENTRY_BYTES + half * 16;
+            // SAFETY: half an entry of the table `inherited` mapped, whose
+            // memory is nobody else's; it checked for the instruction.
+            unsafe { cpu::store128(at as *mut [u64; 2], value) };
+            memory::flush(at);
+        };
+        let [a, b, c, d] = table::DMA_BLOCKED;
+        let (given, beyond): (Vec<u64>, Vec<u64>) = (0..table::ENTRIES)
+            .filter(|id| first(*id) != [a, b])
+            .partition(|id| *id < old.entries);
+        let rest: Vec<u64> = (0..old.entries).filter(|id| !given.contains(id)).collect();
+        for ids in [&given, &rest] {
+            ids.iter().for_each(|id| put(*id, 0, [a, b]));
+            self.forget_all(f)?;
+            ids.iter().for_each(|id| put(*id, 1, [c, d]));
+            self.forget_all(f)?;
+            ids.iter().for_each(|id| put(*id, 0, first(*id)));
+            self.forget_all(f)?;
+        }
+        Ok(beyond.len())
+    }
+
     /// Forget every cached entry and translation.
     fn forget_all(&mut self, features: &Features) -> Result<(), String> {
         if features.invalidate_all {

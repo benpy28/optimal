@@ -1,7 +1,6 @@
 //! Tables built in a model memory, read back by a model unit that walks
 //! them from the root register the way the specification describes.
 
-use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 
@@ -12,7 +11,8 @@ use crate::vtd::build::Tables;
 
 /// Pages at made-up addresses; at most `left` more.
 pub struct Pages {
-    pub words: BTreeMap<u64, u64>,
+    /// As far as anything was written; the rest is zero.
+    words: Vec<u64>,
     next: u64,
     left: usize,
 }
@@ -20,7 +20,7 @@ pub struct Pages {
 impl Pages {
     pub fn new(left: usize) -> Pages {
         Pages {
-            words: BTreeMap::new(),
+            words: Vec::new(),
             next: 0x7_0000_0000,
             left,
         }
@@ -30,7 +30,8 @@ impl Pages {
             at % 8 == 0 && (0x7_0000_0000..self.next).contains(&at),
             "read of {at:#x}"
         );
-        self.words.get(&at).copied().unwrap_or(0)
+        let n = (at - 0x7_0000_0000) as usize / 8;
+        self.words.get(n).copied().unwrap_or(0)
     }
 }
 
@@ -51,7 +52,11 @@ impl Memory for Pages {
     }
     fn write(&mut self, phys: u64, value: u64) {
         self.get(phys);
-        self.words.insert(phys, value);
+        let n = (phys - 0x7_0000_0000) as usize / 8;
+        if n >= self.words.len() {
+            self.words.resize(n + 1, 0);
+        }
+        self.words[n] = value;
     }
 }
 
@@ -137,6 +142,10 @@ fn request(mem: &Pages, root: u64, source: u16, address: u64, write: bool) -> Op
     }
 }
 
+fn new(mem: &mut Pages, caps: &Caps) -> Option<Tables> {
+    Tables::new(mem, caps, crate::vtd::build::mode(caps))
+}
+
 /// The same for an AMD unit, from its device table base register. An entry
 /// with V or TV clear would let the request through, so that panics.
 fn amd_request(
@@ -210,7 +219,7 @@ fn rw(first: u64, last: u64) -> Range {
 fn hand_worked() {
     for scalable in [false, true] {
         let mut mem = Pages::new(100);
-        let mut t = Tables::new(&mut mem, &caps([true, false, false], 39, scalable, 4)).unwrap();
+        let mut t = new(&mut mem, &caps([true, false, false], 39, scalable, 4)).unwrap();
         assert_eq!(
             t.allow(&mut mem, 0xA0, &[rw(0x8A00_0000, 0x8A00_1FFF)]),
             Ok(())
@@ -262,7 +271,7 @@ fn hand_worked() {
 fn refusals() {
     let c = caps([true, false, false], 39, false, 4);
     let mut mem = Pages::new(1000);
-    let mut t = Tables::new(&mut mem, &c).unwrap();
+    let mut t = new(&mut mem, &c).unwrap();
     // Backwards; beyond 39 bits; and the last page below it.
     assert_eq!(
         t.allow(&mut mem, 1, &[rw(0x2000, 0x1000)]),
@@ -282,18 +291,18 @@ fn refusals() {
     }
     assert_eq!(t.allow(&mut mem, 16, &[]), Err(Refused::Domains));
     // The unit's own address width can be less than its tables'.
-    let mut t = Tables::new(&mut mem, &caps([false, true, false], 40, false, 4)).unwrap();
+    let mut t = new(&mut mem, &caps([false, true, false], 40, false, 4)).unwrap();
     assert_eq!(
         t.allow(&mut mem, 1, &[rw(1 << 40, 1 << 40)]),
         Err(Refused::Range)
     );
     // No table depth at all: still blocks, gives nothing.
-    let mut t = Tables::new(&mut mem, &caps([false; 3], 39, false, 4)).unwrap();
+    let mut t = new(&mut mem, &caps([false; 3], 39, false, 4)).unwrap();
     assert_eq!(t.allow(&mut mem, 1, &[rw(0, 1)]), Err(Refused::Range));
     // Scalable mode without second-stage tables is not used.
     let mut only = caps([true, false, false], 39, true, 4);
     only.scalable_second_stage = false;
-    let t = Tables::new(&mut mem, &only).unwrap();
+    let t = new(&mut mem, &only).unwrap();
     assert_eq!(t.mode(), crate::vtd::table::Mode::Legacy);
 }
 
@@ -387,7 +396,7 @@ fn out_of_memory_blocks() {
         let c = caps([false, true, false], 48, scalable, 8);
         for left in 0..20 {
             let mut mem = Pages::new(left);
-            let Some(mut t) = Tables::new(&mut mem, &c) else {
+            let Some(mut t) = new(&mut mem, &c) else {
                 assert_eq!(left, 0);
                 continue;
             };
@@ -455,7 +464,7 @@ proptest! {
         levels[depth] = true;
         let address_bits = [39, 48, 57][depth];
         let mut mem = Pages::new(10_000);
-        let mut t = Tables::new(&mut mem, &caps(levels, address_bits, scalable, 8)).unwrap();
+        let mut t = new(&mut mem, &caps(levels, address_bits, scalable, 8)).unwrap();
         for (&source, ranges) in &devices {
             let r: Vec<Range> = ranges.iter().map(|&(p, n, write)| Range {
                 first: (base + p) * 4096 + 7,

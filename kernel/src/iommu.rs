@@ -1,11 +1,11 @@
-//! The IOMMUs (Phase 1c, step 1c4b1): find every remapping unit the
+//! The IOMMUs (Phase 1c, step 1c4b): find every remapping unit the
 //! firmware tables list, read what it can do and what firmware left on,
 //! and work out which PCI functions, I/O APICs and HPETs it covers
 //! (`optimal_iommu`).
 //!
-//! [`init`] only reads registers. After `crate::dma` has quietened the
+//! [`init`] only reads registers (step 1c4b1). After `crate::dma` has quietened the
 //! devices, [`block`] turns the units on with every device's DMA blocked
-//! ([`intel`], [`amd`]).
+//! ([`intel`], [`amd`]), or takes over those firmware left on (1c4b2).
 
 use alloc::format;
 use alloc::string::String;
@@ -30,6 +30,8 @@ mod amd;
 mod intel;
 mod memory;
 
+#[cfg(feature = "ktest")]
+mod dirt;
 #[cfg(feature = "ktest")]
 mod edu;
 #[cfg(feature = "ktest")]
@@ -124,6 +126,10 @@ pub fn get() -> &'static Iommus {
 
 /// After `pci::init` (scopes are matched to the enumerated functions).
 pub fn init(info: &BootInfo) -> &'static Iommus {
+    #[cfg(feature = "ktest")]
+    if let Some(word) = crate::boot::arg(info.cmdline(), "iommudirt") {
+        dirt::apply(info, word);
+    }
     let mut i = Iommus {
         kind: Kind::None,
         units: Vec::new(),
@@ -598,7 +604,7 @@ pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
                 }
                 let table = tables.iter().find(|t| t.0 == u.segment);
                 match table.map(|t| t.1.clone()) {
-                    Some(Ok(t)) => amd::turn_on(u, t).map(Live::Amd),
+                    Some(Ok(t)) => amd::turn_on(info, u, t, &mut warnings).map(Live::Amd),
                     Some(Err(e)) => Err(e),
                     None => Err("no device table".into()),
                 }

@@ -26,8 +26,7 @@ pub const STATUS: u64 = 0x2020;
 /// Bytes of registers every IOMMU has.
 pub const REGISTER_BYTES: u64 = 16 << 10;
 
-/// What the control register can be told to turn on. As on Intel, there is
-/// no way to turn translation off.
+/// What the control register can be told to turn on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Enable {
     /// IommuEn: look every request up in the device table.
@@ -50,8 +49,23 @@ impl Enable {
     }
 }
 
-/// The control register with the event log off, the one thing that is ever
-/// turned off: a log that overflowed only starts again that way.
+/// The control register to set a unit up from: neither queue on, so that
+/// their base registers can be changed, and all else as it is.
+pub fn queues_off(control: u64) -> u64 {
+    control & !(1 << 2 | 1 << 12)
+}
+
+/// The control register to start a unit afresh from: [`queues_off`], what
+/// firmware asks for ([`control_from_flags`]), one device table and not
+/// several (DevTblSegEn, bits 36:34, clear), and IommuEn clear. For a unit
+/// that is on, that lets all DMA through until it is on again: only for one
+/// whose device table is lost.
+pub fn fresh(control: u64, flags: u8) -> u64 {
+    queues_off(control) & !(7 << 34 | 1) | control_from_flags(flags)
+}
+
+/// The control register with the event log off: a log that overflowed only
+/// starts again that way.
 pub fn event_log_off(control: u64) -> u64 {
     control & !(1 << 2)
 }
@@ -96,12 +110,15 @@ impl Status {
 pub struct Control {
     /// IommuEn: requests are looked up in the device table.
     pub enabled: bool,
+    /// DevTblSegEn: the device table is in several parts.
+    pub segmented: bool,
 }
 
 impl Control {
     pub fn decode(v: u64) -> Control {
         Control {
             enabled: v & 1 != 0,
+            segmented: v >> 34 & 7 != 0,
         }
     }
 }

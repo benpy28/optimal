@@ -60,6 +60,37 @@ pub fn allowed(i: &Iommus) -> Option<Allowed> {
     })
 }
 
+/// The first edu device, given `ranges`, before the units are known.
+pub fn first(ranges: Vec<Range>) -> Allowed {
+    let (segment, f) = devices().next().expect("no edu device");
+    let id = f.bdf.routing_id();
+    Allowed {
+        source: Source { segment, id },
+        requesters: alloc::vec![id],
+        unit: 0,
+        ranges,
+        refused: None,
+    }
+}
+
+static REACHED: Once<u64> = Once::new();
+
+/// Let the first edu device write a page of its own choice, which has to
+/// arrive, and return that page. The test tries it again later.
+pub fn reach_through_firmware_tables() -> u64 {
+    let (segment, f) = devices().next().expect("no edu device");
+    let page = frames::alloc(0).unwrap();
+    let edu = Edu::map(segment, f);
+    let pci = crate::pci::get();
+    let off = pci.read(segment, f.bdf, COMMAND_STATUS) as u16;
+    pci.set_command(segment, f.bdf, off | command::BUS_MASTER);
+    fill(page, 0xA5);
+    edu.write_ram(page);
+    assert_eq!(holds(page), Some(0));
+    pci.set_command(segment, f.bdf, off);
+    *REACHED.set(page)
+}
+
 struct Edu {
     regs: u64,
 }
@@ -188,6 +219,13 @@ ktest!(iommu_blocks_a_real_devices_dma, {
             assert!(write == is_write || garbled(last));
         };
         recorded(secret, true);
+        // Nor a page it reached before the kernel took the unit over.
+        if let Some(&page) = REACHED.get() {
+            fill(page, 0xA5);
+            edu.write_ram(page);
+            assert_eq!(holds(page), Some(0xA5));
+            recorded(page, true);
+        }
 
         // It can't write the page it may only read. (Tried first: once
         // QEMU has the page cached it blocks the write but records nothing.)

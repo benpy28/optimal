@@ -6,18 +6,19 @@
 //! `super::allowed` names. Interrupt messages are not DMA and still pass:
 //! remapping them is step 1c4b3.
 //!
-//! A unit the firmware left on is left as it is, with a warning: taking
-//! one over has rules of its own and is a later step.
+//! A unit the firmware left on stays on while it is taken over: it is
+//! pointed at the kernel's root table, in the format its old one had
+//! (that can't change while it is on), and then told to forget everything.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use optimal_iommu::ring::Commands;
-use optimal_iommu::vtd::build::Tables;
+use optimal_iommu::vtd::build::{self, Tables};
 use optimal_iommu::vtd::fault::{self, Fault};
 use optimal_iommu::vtd::queue::{self, Invalidate, Scope, Width};
-use optimal_iommu::vtd::table::Mode;
+use optimal_iommu::vtd::table::{Mode, read_root_register};
 use optimal_iommu::vtd::{self, Command};
 use optimal_mm::PAGE_SIZE;
 
@@ -59,28 +60,50 @@ fn command(regs: Regs, c: Command) -> Result<(), String> {
 /// Turn a unit on. On an error before the last step it is as the firmware
 /// left it, translating nothing.
 pub fn turn_on(unit: &Unit, allowed: &mut [Allowed]) -> Result<Live, String> {
-    let Some((regs, State::Vtd { caps, status, .. })) = &unit.state else {
+    turn_on_in(unit, allowed, None)
+}
+
+/// The same, with tables in `mode` if the unit is off and that is given.
+pub fn turn_on_in(
+    unit: &Unit,
+    allowed: &mut [Allowed],
+    mode: Option<Mode>,
+) -> Result<Live, String> {
+    let Some((regs, State::Vtd { caps, .. })) = &unit.state else {
         return Err("its registers can't be used".into());
     };
     let (regs, caps) = (*regs, *caps);
-    if status.translation || status.queued_invalidation || status.interrupt_remapping {
-        return Err("firmware left it on, and the kernel can't take it over yet".into());
-    }
     if !caps.queued_invalidation {
         return Err("it has no invalidation queue".into());
     }
+    let left = vtd::Status::decode(regs.read32(vtd::GLOBAL_STATUS));
+    let mode = if left.translation {
+        // In abort-DMA mode it blocks everything, for good.
+        read_root_register(regs.read64(vtd::ROOT_TABLE))
+            .ok_or("firmware left it on in a mode without tables")?
+            .1
+    } else {
+        mode.unwrap_or(build::mode(&caps))
+    };
     const NO_MEMORY: &str = "no memory for its tables";
     let mut pages = Pages;
-    let mut tables = Tables::new(&mut pages, &caps).ok_or(NO_MEMORY)?;
+    let mut tables = Tables::new(&mut pages, &caps, mode).ok_or(NO_MEMORY)?;
     super::allow_all(allowed, |id, ranges| tables.allow(&mut pages, id, ranges));
     let root = tables.root_register().ok_or("root table out of reach")?;
-    let width = match tables.mode() {
+    let width = match mode {
         Mode::Legacy => Width::Narrow,
         Mode::Scalable => Width::Wide,
     };
     let mut queue = Queue::new(width).ok_or(NO_MEMORY)?;
     let address = queue::address_register(queue.phys, 0, width).ok_or("queue out of reach")?;
 
+    if left.queued_invalidation {
+        // Its address can only change while it is off, and it goes off only
+        // once it has done everything in it. (One that has stopped on an
+        // error never does; then there is nothing to wait for.)
+        until(|| regs.read64(vtd::QUEUE_HEAD) == regs.read64(vtd::QUEUE_TAIL));
+        command(regs, Command::DisableQueue)?;
+    }
     if caps.write_buffer_flush {
         command(regs, Command::FlushWriteBuffer)?;
     }
@@ -93,7 +116,7 @@ pub fn turn_on(unit: &Unit, allowed: &mut [Allowed]) -> Result<Live, String> {
     command(regs, Command::EnableQueue)?;
     // In this order: what each kind caches is found through the one before.
     queue.submit(regs, Invalidate::Contexts(Scope::All))?;
-    if tables.mode() == Mode::Scalable {
+    if mode == Mode::Scalable {
         queue.submit(regs, Invalidate::Pasids(Scope::All))?;
     }
     queue.submit(regs, Invalidate::Translations(Scope::All))?;

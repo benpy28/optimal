@@ -133,7 +133,8 @@ impl Status {
 }
 
 /// What the global command register can be told. Turning translation (or
-/// anything else) off is left out on purpose: the kernel never does it.
+/// anything else that blocks something) off is left out on purpose: the
+/// kernel never does it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// TE: translate DMA through the root table.
@@ -144,6 +145,9 @@ pub enum Command {
     FlushWriteBuffer,
     /// QIE: read commands from the invalidation queue.
     EnableQueue,
+    /// QIE cleared: the queue firmware left on stops, so that its address
+    /// can be changed.
+    DisableQueue,
 }
 
 impl Command {
@@ -153,14 +157,15 @@ impl Command {
             Command::EnableTranslation => 1 << 31,
             Command::SetRootTable => 1 << 30,
             Command::FlushWriteBuffer => 1 << 27,
-            Command::EnableQueue => 1 << 26,
+            Command::EnableQueue | Command::DisableQueue => 1 << 26,
         }
     }
     /// Does the global status register say it is done? The status bit
-    /// becomes 1 for everything but the write buffer flush, whose bit is 1
-    /// while it runs.
+    /// becomes 1, but 0 for turning the queue off, and for the write buffer
+    /// flush, whose bit is 1 while it runs.
     pub fn done(self, gsts: u32) -> bool {
-        (gsts & self.bit() != 0) != (self == Command::FlushWriteBuffer)
+        (gsts & self.bit() != 0)
+            != matches!(self, Command::FlushWriteBuffer | Command::DisableQueue)
     }
 }
 
@@ -174,7 +179,10 @@ const KEEPS: u32 = 1 << 31 | 1 << 28 | 1 << 26 | 1 << 25 | 1 << 23;
 /// repeated. They are left out by naming the bits to keep, not with the
 /// specification's mask, which its revision 5.0 changed.
 pub fn command(gsts: u32, c: Command) -> u32 {
-    gsts & KEEPS | c.bit()
+    match c {
+        Command::DisableQueue => gsts & KEEPS & !c.bit(),
+        _ => gsts & KEEPS | c.bit(),
+    }
 }
 
 /// Are the protected memory regions on (PRS)?

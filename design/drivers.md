@@ -339,7 +339,12 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   reprogrammed while IommuEn=1, the core keeps the inherited device table
   (its pages stay reserved for the life of the boot) and rewrites its
   entries in place, the firmware display's scanout range and the RMRRs
-  mapped first, invalidating each entry after its write. Optimal Boot
+  mapped first, with an invalidation between the steps of each write
+  (below). If the memory map gives that table's memory to the kernel as
+  free, the kernel has written over it by the time it looks, and what the
+  unit lets through is chance: only then is IommuEn cleared, and set again
+  with the kernel's own table, after bus mastering is off on every device
+  that isn't a named exception, with a warning in the boot log. Optimal Boot
   builds its tables in the mode the kernel will choose (next bullet), so a
   loader hand-off never forces the kernel into the other mode.
 - **Translation mode, PASID and PRI.** On Intel, with translation off at

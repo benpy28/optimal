@@ -55,8 +55,9 @@ ktest!(iommu_covers_every_function_and_io_apic, {
 });
 
 // Reading the registers again gives what boot saw. The firmware left the
-// units off; the kernel has turned them on since.
+// units off (unless the test had them left on, `super::dirt`); the kernel has turned them on since.
 ktest!(iommu_registers_read_back, {
+    let left = crate::boot::arg(crate::bootinfo::get().cmdline(), "iommudirt").is_some();
     for u in &get().units {
         let (r, state) = u.state.as_ref().unwrap();
         match state {
@@ -68,13 +69,16 @@ ktest!(iommu_registers_read_back, {
                 assert_eq!(*caps, again);
                 assert!(caps.levels3 || caps.levels4 || caps.levels5);
                 assert!(caps.queued_invalidation);
-                assert!(!status.translation && !status.interrupt_remapping);
+                assert_eq!(
+                    (status.translation, status.interrupt_remapping),
+                    (left, false)
+                );
                 let now = vtd::Status::decode(r.read32(vtd::GLOBAL_STATUS));
                 assert!(now.translation && now.queued_invalidation);
                 assert!(!now.interrupt_remapping);
             }
             State::AmdVi { control, .. } => {
-                assert!(!control.enabled);
+                assert_eq!(control.enabled, left);
                 let now = amdvi::Control::decode(r.read64(amdvi::CONTROL));
                 assert!(now.enabled);
                 let s = amdvi::Status::decode(r.read64(amdvi::STATUS));

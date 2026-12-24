@@ -38,20 +38,21 @@ pub struct Tables {
 }
 
 impl Tables {
-    /// A root table that blocks everything. `None` without memory.
-    pub fn new(mem: &mut impl Memory, caps: &Caps) -> Option<Tables> {
+    /// A root table that blocks everything, in the format [`mode`] picks, or
+    /// the one a unit that is already on has. `None` without memory.
+    pub fn new(mem: &mut impl Memory, caps: &Caps, mode: Mode) -> Option<Tables> {
         // The shallowest that reaches all RAM of nearly every PC, 4 levels
         // (48 bits); else what there is.
         let levels = [(4, caps.levels4), (5, caps.levels5), (3, caps.levels3)]
             .into_iter()
-            .find(|l| l.1)
+            .find(|l| l.1 && (mode == Mode::Legacy || caps.scalable_second_stage))
             .map(|l| l.0);
         let bits = levels.map_or(0, |l| {
             (12 + 9 * u32::from(l)).min(u32::from(caps.address_bits))
         });
         Some(Tables {
             root: mem.page()?,
-            mode: mode(caps),
+            mode,
             levels,
             // No table entry holds an address of 2^52 or more.
             end: 1 << bits.min(52),

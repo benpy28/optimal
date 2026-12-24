@@ -37,6 +37,8 @@ fn vtd_commands_hand_worked() {
     // Translation on and a root table set once before (RTPS stays 1):
     // turning the queue on neither drops TE nor sets the table again.
     assert_eq!(vtd::command(0xC000_0000, EnableQueue), 0x8400_0000);
+    // Turning it off drops QIE alone.
+    assert_eq!(vtd::command(!0, DisableQueue), 0x9280_0000);
 }
 
 #[test]
@@ -53,6 +55,7 @@ fn vtd_command_done() {
     assert_eq!(vtd::FAULT_INTERRUPT_MASKED, 0x8000_0000);
     // WBFS is 1 while the flush runs.
     assert!(FlushWriteBuffer.done(!(1 << 27)) && !FlushWriteBuffer.done(1 << 27));
+    assert!(DisableQueue.done(!(1 << 26)) && !DisableQueue.done(1 << 26));
 }
 
 #[test]
@@ -193,6 +196,12 @@ fn amdvi_control_and_status_hand_worked() {
         assert_eq!(e.with(1 << 40), 1 << 40 | e.with(0));
     }
     assert_eq!(amdvi::event_log_off(!0), !4);
+    // Bits 2 and 12; and 36:34 and 0 as well, with PassPW (8) asked for.
+    assert_eq!(amdvi::queues_off(!0), !0x1004);
+    assert_eq!(amdvi::fresh(!0, 0), !0x1C_0000_1005);
+    assert_eq!(amdvi::fresh(0x1005, 2), 0x100);
+    assert!((34..37).all(|b| amdvi::Control::decode(1 << b).segmented));
+    assert!(!amdvi::Control::decode(!(7 << 34)).segmented);
     // IVHD flags: HtTunEn 0, PassPW 1, ResPassPW 2, Isoc 3, Coherent 5 are
     // control bits 1, 8, 9, 11, 10. IotlbSup, PrefSup and PPRSup (4, 6, 7)
     // say what the unit has, and set nothing.
