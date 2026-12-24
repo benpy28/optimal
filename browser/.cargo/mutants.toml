@@ -32,7 +32,7 @@ exclude_re = [
     # for every frame (the mutant), not only the cached ones, finds nothing
     # more: only descendant and subsequent-sibling searches are stored, and
     # the key holds the selector, so a lookup for any other search misses and the search runs as before. Equivalent. Line-pinned.
-    "selectors/src/matching\\.rs:681:28: replace match guard cached\\(i\\) with true in Matcher<'c, E>::leftwards",
+    "selectors/src/matching\\.rs:678:28: replace match guard cached\\(i\\) with true in Matcher<'c, E>::leftwards",
     # selectors matching, Matcher::leftwards: the restart results only cut
     # the search short. Without the (RestartDescendant, SubsequentSibling)
     # arm, the sibling loop goes on trying earlier siblings, which all fail
@@ -42,8 +42,8 @@ exclude_re = [
     # an ancestor chain that has already failed. Same results, more work;
     # the differential test against the full-backtracking model checks the
     # results and the scaling test the cost. Equivalent. Line-pinned.
-    "selectors/src/matching\\.rs:705:21: delete match arm \\(Res::RestartDescendant, Combinator::SubsequentSibling\\) in Matcher<'c, E>::leftwards",
-    "selectors/src/matching\\.rs:728:21: delete match arm Combinator::Descendant \\| Combinator::Child in Matcher<'c, E>::leftwards",
+    "selectors/src/matching\\.rs:702:21: delete match arm \\(Res::RestartDescendant, Combinator::SubsequentSibling\\) in Matcher<'c, E>::leftwards",
+    "selectors/src/matching\\.rs:725:21: delete match arm Combinator::Descendant \\| Combinator::Child in Matcher<'c, E>::leftwards",
     # style value matcher, state(): the position is shifted above the
     # comma bits (0 to 3) and the bang bit (4), so the three parts share no
     # bits and `^` gives the same number as `|`. Equivalent. Line-pinned.

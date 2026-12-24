@@ -376,7 +376,7 @@ enum View {
     /// As the pseudo-element that represents them, from the pseudo-classes
     /// after `::slotted()` or `::part()`: tree structure, `:has()`,
     /// `:scope` and the `:host` family never match (css-pseudo-4 section
-    /// 5), and there are no parents or siblings.
+    /// 5). Combinators can't be written there.
     Pseudo,
 }
 
@@ -615,9 +615,6 @@ impl<'c, E: Element> Matcher<'c, E> {
 
     fn parent(&self, n: &Node<E>) -> Option<Node<E>> {
         let Node::El(e) = n else { return None };
-        if self.view == View::Pseudo {
-            return None;
-        }
         if let Some(p) = e.parent_element() {
             return Some(Node::El(p));
         }
@@ -634,8 +631,8 @@ impl<'c, E: Element> Matcher<'c, E> {
 
     fn prev_sibling(&self, n: &Node<E>) -> Option<Node<E>> {
         match n {
-            Node::El(e) if self.view != View::Pseudo => e.prev_sibling_element().map(Node::El),
-            _ => None,
+            Node::El(e) => e.prev_sibling_element().map(Node::El),
+            Node::Root => None,
         }
     }
 
@@ -1369,11 +1366,11 @@ impl<'c, E: Element> Matcher<'c, E> {
     /// element it started from and those on the way that share it.
     fn settle(&self, key: SelKey, c: Combinator, s: &HasSearch<E>, result: bool) {
         self.learn(key, s.i, s.from.clone(), result);
-        // The elements between `from` and `at`: the ancestors of `at`, if
-        // it was found (otherwise the walk ended back at `from`), or its
-        // earlier siblings.
+        // The elements between `from` and `at`: the ancestors of `at` (none if
+        // nothing was found: the walk then ended at a child of `from`), or
+        // its earlier siblings.
         let step = |e: &E| match c {
-            Combinator::Descendant if result => e.parent_element(),
+            Combinator::Descendant => e.parent_element(),
             Combinator::SubsequentSibling => e.prev_sibling_element(),
             _ => s.from.clone(),
         };

@@ -220,6 +220,33 @@ fn host_functions_see_the_host_in_its_own_tree() {
     assert!(inner(":host(x-a)").is_empty());
 }
 
+/// The default namespace doesn't keep the host from matching (selectors-4,
+/// "Featureless Elements"), but applies to the argument of `:host()`, where
+/// the host is an element in a namespace: also inside `:is()`, whose
+/// exception is for its own subject only (4.2).
+#[test]
+fn default_namespace_and_the_host() {
+    let p = page();
+    let mut ns = Namespaces::new();
+    ns.set_default("urn:x");
+    let cx = MatchContext::new();
+    for (s, want) in [
+        (":host", true),
+        (":is(:host)", true),
+        ("*|*:host", false),
+        (":host(.host)", false),
+        (":host(*|*.host)", true),
+        (":host(:is(.host))", false),
+        (":host(*|*:is(.host))", true),
+        (":is(:host(.host))", false),
+        (":is(:host(*|*.host))", true),
+    ] {
+        let list = optimal_selectors::parse_selector(s, &ns).unwrap();
+        let session = MatchSession::in_shadow_tree(&cx, El::new(&p.t, p.a));
+        assert_eq!(session.matches(&list, &El::new(&p.t, p.a)), want, "{s}");
+    }
+}
+
 #[test]
 fn scope_in_a_shadow_tree() {
     let p = page();
