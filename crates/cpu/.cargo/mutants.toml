@@ -1,0 +1,11 @@
+# cargo-mutants settings for optimal-cpu.
+#
+# Excluded on purpose, all in src/tables.rs: `replace | with ^` in the two
+# constants for selectors, segment, flat32, tss_descriptor and
+# Gate::interrupt. Each of those ORs joins fields of a descriptor or selector
+# that have bits of their own (Intel SDM Vol. 3A, figures 3-6, 3-8, 7-4 and
+# 6-8), and on disjoint bits OR and XOR give the same value. The values
+# themselves are pinned by hand-worked ones in src/suite/tables.rs.
+exclude_re = [
+    "src/tables\\.rs:.*replace \\| with \\^( in (segment|flat32|tss_descriptor|Gate::interrupt))?$",
+]

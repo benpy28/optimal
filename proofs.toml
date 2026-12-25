@@ -30,8 +30,8 @@
 #
 # Not checked by these: the kernel builds the same sources with core's atomics
 # and cells in place of loom's, and its own way to turn interrupts off (the
-# model's is crates/sync/src/model.rs). One CPU and one interrupt each; more CPUs come with
-# Phase 2.
+# model's is crates/sync/src/model.rs). One CPU and one
+# interrupt each, but for crate "cpu", whose threads are CPUs.
 
 [[loom]]
 crate = "sync"
@@ -219,6 +219,44 @@ what = "map writes the entry in two steps"
 file = "src/paging.rs"
 edits = [["        mem.write(table, index(virt, leaf), e);", "        mem.write(table, index(virt, leaf), PRESENT);\n        mem.swap(table, index(virt, leaf), e);"]]
 fails = "left == right"
+
+[[loom]]
+crate = "cpu"
+test = "nobody_uses_a_page_after_its_shootdown"
+target = "1s"
+preemptions = "3"
+states = ["cached before", "never cached"]
+
+[[loom.bug]]
+what = "a CPU answers before it has flushed"
+file = "src/shootdown.rs"
+edits = [["        flush(\n", "        mine.0.store(number, Ordering::Release);\n        flush(\n"]]
+fails = "Causality violation"
+
+[[loom.bug]]
+what = "the request can be seen before the change it is about"
+file = "src/shootdown.rs"
+edits = [["self.number.store(number, Ordering::Release);", "self.number.store(number, Ordering::Relaxed);"]]
+fails = "left == right"
+
+[[loom]]
+crate = "cpu"
+test = "a_late_cpu_is_in_or_out"
+target = "3a"
+preemptions = "unlimited"
+states = ["given up", "in"]
+
+[[loom.bug]]
+what = "a stage is looked at and then set"
+file = "src/start.rs"
+edits = [["""        self.0
+            .compare_exchange(from as u32, to as u32, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()""", """        let there = self.0.load(Ordering::Acquire) == from as u32;
+        if there {
+            self.0.store(to as u32, Ordering::Release);
+        }
+        there"""]]
+fails = "in, and given up"
 
 # Kani: every input within what `covers` says. scripts/kani-tests.py fails if
 # a proof fails, one of its covers can't be reached, one isn't listed, or a
