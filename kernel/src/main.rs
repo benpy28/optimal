@@ -24,6 +24,7 @@ mod iommu;
 mod irq;
 #[cfg(feature = "ktest")]
 mod ktest;
+mod limine;
 mod microcode;
 mod mm;
 mod pci;
@@ -61,7 +62,7 @@ extern "C" fn kmain() -> ! {
     if !boot::BASE_REVISION.is_supported() {
         panic!("bootloader does not support the Limine base revision we need");
     }
-    if let Some(info) = boot::BOOTLOADER_INFO.get_response() {
+    if let Some(info) = boot::BOOTLOADER_INFO.get() {
         crate::println!("bootloader: {} {}", info.name(), info.version());
     }
     let info = bootinfo::capture();

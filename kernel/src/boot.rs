@@ -1,75 +1,52 @@
-//! Limine boot protocol requests. Limine fills in the responses before it
-//! jumps to `kmain`.
+//! What the kernel asks the bootloader for (the Limine boot protocol,
+//! `crate::limine`). The bootloader fills in the answers before it jumps to
+//! `kmain`.
 
-use limine::BaseRevision;
-use limine::paging;
-use limine::request::{
-    BootloaderInfoRequest, ExecutableAddressRequest, ExecutableCmdlineRequest, FramebufferRequest,
-    HhdmRequest, MemoryMapRequest, ModuleRequest, PagingModeRequest, RequestsEndMarker,
-    RequestsStartMarker, RsdpRequest,
+use crate::limine::{
+    self, BaseRevision, BootloaderInfo, Cmdline, ExecutableAddress, Framebuffers, Hhdm, MemoryMap,
+    Modules, PAGING_4_LEVEL, PagingMode, Request, Rsdp,
 };
 
-#[used]
-#[unsafe(link_section = ".requests")]
-pub static BASE_REVISION: BaseRevision = BaseRevision::new();
+macro_rules! requests {
+    ($($(#[$doc:meta])* $name:ident: $of:ty = $value:expr;)*) => {$(
+        $(#[$doc])*
+        #[used]
+        #[unsafe(link_section = ".requests")]
+        pub static $name: $of = $value;
+    )*};
+}
 
-#[used]
-#[unsafe(link_section = ".requests")]
-pub static BOOTLOADER_INFO: BootloaderInfoRequest = BootloaderInfoRequest::new();
-
-#[used]
-#[unsafe(link_section = ".requests")]
-pub static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
-
-#[used]
-#[unsafe(link_section = ".requests")]
-pub static MEMORY_MAP: MemoryMapRequest = MemoryMapRequest::new();
-
-#[used]
-#[unsafe(link_section = ".requests")]
-pub static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
-
-#[used]
-#[unsafe(link_section = ".requests")]
-pub static HHDM: HhdmRequest = HhdmRequest::new();
-
-#[used]
-#[unsafe(link_section = ".requests")]
-pub static EXECUTABLE_ADDRESS: ExecutableAddressRequest = ExecutableAddressRequest::new();
-
-/// Where the firmware's ACPI RSDP is (none on machines without ACPI).
-#[used]
-#[unsafe(link_section = ".requests")]
-pub static RSDP: RsdpRequest = RsdpRequest::new();
-
-/// Files loaded beside the kernel. The only one it knows is the CPU
-/// microcode, marked by its string (crate::bootinfo).
-#[used]
-#[unsafe(link_section = ".requests")]
-pub static MODULES: ModuleRequest = ModuleRequest::new();
-
-/// 4-level paging, asked for explicitly: the kernel's page tables are
-/// 4-level until LA57 support lands.
-#[used]
-#[unsafe(link_section = ".requests")]
-pub static PAGING_MODE: PagingModeRequest = PagingModeRequest::new()
-    .with_mode(paging::Mode::FOUR_LEVEL)
-    .with_max_mode(paging::Mode::FOUR_LEVEL)
-    .with_min_mode(paging::Mode::FOUR_LEVEL);
+requests! {
+    BASE_REVISION: BaseRevision = BaseRevision::new(3);
+    BOOTLOADER_INFO: Request<BootloaderInfo> = Request::new([]);
+    FRAMEBUFFER: Request<Framebuffers> = Request::new([]);
+    MEMORY_MAP: Request<MemoryMap> = Request::new([]);
+    CMDLINE: Request<Cmdline> = Request::new([]);
+    HHDM: Request<Hhdm> = Request::new([]);
+    EXECUTABLE_ADDRESS: Request<ExecutableAddress> = Request::new([]);
+    /// Where the firmware's ACPI RSDP is (none on machines without ACPI).
+    RSDP: Request<Rsdp> = Request::new([]);
+    /// Files loaded beside the kernel. The only one it knows is the CPU
+    /// microcode, marked by its string (crate::bootinfo).
+    MODULES: Request<Modules> = Request::new([]);
+    /// 4-level paging and nothing else: the kernel's page tables are
+    /// 4-level until LA57 support lands.
+    PAGING_MODE: Request<PagingMode, 3> = Request::new([PAGING_4_LEVEL; 3]);
+}
 
 #[used]
 #[unsafe(link_section = ".requests_start_marker")]
-static _START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
+static _START_MARKER: [u64; 4] = limine::START_MARKER;
 
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
-static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
+static _END_MARKER: [u64; 2] = limine::END_MARKER;
 
 /// The kernel command line from limine.conf, or "" if none.
 pub fn cmdline() -> &'static str {
     CMDLINE
-        .get_response()
-        .and_then(|r| r.cmdline().to_str().ok())
+        .get()
+        .and_then(|r| r.text().to_str().ok())
         .unwrap_or("")
 }
 
