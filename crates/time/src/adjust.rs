@@ -9,8 +9,9 @@
 //! - 0: nothing to do.
 //! - 1 to 2^31 - 1: kept, and reported. A small positive offset is a
 //!   correction firmware may have made on purpose (sockets lined up), and
-//!   undoing it on one CPU alone would break what it lined up. Other CPUs
-//!   are compared with the boot CPU when they are brought up.
+//!   undoing it on one CPU alone would break what it lined up. The other
+//!   CPUs' counters are compared with the boot CPU's as they start
+//!   (optimal_cpu::step).
 //! - Negative, or 2^31 or more: set to 0, with a warning. Negative values
 //!   from firmware have been reported to stop TSC-deadline interrupts
 //!   (a Dell T7810 BIOS, 2016, found by Linux); values past 2^31 are

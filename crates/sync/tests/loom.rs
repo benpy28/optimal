@@ -13,7 +13,10 @@
 
 use loom::sync::Arc;
 use optimal_sync::model::{OneCpu, explore, interrupt, reached};
-use optimal_sync::{IrqSpinLock, Once, Seq};
+use optimal_sync::{IrqSpinLock, Level, Once, Seq};
+
+const FIRST: Level = Level::new(0);
+const SECOND: Level = Level::new(1);
 
 type Lock<T> = IrqSpinLock<T, OneCpu>;
 
@@ -24,7 +27,7 @@ fn a_lock_keeps_the_handler_out() {
     explore(
         &["handler first", "handler between", "handler last"],
         || {
-            let n = Arc::new(Lock::new(Vec::new()));
+            let n = Arc::new(Lock::new(FIRST, Vec::new()));
             let h = {
                 let n = n.clone();
                 interrupt(move || n.lock().push('h'))
@@ -47,7 +50,7 @@ fn a_lock_keeps_the_handler_out() {
 #[test]
 fn nested_locks_keep_interrupts_off() {
     explore(&["handler first", "handler last"], || {
-        let locks = Arc::new((Lock::new(0), Lock::new(0)));
+        let locks = Arc::new((Lock::new(FIRST, 0), Lock::new(SECOND, 0)));
         let h = {
             let locks = locks.clone();
             interrupt(move || {
@@ -93,7 +96,7 @@ fn once_is_whole_or_absent() {
 #[test]
 fn a_reader_never_sees_half_a_change() {
     explore(&["old", "new", "read again"], || {
-        let seq = Arc::new(Seq::<2, OneCpu>::new([1, 10]));
+        let seq = Arc::new(Seq::<2, OneCpu>::new(FIRST, [1, 10]));
         let h = {
             let seq = seq.clone();
             interrupt(move || assert!(seq.writer().change(|| Some([2, 20]))))
@@ -117,7 +120,7 @@ fn a_reader_never_sees_half_a_change() {
 #[test]
 fn a_handler_never_waits_for_a_change() {
     explore(&["old", "new"], || {
-        let seq = Arc::new(Seq::<2, OneCpu>::new([1, 10]));
+        let seq = Arc::new(Seq::<2, OneCpu>::new(FIRST, [1, 10]));
         let h = {
             let seq = seq.clone();
             interrupt(move || {

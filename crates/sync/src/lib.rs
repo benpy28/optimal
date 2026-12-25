@@ -25,10 +25,12 @@ mod cell;
 #[cfg(loom)]
 pub mod model;
 mod once;
+pub mod order;
 mod seq;
 mod spin;
 
 pub use once::Once;
+pub use order::Level;
 pub use seq::{Seq, Words, Writer};
 pub use spin::{IrqSpinGuard, IrqSpinLock};
 
@@ -37,7 +39,7 @@ use core::sync::atomic;
 #[cfg(loom)]
 use loom::sync::atomic;
 
-/// This CPU's interrupts.
+/// This CPU's interrupts, and what it keeps of the locks it holds.
 pub trait Interrupts {
     /// Turns them off. Were they on?
     fn disable() -> bool;
@@ -45,6 +47,13 @@ pub trait Interrupts {
     fn enable();
     /// Once per turn of a loop that waits for another CPU.
     fn wait();
+    /// A lock of this level is about to be waited for, with interrupts off:
+    /// the place to check the order ([`order`]).
+    #[inline(always)]
+    fn taking(_level: Level) {}
+    /// It is open again; interrupts are still off.
+    #[inline(always)]
+    fn released(_level: Level) {}
 }
 
 /// loom's atomics and cells can't be made in a constant.
