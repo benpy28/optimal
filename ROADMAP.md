@@ -120,7 +120,7 @@ written own/effective (for example "P/T" or "T/T")
 #### What Phase 1 still lacks
 The kernel boots, handles its exceptions, manages memory, keeps time, blocks devices with the IOMMU and draws its own console, but the list above isn't finished. Work on Phase 2 starts before all of it is, and Phase 1 isn't called done until this list is empty. `scripts/core-rules.py` holds the two ratchets named here, which may only shrink.
 - **Shipped image:** the ISO still carries stock, unsigned Limine with no enrolled config, there is no CI check for the enrolment, and no test refuses an old signed image through a dbx entry.
-- **KASLR and boot time:** neither the entropy estimates, nor the 95 distinct bases in 100 boots, nor the 300 ms bound has been measured.
+- **KASLR and boot time:** the kernel's own base is still the one Limine picks in the top 2 GiB, not one of its own out of 2^16 slots, and its random numbers are RDRAND or, without it, a few timestamps. Neither the entropy estimates, nor the 95 distinct bases in 100 boots, nor the 300 ms bound has been measured.
 - **Hostile device:** DMA across the firmware hand-off, and the boot DMA window report.
 - **Proofs:** Kani runs on `crates/mm` only, so target 10 and most of target 3a are open; Miri runs on `crates/sync` only; target 3c has no compile-fail tests; there is no axiom ledger.
 - **AML:** no interpreter, so no PCI config filter and no hostile DSDT test. Nothing in Phase 2 needs it.
