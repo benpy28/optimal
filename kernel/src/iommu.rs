@@ -818,6 +818,9 @@ fn log_fault(n: usize, f: &Fault) {
 pub fn report_blocking(b: &Blocking) {
     let i = get();
     if i.kind == Kind::None {
+        crate::println!(
+            "boot DMA window: open; with no IOMMU, a device's own bridge is all that can stop it"
+        );
         return;
     }
     let mut warnings = b.warnings.len();
@@ -850,5 +853,44 @@ pub fn report_blocking(b: &Blocking) {
     crate::println!(
         "iommu: blocking DMA with {on} of {of} units; {reach} devices reach memory reserved for them; {warnings} warnings"
     );
+    report_window(i, on == of);
     remap::report();
+}
+
+/// Whether devices could reach memory between the firmware and now
+/// (design/threat-model.md, "boot DMA window"). A unit the firmware left on
+/// is only that: what its tables or registers let through isn't looked at.
+fn report_window(i: &Iommus, blocking: bool) {
+    let guarded = |u: &Unit| match &u.state {
+        Some((
+            _,
+            State::Vtd {
+                status,
+                protected_memory,
+                ..
+            },
+        )) => status.translation || *protected_memory,
+        Some((_, State::AmdVi { control, .. })) => control.enabled,
+        None => false,
+    };
+    let left_on = i.units.iter().filter(|u| guarded(u)).count();
+    let of = i.units.len();
+    if left_on == of {
+        crate::println!(
+            "boot DMA window: the firmware left all {of} units on; what they let through is not checked"
+        );
+    } else if !blocking {
+        crate::println!("boot DMA window: open; not every unit blocks DMA");
+    } else if let Some(us) = crate::since_entry_us() {
+        crate::println!(
+            "boot DMA window: open until {} ms after the kernel's entry; the firmware left {} of {of} units off",
+            us.div_ceil(1000),
+            of - left_on
+        );
+    } else {
+        crate::println!(
+            "boot DMA window: open until now; the firmware left {} of {of} units off",
+            of - left_on
+        );
+    }
 }

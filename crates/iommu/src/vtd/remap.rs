@@ -108,11 +108,11 @@ impl Table {
     }
 
     /// Block an entry. The unit must be told to forget it before
-    /// [`Table::fill`] gives it new contents.
+    /// [`Table::fill`] gives it new contents. The other word stays till then:
+    /// it says who may use the entry, and the unit may have read the old
+    /// first word already.
     pub fn block(&self, mem: &mut impl Memory, index: u16) {
-        let at = self.at(index);
-        mem.write(at, 0);
-        mem.write(at + 8, 0);
+        mem.write(self.at(index), 0);
     }
 
     /// Fill in a blocked entry. The half with the present bit is written

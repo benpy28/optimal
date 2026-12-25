@@ -167,9 +167,10 @@ fn half_a_context_never_counts() {
         fn read(&self, phys: u64) -> u64 {
             self.0.read(phys)
         }
-        fn write(&mut self, phys: u64, value: u64) {
+        fn flush(&mut self, _: u64) {}
+        fn store(&mut self, phys: u64, value: u64) {
             self.1.push((phys, value));
-            self.0.write(phys, value);
+            self.0.store(phys, value);
         }
     }
     let c = caps([true, false, false], 39, false, 8);
@@ -185,10 +186,7 @@ fn half_a_context_never_counts() {
     // domain's top table.
     let at = 0x7_0000_2010;
     let high = 1 | u64::from(d.id) << 8;
-    assert_eq!(
-        mem.1,
-        [(at + 8, high), (at, d.top() | 1), (at, 0), (at + 8, 0)]
-    );
+    assert_eq!(mem.1, [(at + 8, high), (at, d.top() | 1), (at, 0)]);
 }
 
 #[test]

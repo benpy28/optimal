@@ -230,7 +230,65 @@ fn unit() -> &'static crate::sync::IrqSpinLock<super::Blocked> {
     BLOCKING.get().unwrap().units[0].as_ref().unwrap()
 }
 
-pub fn run() {
+/// `hostile=handoff`: the device has been writing to one page since before
+/// the bootloader ran (the quirk `hostile-dma`), and nobody told it to stop.
+/// Its writes have to have landed once, must not any more, and must go on
+/// not landing when only the IOMMU is in their way.
+fn handoff() {
+    let h = Hostile::find();
+    assert_eq!(h.get(4), 1, "it isn't at work");
+    let target = u64::from(h.get(0x0C)) << 32 | u64::from(h.get(0x08));
+    // Reserved memory, which the direct map leaves out.
+    let page = paging::map_mmio(crate::bootinfo::get(), target, 1).unwrap();
+    // Its last write that landed, those it was told landed, and those it was
+    // told did not.
+    let state = || (page.read64(0), h.get(0x1C), h.get(0x20));
+    let watch = |ms: u64| {
+        let end = crate::clock::now_ns() + ms * 1_000_000;
+        while crate::clock::now_ns() < end {
+            poll_faults();
+        }
+    };
+    let stopped = |what: &str| {
+        let before = state();
+        watch(100);
+        let after = state();
+        assert_eq!(
+            (before.0, before.1),
+            (after.0, after.1),
+            "{what}: a write landed"
+        );
+        assert!(after.2 > before.2 + 10, "{what}: it gave up");
+        after
+    };
+    let first = stopped("its bus mastering off");
+    assert!(first.0 > 0 && first.0 == u64::from(first.1), "{first:?}");
+    h.may_send(true);
+    if get().kind == Kind::None {
+        watch(100);
+        let after = state();
+        assert!(after.0 > first.0 + 10, "{after:?}");
+        h.may_send(false);
+        crate::println!("hostile: with no IOMMU, its bus mastering is all that stops it");
+        return;
+    }
+    let before = refusals();
+    let last = stopped("behind the IOMMU");
+    assert!(refusals() > before, "none of it is on record");
+    assert_eq!(last.0, first.0);
+    h.may_send(false);
+    h.set(0x18, 4);
+    crate::println!(
+        "hostile: {} writes landed before the kernel stopped it, none of {} since",
+        last.0,
+        last.2
+    );
+}
+
+pub fn run(what: &str) {
+    if what == "handoff" {
+        return handoff();
+    }
     let h = Hostile::find();
     let secret = page(MARK);
     h.fill_buffer(BAD);
@@ -323,7 +381,10 @@ impl Attack {
     }
 
     fn everywhere(&self) {
-        let code = paging::translate(run as *const () as u64).unwrap().phys & !(PAGE_SIZE - 1);
+        let code = paging::translate(run as fn(&str) as *const () as u64)
+            .unwrap()
+            .phys
+            & !(PAGE_SIZE - 1);
         let before = words(code);
         for does in [Reads, Writes] {
             for (address, length) in [

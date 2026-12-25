@@ -56,7 +56,8 @@ impl Memory for Pages {
     fn read(&self, phys: u64) -> u64 {
         self.get(phys)
     }
-    fn write(&mut self, phys: u64, value: u64) {
+    fn flush(&mut self, _: u64) {}
+    fn store(&mut self, phys: u64, value: u64) {
         self.get(phys);
         let n = (phys - 0x7_0000_0000) as usize / 8;
         if n >= self.words.len() {
@@ -309,7 +310,8 @@ fn silenced() {
             } else {
                 (mem.get((root & ADDRESS) + 16 * bus) & ADDRESS) + 16 * devfn
             };
-            assert_eq!((mem.get(at), mem.get(at + 8)), (2, 0));
+            // Not present, whatever the other word still says.
+            assert_eq!(mem.get(at), 2);
         }
     }
 }

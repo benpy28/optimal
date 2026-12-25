@@ -50,10 +50,11 @@ impl Memory for Pages {
         // `page` only, which are never freed.
         unsafe { (phys_to_virt(phys) as *const u64).read_volatile() }
     }
-    fn write(&mut self, phys: u64, value: u64) {
-        let virt = phys_to_virt(phys);
+    fn store(&mut self, phys: u64, value: u64) {
         // SAFETY: as in `read`.
-        unsafe { (virt as *mut u64).write_volatile(value) };
-        flush(virt);
+        unsafe { (phys_to_virt(phys) as *mut u64).write_volatile(value) };
+    }
+    fn flush(&mut self, phys: u64) {
+        flush(phys_to_virt(phys));
     }
 }

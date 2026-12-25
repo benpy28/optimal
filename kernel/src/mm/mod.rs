@@ -5,6 +5,7 @@ pub mod frames;
 pub mod heap;
 #[cfg(feature = "ktest")]
 mod heap_tests;
+pub mod image;
 pub mod paging;
 #[cfg(feature = "ktest")]
 mod paging_tests;

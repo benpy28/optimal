@@ -131,14 +131,14 @@ protocol. Until Optimal Boot ships, the **shipped** image (not just the test
 image) must use a Limine signed with the Optimal key. Its config hash is
 enrolled (`limine enroll-config`), and every `kernel_path` and module path
 carries a BLAKE2B hash, as `scripts/secureboot.sh` already does for the
-attack tests. This is Phase 1 work that is **not done yet**: today
-`scripts/build-iso.sh` ships stock unsigned Limine and enrols nothing. It
-also adds `BOOTIA32.EFI` and BIOS images and edits the command line in with
-`sed`. Phase 1 changes it to the pinned chain, keeping the BIOS image for
-B4. A CI check then fails the release build unless the ISO's `limine.conf`
-hash is enrolled in its Limine binary. The Phase 1 "old signed image
-refused" test can't use an SVN, because Limine has none: the old image's
-hash goes into dbx in the test OVMF variable store, and the old image must
+attack tests. `scripts/build-iso.sh` does all of that but the signing, for
+every image, BIOS and `BOOTIA32.EFI` included, and fails the build unless
+each copy of Limine in the shipped image has the hash of its `limine.conf`
+and `limine.conf` the hash of every file it loads (`scripts/check-image.py`,
+which also damages the image in each of those ways and has to notice). The
+signature is **not done yet**: there is no release key. An old signed image
+can't be refused by an SVN, because Limine has none: the test puts the old
+image's hash into dbx in the test OVMF variable store, and the old image must
 fail to boot. That chain is
 only *verified* on machines whose firmware trusts the Optimal key (owner keys,
 path 2 below). On a stock PC it boots only with Secure Boot off, so the
@@ -167,8 +167,7 @@ hangs; choosing the second entry boots the old slot.
 - The kernel is built position-independent (`relocation-model=pie`, only
   `R_X86_64_RELATIVE` relocations, no text relocations, only RIP-relative
   addressing), so it can run anywhere in the higher half, not only in the
-  top 2 GiB. The current static build does **not** count as KASLR, and the
-  scorecard says so until the PIE build lands (Phase 1b).
+  top 2 GiB.
 - Randomised: the kernel's virtual base over at least 2^16 equally likely
   2 MiB slots (a 128 GiB window placed in the higher half clear of the
   direct map and the other kernel regions, so at least 16 bits by design);
@@ -209,6 +208,23 @@ hangs; choosing the second entry boots the old slot.
   loader, Phase 3 for the kernel generator) the health tests credit it 0
   and the TSC fallback reaches 64 bits. A further test checks that no kernel address appears in
   anything user-visible (the lockdown table).
+- **As built (Phase 1, under Limine).** The first thing the kernel does is to
+  gather a seed, map its image a second time and go on there
+  (`kernel/src/mm/image.rs`): at one of about 260,000 places, each a multiple
+  of 2 MiB from a 512 GiB region of its own, never across a 1 GiB line. The
+  offset within 2 MiB is the one Limine picked. The seed (`crates/random`) is
+  BLAKE2b over 4 `RDRAND` words, uncredited, and TSC timing samples, credited
+  1/8 bit each while they pass the two SP 800-90B health tests, until 64 bits
+  are credited. A failure takes all credit away; after 8,192 samples the boot
+  goes on and logs `WEAK`. `RDSEED` isn't read, and Limine passes no firmware
+  seed, so every boot rests on TSC jitter for its credit.
+  `scripts/entropy-test.py` runs test (1) with `RDRAND` left out, and test (2)
+  for the TSC samples of a CI host and of a guest, with NIST's own estimators;
+  most of those take symbols of 8 bits at most, so the whole place is judged
+  by the most-common-value estimate and the chi-square test, and its low two
+  bytes by all of them. `EFI_RNG_PROTOCOL` and `RDSEED` get their estimates
+  when something reads them; `RDRAND` has none published. No estimate comes
+  from a real PC yet. `scripts/boots-test.py` is test (3).
 - KASLR is defence in depth only. Timing attacks on the kernel's address
   (prefetch, EntryBleed-style) exist, so nothing in Optimal's security
   depends on the kernel's address staying secret.
@@ -1320,7 +1336,7 @@ guesser test stays at 6.
 
 | Item | Phase |
 |---|---|
-| PIE kernel and KASLR (kernel-chosen virtual and direct-map bases) with its tests; hash-pinned, enrolled Limine in the shipped image (not done yet) with the CI enrolment check; old signed image refused through a dbx hash entry in the test OVMF store; microcode on the boot CPU | 1 |
+| PIE kernel and KASLR (kernel-chosen virtual and direct-map bases) with its tests; hash-pinned, enrolled Limine in the shipped image with the CI enrolment check; old signed image refused through a dbx hash entry in the test OVMF store; microcode on the boot CPU | 1 |
 | Microcode on every CPU | 2 |
 | Verified system image format and block checks; A/B slot layout; B4 static A/B Limine entries; passphrase prompt with PS/2, serial and the polled USB boot keyboard reader; the Optimal header block format, parser and fuzzing with its passphrase and recovery-key wraps (no boot path reads a LUKS2 key slot) | 4a |
 | `MemoryOverwriteRequestControl` only while a panic mode is enabled, boot cost measured | 5 |

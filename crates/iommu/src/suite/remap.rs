@@ -92,7 +92,7 @@ fn vtd_table_limits() {
     }
     assert_eq!(t.free(&mem), None);
     t.block(&mut mem, 77);
-    assert_eq!((t.free(&mem), t.get(&mem, 77)), (Some(77), [0, 0]));
+    assert_eq!((t.free(&mem), t.get(&mem, 77)[0]), (Some(77), 0));
     // The pins' were never touched.
     assert_eq!(t.get(&mem, 23), [0, 0]);
 }
@@ -110,9 +110,10 @@ impl Memory for Noted {
     fn read(&self, phys: u64) -> u64 {
         self.0.read(phys)
     }
-    fn write(&mut self, phys: u64, value: u64) {
+    fn flush(&mut self, _: u64) {}
+    fn store(&mut self, phys: u64, value: u64) {
         self.1.push((phys, value));
-        self.0.write(phys, value);
+        self.0.store(phys, value);
     }
 }
 
@@ -126,10 +127,7 @@ fn vtd_half_an_entry_never_counts() {
     let e = vtd::entry(fixed(0x40, false, 0), Sender::Id(1), true).unwrap();
     t.fill(&mut mem, 5, e);
     t.block(&mut mem, 5);
-    assert_eq!(
-        mem.1,
-        [(at + 88, e[1]), (at + 80, e[0]), (at + 80, 0), (at + 88, 0)]
-    );
+    assert_eq!(mem.1, [(at + 88, e[1]), (at + 80, e[0]), (at + 80, 0)]);
 }
 
 #[test]

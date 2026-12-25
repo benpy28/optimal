@@ -3,6 +3,10 @@
 #
 #   VARS.fd                 OVMF variable store with our own test keys enrolled
 #                           (PK, KEK and db) and Secure Boot switched on
+#   VARS-dbx.fd             the same, with the hash of sb-old.iso's Limine in dbx
+#   sb-old.iso              an older release: signed with the same db key, its
+#                           whole chain good. Must boot from VARS.fd and be
+#                           refused by the firmware from VARS-dbx.fd.
 #   sb-signed.iso           Limine signed with our db key, limine.conf's BLAKE2B
 #                           enrolled into Limine, and the kernel's BLAKE2B in
 #                           limine.conf: the full verified chain. Must boot.
@@ -82,6 +86,16 @@ write_config "$SB/limine.conf" "$(b2 "$KERNEL")"
 enrolled_limine "$SB/limine.conf" "$SB/BOOTX64.enrolled.efi"
 sign db "$SB/BOOTX64.enrolled.efi" "$SB/BOOTX64.signed.efi"
 make_sb_iso "$SB/sb-signed.iso" "$KERNEL" "$SB/limine.conf" "$SB/BOOTX64.signed.efi"
+
+# An older release. What differs is its limine.conf, so its Limine, which has
+# that file's hash enrolled, has another Authenticode hash. Limine has no
+# version the firmware could compare, so dbx is how an old one is refused.
+{ echo "# An older release."; cat "$SB/limine.conf"; } >"$SB/limine.old.conf"
+enrolled_limine "$SB/limine.old.conf" "$SB/BOOTX64.old.efi"
+sign db "$SB/BOOTX64.old.efi" "$SB/BOOTX64.old-signed.efi"
+make_sb_iso "$SB/sb-old.iso" "$KERNEL" "$SB/limine.old.conf" "$SB/BOOTX64.old-signed.efi"
+scripts/dbx-entry.py "$owner" "$SB/dbx.bin" "$SB/BOOTX64.old-signed.efi"
+virt-fw-vars --input "$SB/VARS.fd" --output "$SB/VARS-dbx.fd" --set-dbx "$SB/dbx.bin" >/dev/null 2>&1
 
 # Unsigned bootloader (stock Limine, nothing enrolled).
 make_sb_iso "$SB/sb-unsigned.iso" "$KERNEL" "$SB/limine.conf" "$LIMINE/BOOTX64.EFI"

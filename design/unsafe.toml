@@ -12,7 +12,7 @@
 
 [[module]]
 path = "kernel/src/acpi.rs"
-sha256 = "c25f1cf095cfe40e2ab088153dfbeee47cf1731adcb2a4907ca8edf8633e4164"
+sha256 = "33dbc4fadb2b1feab67c0498cf8fad3c63b16c5e96aab0dfe47a57d3df87a8d6"
 blocks = 2
 reviewed = "no"
 
@@ -60,7 +60,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/backtrace.rs"
-sha256 = "0f2eb095df8673e14d893e682ef488b508a1a19b0658ff94364f6340e1f7a57d"
+sha256 = "e7f1dde63822e41459bf2d2be79e6cd5d0982bfa150cc177435f491f09165d38"
 blocks = 2
 reviewed = "no"
 
@@ -97,7 +97,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/iommu/amd.rs"
-sha256 = "510afbadba2ddd3e597a0558218399fd96c0a4b5b386a70be726f440980cb765"
+sha256 = "4a4d4493d1176cdd4a863dc9c94e4f8a486d764a9c9903aa8f98d4a8af65fc7f"
 blocks = 7
 reviewed = "no"
 
@@ -109,7 +109,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/iommu/hostile.rs"
-sha256 = "f634794ead3f4a3b7553a4eda477b4268e6845b68ba187a36d76b30e46d4f439"
+sha256 = "dc0bb70f118e6c8f1a7bde30aceabed12989d92a8cc02653b2df6a67869d53e5"
 blocks = 4
 reviewed = "no"
 
@@ -121,13 +121,13 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/iommu/memory.rs"
-sha256 = "ca7bd89813d392258f90c3c8dbd701f8df78a0a3856abc7f4745456ddae0c780"
+sha256 = "0183d29f167ae981a02e36cb91d777dc395863291e9d36fee877c26736d2c6b4"
 blocks = 4
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/iommu.rs"
-sha256 = "f1f12feaf3173ce09f3b36c71811f3a44f33bce8663e60ae40b3709e64d3ee7a"
+sha256 = "b3e3f7ce80fbfdd0cdbfd34e045cc0a40e0ba8922c2ea8d7678d852693f6fc3c"
 blocks = 2
 reviewed = "no"
 
@@ -163,8 +163,8 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/main.rs"
-sha256 = "47a2562bf45c50d544445a6e32222084fe737817fc1c5eba3004b53234138743"
-blocks = 2
+sha256 = "ed88061ff204d3eff93218fb0fc35f4fddaa675921f415211b4ba45ace0e5184"
+blocks = 3
 reviewed = "no"
 
 [[module]]
@@ -198,9 +198,15 @@ blocks = 6
 reviewed = "no"
 
 [[module]]
+path = "kernel/src/mm/image.rs"
+sha256 = "db5e748c38bcb54aa2927355cc6d500a34f2c6a6fd5925f10d382d20b05e62bc"
+blocks = 4
+reviewed = "no"
+
+[[module]]
 path = "kernel/src/mm/paging.rs"
-sha256 = "ef5b2a28ff3df0b747ea19d781f53de1687dd2490597cc190b7a0fa372aa7192"
-blocks = 9
+sha256 = "c9358380101b9a476be8b0c439f8ad3a7144068e66fc79220eafc8d0ea1c2026"
+blocks = 8
 reviewed = "no"
 
 [[module]]
@@ -211,7 +217,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/mm/tests.rs"
-sha256 = "09256e49df33b12c0c8a2f7d93ffa90d4b687dcec15b0671f81e2c8a7a25bee5"
+sha256 = "0f2e509159c4eee56ad7b76887caf935a4f70716f22b05362b49be3d7318b9f1"
 blocks = 2
 reviewed = "no"
 
@@ -467,7 +473,7 @@ reviewed = "no"
 
 [[module]]
 path = "bootloader/quirk/src/main.rs"
-sha256 = "ee62f3f049d72dd52d2d8558911c4b093cca919f622eecad7b41df7906a09faf"
-blocks = 38
+sha256 = "9166c3e81027e6f3e56820acd3a67c4a662646f19201076d3c466c8cfb42de45"
+blocks = 44
 send_sync = ["Sync for Shared"]
 reviewed = "no"

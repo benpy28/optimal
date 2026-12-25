@@ -179,7 +179,7 @@ pub fn capture() -> &'static BootInfo {
         map_len: entries.len(),
         hhdm,
         kernel_phys: exe.physical,
-        kernel_virt: exe.virt,
+        kernel_virt: crate::mm::image::start(),
         cmdline: [0; MAX_CMDLINE],
         cmdline_len: 0,
         framebuffer: None,

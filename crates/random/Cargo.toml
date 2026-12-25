@@ -1,0 +1,14 @@
+[package]
+name = "optimal-random"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "The random numbers the Optimal kernel needs before its generator runs: jitter sampled from the timestamp counter behind the health tests of NIST SP 800-90B, a pool, a small generator over BLAKE2b (RFC 7693), and the choice of the kernel's own address. Pure, safe Rust with no hardware access, tested on the host."
+
+[dependencies]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"

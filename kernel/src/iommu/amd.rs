@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 
 use optimal_iommu::amdvi::build::{Tables, dma_half};
 use optimal_iommu::amdvi::event::Event;
+use optimal_iommu::amdvi::live::{self, Half, InUse};
 use optimal_iommu::amdvi::queue::{self, Command};
 use optimal_iommu::amdvi::remap as entries;
 use optimal_iommu::amdvi::table;
@@ -241,7 +242,7 @@ pub fn turn_on(
         live.forget_all()?;
     }
     if let Some(old) = old {
-        let beyond = live.rewrite(&old, &own)?;
+        let beyond = live.rewrite(&own)?;
         if beyond > 0 {
             warnings.push(format!(
                 "the device table firmware left has {} entries; {beyond} IDs beyond them stay blocked",
@@ -252,36 +253,36 @@ pub fn turn_on(
     Ok(live)
 }
 
+impl InUse for Live {
+    type Error = String;
+    fn put(&mut self, id: u64, half: Half, value: [u64; 2]) {
+        self.table.put(id, half as u64, value);
+    }
+    fn forget(&mut self, ids: &[u64]) -> Result<(), String> {
+        self.forget_entries(ids)
+    }
+}
+
 impl Live {
     /// Give the entries of the table in use the contents of `new`. Returns
     /// how many IDs `new` lets something through for that the old table has no entry for:
     /// the unit refuses those everything.
     ///
-    /// The unit may read an entry half by half while it changes, and an
-    /// entry that is not valid would let DMA through. So both halves, each
-    /// whole in itself, first block, and then the interrupt half and the
-    /// DMA half get their new values, with the unit told to forget the entry
-    /// in between (design/drivers.md, "Multi-word entries"). The few IDs
-    /// with something to let through go first, to be without it for as short
-    /// as possible.
-    fn rewrite(&mut self, old: &Mapped, new: &Mapped) -> Result<usize, String> {
+    /// The few IDs with something to let through go first, to be without it
+    /// for as short as possible.
+    fn rewrite(&mut self, new: &Mapped) -> Result<usize, String> {
         let dma = self.tables.blocked();
         let interrupts = Tables::other_half(self.interrupts);
         let (given, beyond): (Vec<u64>, Vec<u64>) = (0..table::ENTRIES)
             .filter(|id| (new.half(*id, 0), new.half(*id, 1)) != (dma, interrupts))
-            .partition(|id| *id < old.entries);
-        let rest: Vec<u64> = (0..old.entries).filter(|id| !given.contains(id)).collect();
+            .partition(|id| *id < self.table.entries);
+        let rest: Vec<u64> = (0..self.table.entries)
+            .filter(|id| !given.contains(id))
+            .collect();
         for ids in [&given, &rest] {
-            for id in ids {
-                old.put(*id, 0, dma);
-                old.put(*id, 1, interrupts);
-            }
-            self.forget_entries(ids)?;
-            for half in [1, 0] {
-                ids.iter()
-                    .for_each(|id| old.put(*id, half, new.half(*id, half)));
-                self.forget_entries(ids)?;
-            }
+            live::replace(self, ids, [dma, interrupts], |id| {
+                [new.half(id, 0), new.half(id, 1)]
+            })?;
         }
         // And every translation the firmware's tables led to.
         self.forget_all()?;

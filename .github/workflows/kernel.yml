@@ -81,6 +81,18 @@ jobs:
       - name: In-kernel tests and crash tests (BIOS + UEFI, 1 and 4 cores)
         run: ./scripts/kernel-tests.sh
 
+      - name: 100 boots at 95 different addresses or more, and the boot time over 20
+        run: |
+          ./scripts/boots-test.py --boots 100 --jobs 4 --distinct 95 build/optimal-ktest-boots.iso
+          ./scripts/boots-test.py --boots 20 build/optimal-boots.iso
+
+      - name: Entropy of the kernel's address (NIST SP 800-90B)
+        run: |
+          sudo apt-get install -y --no-install-recommends libbz2-dev libdivsufsort-dev libjsoncpp-dev libssl-dev
+          ./scripts/fetch-90b.sh "$RUNNER_TEMP/90b"
+          ./scripts/jitter-logs.sh
+          ./scripts/entropy-test.py "$RUNNER_TEMP/90b/cpp/ea_non_iid" build/test-logs/jitter-*.log
+
       - name: Clock-drift exchange over the serial port (that it works, not how good the clock is)
         run: ./scripts/drift-test.sh
 
@@ -195,6 +207,22 @@ jobs:
 
       - name: Kani proofs
         run: cargo kani
+
+  core-proofs:
+    # The Kani proofs in proofs.toml, and each again with its seeded bugs in
+    # the code, which it has to find.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+
+      - name: Proofs, and the seeded bugs they have to find
+        run: scripts/kani-tests.py
 
   sync-tests:
     # optimal-sync, the kernel's locks: host tests, the same under Miri
@@ -396,6 +424,42 @@ jobs:
           name: ucode-mutants
           path: crates/ucode/mutants.out/
           retention-days: 14
+
+  random-tests:
+    # optimal-random: BLAKE2b against the RFC and hashlib, the SP 800-90B
+    # health tests at their limits, the pool's credit, the generator and the
+    # kernel's places; then mutation tests: every mutant must make a test
+    # fail or hang.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: crates/random
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Lint and kernel-target build
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add x86_64-unknown-none
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release --target x86_64-unknown-none
+
+      - name: Unit tests
+        run: cargo test --release
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutation tests (any surviving mutant fails the job)
+        run: |
+          code=0
+          cargo mutants -j 4 --timeout 60 || code=$?
+          echo "cargo-mutants exit code $code"
+          cat mutants.out/missed.txt
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+          [ ! -s mutants.out/missed.txt ]
 
   apic-tests:
     # optimal-apic: hand-worked register values, reference models of the

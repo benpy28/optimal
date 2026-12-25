@@ -6,7 +6,8 @@
 # Limine from \EFI\BOOT\NEXT.EFI, which boots the kernel as usual. The
 # injector prints "OPTIMAL-QUIRK: applied: <words>" on COM1 once done, and
 # refuses to boot (OPTIMAL-QUIRK: FATAL) if a word can't be applied here.
-# Env: QUIRK_EFI (default: the release build in bootloader/target).
+# Env: QUIRK_EFI (default: the release build in bootloader/target), CMDLINE
+# (the kernel's command line, default: none).
 set -euo pipefail
 kernel="$1"; out="$2"; shift 2
 [ "$#" -gt 0 ] || { echo "quirk-image.sh: no quirk words" >&2; exit 1; }
@@ -20,6 +21,9 @@ mkdir -p "$root/boot/limine" "$root/EFI/BOOT"
 cp "$kernel" "$root/boot/optimal-kernel"
 # No menu wait: the scenario timeouts are for the kernel.
 sed 's/^timeout: .*/timeout: 0/' boot/limine.conf > "$root/boot/limine/limine.conf"
+if [ -n "${CMDLINE:-}" ]; then
+    printf '    cmdline: %s\n' "$CMDLINE" >> "$root/boot/limine/limine.conf"
+fi
 cp build/limine/BOOTX64.EFI "$root/EFI/BOOT/NEXT.EFI"
 cp "$QUIRK_EFI" "$root/EFI/BOOT/BOOTX64.EFI"
 printf '%s\n' "$*" > "$root/EFI/BOOT/QUIRKS.TXT"

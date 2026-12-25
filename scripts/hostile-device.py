@@ -16,7 +16,10 @@ endian, 4-byte accesses:
   0008h  RW  address, 8 bytes
   0010h  RW  length in bytes, 1 to 4096
   0014h  RW  how many times to do it; the address stays the same
-  0018h  WO  1: read RAM into the buffer, 2: write the buffer to RAM
+  0018h  WO  1: read RAM into the buffer, 2: write the buffer to RAM,
+             3: write how often it did so to the address, 8 bytes, over and
+             over, about 2000 times a second, whether or not it is refused;
+             4: stop that
   001Ch  RO  transfers done since the last start
   0020h  RO  transfers refused since the last start
   0024h  WO  raise the interrupt, with the message in the MSI capability.
@@ -31,6 +34,7 @@ import os
 import socket
 import struct
 import sys
+import time
 
 HEADER = struct.Struct("<HHIII")
 # In front of the data of a DMA message: address and length. The document
@@ -40,6 +44,7 @@ ACCESS = struct.Struct("<QI")
 VERSION, DMA_MAP, DMA_UNMAP, GET_INFO, REGION_INFO = 1, 2, 3, 4, 5
 IRQ_INFO, SET_IRQS, REGION_READ, REGION_WRITE = 7, 8, 9, 10
 DMA_READ, DMA_WRITE, RESET = 11, 12, 13
+FOREVER, PAUSE = -1, 0.0005
 REPLY, NO_REPLY, ERROR = 1, 0x10, 0x20
 LARGEST = 1 << 21
 
@@ -176,6 +181,15 @@ class Device:
             struct.pack_into("<II", self.memory, 0x1C, 0, 0)
             self.memory[4] = int(self.left > 0)
 
+        elif offset == 0x18 and data[0] == 3 and not self.memory[4]:
+            self.kind = DMA_WRITE
+            self.left = FOREVER
+            struct.pack_into("<II", self.memory, 0x10, 8, 0)
+            struct.pack_into("<II", self.memory, 0x1C, 0, 0)
+            self.memory[4] = 1
+        elif offset == 0x18 and data[0] == 4 and self.left == FOREVER:
+            self.left = 0
+            self.memory[4] = int(bool(self.asked))
         elif offset == 0x24 and self.interrupt is not None:
             os.write(self.interrupt, struct.pack("<Q", 1))
 
@@ -193,7 +207,12 @@ class Device:
     # What the device asks QEMU.
 
     def transfer(self):
-        while self.left and len(self.asked) < IN_FLIGHT:
+        forever = self.left == FOREVER
+        while self.left and len(self.asked) < (1 if forever else IN_FLIGHT):
+            if forever:
+                time.sleep(PAUSE)
+                done = struct.unpack_from("<I", self.memory, 0x1C)[0]
+                struct.pack_into("<Q", self.memory, 0x1000, done + 1)
             address, length = struct.unpack_from("<QI", self.memory, 0x08)
             body = ACCESS.pack(address, length)
             if self.kind == DMA_WRITE:
@@ -202,7 +221,8 @@ class Device:
             body += bytes(4)
             self.next_id = self.next_id + 1 & 0xFFFF
             self.asked[self.next_id] = self.kind
-            self.left -= 1
+            if not forever:
+                self.left -= 1
             self.send(self.next_id, self.kind, 0, body)
 
     def answered(self, number, flags, body):
@@ -214,7 +234,7 @@ class Device:
         at = 0x20 if failed else 0x1C
         count = struct.unpack_from("<I", self.memory, at)[0]
         struct.pack_into("<I", self.memory, at, count + 1)
-        self.memory[4] = int(self.left > 0 or bool(self.asked))
+        self.memory[4] = int(self.left != 0 or bool(self.asked))
 
 
 def main():

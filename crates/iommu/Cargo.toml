@@ -14,3 +14,6 @@ optimal-pci = { path = "../pci" }
 [dev-dependencies]
 # Property-based testing (MIT OR Apache-2.0).
 proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

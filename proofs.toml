@@ -1,8 +1,8 @@
 # What is proved or model-checked, and how far (design/verification.md).
 #
-# So far this lists the loom models only; the Kani proofs of crates/mm run in
-# the kernel workflow and are not listed yet. scripts/loom-tests.py reads it
-# and fails if
+# This lists the loom models, then the Kani proofs. Those of crates/mm run in
+# the kernel workflow and are not listed yet. scripts/loom-tests.py reads the
+# models and fails if
 # - a model fails, or did not reach exactly the `states` listed for it,
 # - a crate has a loom model that is not listed, or a listed one is gone,
 # - a model has no seeded bug, or passes with one of them in the code, or
@@ -219,3 +219,181 @@ what = "map writes the entry in two steps"
 file = "src/paging.rs"
 edits = [["        mem.write(table, index(virt, leaf), e);", "        mem.write(table, index(virt, leaf), PRESENT);\n        mem.swap(table, index(virt, leaf), e);"]]
 fails = "left == right"
+
+# Kani: every input within what `covers` says. scripts/kani-tests.py fails if
+# a proof fails, one of its covers can't be reached, one isn't listed, or a
+# seeded bug isn't found for the reason given.
+#
+# The IOMMU's reads are a model (crates/iommu/src/proofs.rs says which). The
+# kernel's own `clflush`, `cmpxchg16b` and invalidation commands are not in
+# it: the proofs take for granted that those do what their contracts say, and
+# that the kernel sends the invalidations after each call as
+# kernel/src/iommu/intel.rs does.
+
+[[kani]]
+crate = "iommu"
+proof = "a_source_moves_legacy"
+target = "10"
+covers = "one source, any ID, capabilities and table addresses: into a domain, out, into another"
+
+[[kani.bug]]
+what = "skip the clflush"
+file = "src/mem.rs"
+edits = [["        self.flush(phys);\n", ""]]
+fails = "neither the old nor the new"
+
+[[kani.bug]]
+what = "the present bit is written first"
+file = "src/vtd/build.rs"
+edits = [["                mem.write(context + 8, width | id << 8);\n                // Translation type (bits 3:2) 0: translated requests from\n                // the device are blocked.\n                mem.write(context, top | 1);", "                mem.write(context, top | 1);\n                mem.write(context + 8, width | id << 8);"]]
+fails = "neither the old nor the new"
+
+[[kani.bug]]
+what = "a blocked entry loses its other word at once"
+file = "src/vtd/build.rs"
+edits = [["        mem.write(context, 0);\n", "        mem.write(context, 0);\n        mem.write(context + 8, 0);\n"]]
+fails = "neither the old nor the new"
+
+[[kani]]
+crate = "iommu"
+proof = "a_source_moves_scalable"
+target = "10"
+covers = "the same in scalable mode, through the PASID tables"
+
+[[kani.bug]]
+what = "skip the clflush"
+file = "src/mem.rs"
+edits = [["        self.flush(phys);\n", ""]]
+fails = "neither the old nor the new"
+
+[[kani.bug]]
+what = "the PASID entry is written after the context entry leads to it"
+file = "src/vtd/build.rs"
+edits = [["                        mem.write(entry + 8, id);\n                        mem.write(entry, top | 2 << 6 | width << 2 | 1);\n", "                        mem.write(context, directory | 1);\n                        mem.write(entry, top | 2 << 6 | width << 2 | 1);\n                        mem.write(entry + 8, id);\n"]]
+fails = "neither the old nor the new"
+
+[[kani]]
+crate = "iommu"
+proof = "other_sources_stay_blocked"
+target = "10"
+covers = "any two IDs, any capabilities, and memory that runs out at any page"
+
+[[kani.bug]]
+what = "scalable context entries half their size"
+file = "src/vtd/build.rs"
+edits = [["32 * (devfn & 0x7F)", "16 * (devfn & 0x7F)"]]
+fails = "assertion failed"
+
+[[kani]]
+crate = "iommu"
+proof = "a_device_table_entry_changes"
+target = "10"
+covers = "two entries, any contents before, any valid ones after, and a unit that stops answering"
+
+[[kani.bug]]
+what = "write V=0"
+file = "src/amdvi/live.rs"
+edits = [["unit.put(*id, Half::Dma, blocked[0]);", "unit.put(*id, Half::Dma, [0, 0]);"]]
+fails = "assertion failed"
+
+[[kani.bug]]
+what = "the unit isn't told to forget the blocked entry"
+file = "src/amdvi/live.rs"
+edits = [["        unit.put(*id, Half::Interrupts, blocked[1]);\n    }\n    unit.forget(ids)?;", "        unit.put(*id, Half::Interrupts, blocked[1]);\n    }"]]
+fails = "a mix"
+
+[[kani]]
+crate = "iommu"
+proof = "a_domain_maps_intel_3"
+target = "10"
+covers = "3 levels: any two pages, one taken away again, any address looked up"
+
+[[kani.bug]]
+what = "read-only pages can be written"
+file = "src/domain.rs"
+edits = [["Format::Vtd => 1 | u64::from(write) << 1", "Format::Vtd => 1 | u64::from(write | true) << 1"]]
+fails = "assertion failed"
+
+[[kani]]
+crate = "iommu"
+proof = "a_domain_maps_intel_4"
+target = "10"
+covers = "the same with 4 levels"
+
+[[kani.bug]]
+what = "a page is mapped over another"
+file = "src/domain.rs"
+edits = [["if mem.read(entry) != 0 {", "if false {"]]
+fails = "assertion failed"
+
+[[kani]]
+crate = "iommu"
+proof = "a_domain_maps_intel_5"
+target = "10"
+covers = "the same with 5 levels"
+
+[[kani.bug]]
+what = "addresses past the end are mapped"
+file = "src/domain.rs"
+edits = [["|| at >= self.end || phys", "|| phys"]]
+fails = "assertion failed"
+
+[[kani]]
+crate = "iommu"
+proof = "a_domain_maps_amd"
+target = "10"
+covers = "the same with AMD's 4 levels"
+
+[[kani.bug]]
+what = "an entry names the wrong level"
+file = "src/domain.rs"
+edits = [["Format::AmdVi => u64::from(level) << 9", "Format::AmdVi => u64::from(level + 1) << 9"]]
+fails = "an entry of another level"
+
+[[kani]]
+crate = "iommu"
+proof = "an_interrupt_entry_changes"
+target = "10"
+covers = "one entry of 256, any two valid contents"
+
+[[kani.bug]]
+what = "a blocked entry loses its sender at once"
+file = "src/vtd/remap.rs"
+edits = [["        mem.write(self.at(index), 0);\n", "        mem.write(self.at(index), 0);\n        mem.write(self.at(index) + 8, 0);\n"]]
+fails = "neither the old nor the new"
+
+[[kani]]
+crate = "iommu"
+proof = "interrupt_entries_hold_what_was_asked"
+target = "10"
+covers = "any interrupt, both vendors"
+
+[[kani.bug]]
+what = "CPU exceptions' vectors are let through"
+file = "src/interrupt.rs"
+edits = [["(v >= 0x20)", "(v >= 0x10)"]]
+fails = "assertion failed"
+
+[[kani]]
+crate = "iommu"
+proof = "rings_stay_inside"
+target = "3a"
+covers = "any ring up to 1 MiB, three steps, any register values"
+
+[[kani.bug]]
+what = "a full ring takes one more"
+file = "src/ring.rs"
+edits = [["if next == head {", "if false {"]]
+fails = "assertion failed"
+
+[[kani]]
+crate = "iommu"
+proof = "anything_decodes"
+target = "3a"
+covers = "any register and record values"
+
+[[kani.bug]]
+what = "reserved ND value 7 is taken as 18 bits"
+file = "src/vtd.rs"
+edits = [["(cap & 7).min(6)", "(cap & 7)"]]
+fails = "assertion failed"
