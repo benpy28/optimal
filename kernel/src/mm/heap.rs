@@ -13,6 +13,13 @@
 //! All heap memory lives in the direct map (read-write, no-execute). The
 //! heap only works once the kernel runs on its own page tables.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 
@@ -68,17 +75,16 @@ impl State {
     /// # Safety
     /// `page` must be a slab page whose header is valid and not on a list.
     unsafe fn push(&mut self, page: u64) {
-        let c;
-        // SAFETY: forwarded from the caller; list neighbours are live slabs.
-        unsafe {
-            let h = header(page);
-            c = h.class();
-            h.prev = 0;
-            h.next = self.partial[c];
-            h.on_list = true;
-            if h.next != 0 {
-                header(h.next).prev = page;
-            }
+        // SAFETY: forwarded from the caller.
+        let h = unsafe { header(page) };
+        let c = h.class();
+        let next = self.partial[c];
+        h.prev = 0;
+        h.next = next;
+        h.on_list = true;
+        if next != 0 {
+            // SAFETY: list neighbours are live slabs, and not this one.
+            unsafe { header(next) }.prev = page;
         }
         self.partial[c] = page;
     }
@@ -86,21 +92,21 @@ impl State {
     /// # Safety
     /// `page` must be a slab page on its class's list.
     unsafe fn unlink(&mut self, page: u64) {
-        // SAFETY: forwarded from the caller; list neighbours are live slabs.
-        unsafe {
-            let h = header(page);
-            let (next, prev, c) = (h.next, h.prev, h.class());
-            if prev == 0 {
-                self.partial[c] = next;
-            } else {
-                header(prev).next = next;
-            }
-            if next != 0 {
-                header(next).prev = prev;
-            }
-            h.next = 0;
-            h.prev = 0;
-            h.on_list = false;
+        // SAFETY: forwarded from the caller.
+        let h = unsafe { header(page) };
+        let (next, prev, c) = (h.next, h.prev, h.class());
+        h.next = 0;
+        h.prev = 0;
+        h.on_list = false;
+        if prev == 0 {
+            self.partial[c] = next;
+        } else {
+            // SAFETY: list neighbours are live slabs, and not this one.
+            unsafe { header(prev) }.next = next;
+        }
+        if next != 0 {
+            // SAFETY: as above.
+            unsafe { header(next) }.prev = prev;
         }
     }
 }
@@ -113,6 +119,9 @@ fn bad_free(ptr: *mut u8, layout: Layout, why: &str) -> ! {
     );
 }
 
+// SAFETY: an object is a slab slot or whole frames, at least as big and as
+// aligned as asked for, handed out once until it is freed (optimal_mm's slabs
+// and frame allocator, each behind its lock).
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let Some(c) = class_for(layout.size(), layout.align()) else {
@@ -131,22 +140,20 @@ unsafe impl GlobalAlloc for KernelHeap {
             };
             let page = frames::phys_to_virt(phys);
             // SAFETY: a fresh page we own; the header goes at its start.
-            unsafe {
-                (page as *mut SlabHeader).write(SlabHeader::new(page, c, s.secret));
-                s.push(page);
-            }
+            unsafe { (page as *mut SlabHeader).write(SlabHeader::new(page, c, s.secret)) };
+            // SAFETY: its header was just written, on no list.
+            unsafe { s.push(page) };
             s.slab_pages += 1;
         }
         let page = s.partial[c];
         // SAFETY: pages on the list are live slabs of class c.
-        unsafe {
-            let h = header(page);
-            let off = h.alloc().expect("slab on the free list is full");
-            if h.is_full() {
-                s.unlink(page);
-            }
-            (page + off as u64) as *mut u8
+        let h = unsafe { header(page) };
+        let off = h.alloc().expect("slab on the free list is full");
+        if h.is_full() {
+            // SAFETY: it was the first on the list.
+            unsafe { s.unlink(page) };
         }
+        (page + off as u64) as *mut u8
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -206,17 +213,16 @@ unsafe impl GlobalAlloc for KernelHeap {
                 },
             );
         }
-        // SAFETY: page is a live slab of class c (header checked above).
-        unsafe {
-            if !h.on_list {
-                s.push(page);
-            } else if h.is_empty() && (h.next != 0 || h.prev != 0) {
-                // Empty, and not the only slab with room in its class: give
-                // the page back. One empty slab per class stays cached.
-                s.unlink(page);
-                s.slab_pages -= 1;
-                frames::free(frames::virt_to_phys(page), 0).expect("slab page not allocated");
-            }
+        if !h.on_list {
+            // SAFETY: a live slab of class c (header checked above).
+            unsafe { s.push(page) };
+        } else if h.is_empty() && (h.next != 0 || h.prev != 0) {
+            // Empty, and not the only slab with room in its class: give
+            // the page back. One empty slab per class stays cached.
+            // SAFETY: as above, and it is on the list.
+            unsafe { s.unlink(page) };
+            s.slab_pages -= 1;
+            frames::free(frames::virt_to_phys(page), 0).expect("slab page not allocated");
         }
     }
 }

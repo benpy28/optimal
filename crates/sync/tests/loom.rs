@@ -1,6 +1,14 @@
 //! What an interrupt handler and the code it interrupts can do to each
 //! other through these locks. proofs.toml lists the models;
 //! scripts/loom-tests.py runs them.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "tests and models fail by panicking"
+)]
 #![cfg(loom)]
 
 use loom::sync::Arc;

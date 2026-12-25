@@ -33,6 +33,12 @@
 //! bring-up), their TSCs must be checked to be in step with this one
 //! before the TSC may stay the clock; that check belongs with SMP.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use optimal_time::counter::Extend;
 use optimal_time::freq::Freq;
 use optimal_time::live::Live;

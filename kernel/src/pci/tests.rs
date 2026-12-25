@@ -141,7 +141,7 @@ ktest!(pci_ecam_is_mapped_uncached_in_2mib_pages, {
         let len = span.end - span.start;
         // First and last byte of the range, and one in the middle.
         for off in [0, len / 2, len - 4] {
-            let t = paging::translate(w.virt + off).expect("ECAM not mapped");
+            let t = paging::translate(w.regs.address() + off).expect("ECAM not mapped");
             assert_eq!(t.phys, span.start + off);
             assert_eq!(t.flags.cache, Cache::Uncached);
             // Without NX every page is executable (the CPU cannot say otherwise).
@@ -154,7 +154,7 @@ ktest!(pci_ecam_is_mapped_uncached_in_2mib_pages, {
             }
         }
         // Nothing mapped right after it.
-        assert!(paging::translate(w.virt + len).is_none());
+        assert!(paging::translate(w.regs.address() + len).is_none());
     }
 });
 

@@ -1,5 +1,13 @@
 //! The locks as the kernel builds them, on this host's threads, each with
 //! interrupts of its own.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "tests and models fail by panicking"
+)]
 #![cfg(not(loom))]
 
 use std::cell::Cell;

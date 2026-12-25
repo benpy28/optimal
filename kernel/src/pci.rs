@@ -13,6 +13,11 @@
 //! register, by [`acs::init`], and a port's slot status, by
 //! [`Pci::clear_slot_changes`].
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -25,7 +30,7 @@ use optimal_pci::header;
 use optimal_pci::scan::{self, Scan, Space, Warning};
 use optimal_pci::slot;
 
-use crate::arch::port;
+use crate::arch::{Mmio, port};
 use crate::bootinfo::BootInfo;
 use crate::mm::paging::{self, MmioError};
 use crate::sync::{IrqSpinLock, Once};
@@ -49,7 +54,7 @@ pub enum Mechanism {
 pub struct Window {
     pub entry: Ecam,
     /// Virtual address of the entry's start bus.
-    pub virt: u64,
+    pub regs: Mmio,
 }
 
 pub struct Segment {
@@ -109,12 +114,11 @@ impl Pci {
         match self.mechanism {
             Mechanism::Ecam => {
                 if let Some(s) = self.segments.iter().find(|s| s.number == segment)
-                    && let Some(a) = ecam_address(&s.windows, bdf, at)
+                    && let Some((m, at)) = ecam(&s.windows, bdf, at)
                 {
-                    // SAFETY: `a` is this function's command and status
-                    // dword, mapped uncached and writable; see
+                    // SAFETY: this function's command and status dword; see
                     // `legacy_write_command` for what the write can do.
-                    unsafe { core::ptr::write_volatile(a as *mut u32, value) }
+                    unsafe { m.write32(at, value) }
                 }
             }
             Mechanism::Legacy if segment == 0 => legacy_write_command(bdf, value),
@@ -137,12 +141,11 @@ impl Pci {
         match self.mechanism {
             Mechanism::Ecam => {
                 if let Some(s) = self.segments.iter().find(|s| s.number == segment)
-                    && let Some(a) = ecam_address(&s.windows, bdf, at)
+                    && let Some((m, at)) = ecam(&s.windows, bdf, at)
                 {
-                    // SAFETY: `a + 2` is this port's slot status register,
-                    // mapped uncached and writable; a 1 clears the bit it is
-                    // written to, and nothing else happens.
-                    unsafe { core::ptr::write_volatile((a + 2) as *mut u16, slot::CHANGED) }
+                    // SAFETY: this port's slot status register: a 1 clears
+                    // the bit it is written to, and nothing else happens.
+                    unsafe { m.write16(at + 2, slot::CHANGED) }
                 }
             }
             Mechanism::Legacy if segment == 0 => {
@@ -150,12 +153,10 @@ impl Pci {
                     return;
                 };
                 let _g = LEGACY.lock();
-                // SAFETY: as in `legacy_read`; the upper half of the data
-                // port is the slot status register, as above.
-                unsafe {
-                    port::outl(CONFIG_ADDRESS, a);
-                    port::outw(CONFIG_DATA + 2, slot::CHANGED);
-                }
+                select(a);
+                // SAFETY: the upper half of the data port is the slot status
+                // register, as above.
+                unsafe { port::outw(CONFIG_DATA + 2, slot::CHANGED) };
             }
             _ => {}
         }
@@ -170,11 +171,10 @@ impl Pci {
     /// Only where ECAM reaches it; elsewhere nothing happens.
     pub fn write(&self, segment: u16, bdf: Bdf, offset: u16, value: u32) {
         let s = self.segments.iter().find(|s| s.number == segment);
-        if let Some(a) = s.and_then(|s| ecam_address(&s.windows, bdf, offset)) {
-            // SAFETY: an aligned dword of the function's configuration
-            // space, mapped uncached; the tests write the MSI capability of
-            // a device nothing else uses.
-            unsafe { core::ptr::write_volatile(a as *mut u32, value) }
+        if let Some((m, at)) = s.and_then(|s| ecam(&s.windows, bdf, offset)) {
+            // SAFETY: the tests write the MSI capability of a device
+            // nothing else uses.
+            unsafe { m.write32(at, value) }
         }
     }
 }
@@ -186,23 +186,17 @@ pub fn get() -> &'static Pci {
     PCI.get().expect("PCI read before init")
 }
 
-/// The virtual address of a configuration dword, if a window has it.
-fn ecam_address(windows: &[Window], bdf: Bdf, offset: u16) -> Option<u64> {
+/// Where a configuration dword is, if a window has it.
+fn ecam(windows: &[Window], bdf: Bdf, offset: u16) -> Option<(Mmio, u64)> {
     let w = windows
         .iter()
         .find(|w| (w.entry.start_bus..=w.entry.end_bus).contains(&bdf.bus()))?;
     let o = addr::ecam_offset(&w.entry, bdf, offset).ok()?;
-    Some(w.virt + o)
+    Some((w.regs, o))
 }
 
 fn ecam_read(windows: &[Window], bdf: Bdf, offset: u16) -> u32 {
-    match ecam_address(windows, bdf, offset) {
-        // SAFETY: the window maps the entry's whole bus range uncached, and
-        // `ecam_offset` gives an aligned dword inside it; a configuration
-        // read has no side effects on any function.
-        Some(a) => unsafe { core::ptr::read_volatile(a as *const u32) },
-        None => u32::MAX,
-    }
+    ecam(windows, bdf, offset).map_or(u32::MAX, |(m, at)| m.read32(at))
 }
 
 /// Serialises the 0xCF8 write and the 0xCFC access that go together.
@@ -211,17 +205,22 @@ static LEGACY: IrqSpinLock<()> = IrqSpinLock::new(());
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
 
+/// Make the data port show a register; [`LEGACY`] is held. Nothing else is at
+/// this port on a machine without mechanism #1.
+fn select(address: u32) {
+    // SAFETY: only selects a register.
+    unsafe { port::outl(CONFIG_ADDRESS, address) }
+}
+
 fn legacy_read(bdf: Bdf, offset: u16) -> u32 {
     let Ok(a) = addr::legacy_address(bdf, offset) else {
         return u32::MAX;
     };
     let _g = LEGACY.lock();
-    // SAFETY: mechanism #1 is present (checked before it is used): 0xCF8
-    // selects a register and 0xCFC reads it, with no side effects.
-    unsafe {
-        port::outl(CONFIG_ADDRESS, a);
-        port::inl(CONFIG_DATA)
-    }
+    select(a);
+    // SAFETY: mechanism #1 is present (checked before it is used): this reads
+    // the selected register, with no side effects.
+    unsafe { port::inl(CONFIG_DATA) }
 }
 
 fn legacy_write_command(bdf: Bdf, value: u32) {
@@ -229,15 +228,13 @@ fn legacy_write_command(bdf: Bdf, value: u32) {
         return;
     };
     let _g = LEGACY.lock();
+    select(a);
     // SAFETY: mechanism #1 is present, as in `legacy_read`. The command
     // register turns a function's I/O and memory decoding, its DMA and its
     // error reporting on and off: it can stop a device, or let one do DMA
     // where firmware last told it to, which is what this kernel starts
     // with; it moves nothing in the memory map.
-    unsafe {
-        port::outl(CONFIG_ADDRESS, a);
-        port::outl(CONFIG_DATA, value);
-    }
+    unsafe { port::outl(CONFIG_DATA, value) };
 }
 
 /// Is configuration mechanism #1 there? The address register keeps what is
@@ -245,16 +242,14 @@ fn legacy_write_command(bdf: Bdf, value: u32) {
 /// The old value is put back.
 fn legacy_present() -> bool {
     let _g = LEGACY.lock();
-    // SAFETY: 0xCF8 is the PCI configuration address register on every PC
-    // that has one, and nothing else is at 0xCF8 on one that does not;
-    // writing it only selects a register.
-    unsafe {
-        let old = port::inl(CONFIG_ADDRESS);
-        port::outl(CONFIG_ADDRESS, 0x8000_0000);
-        let kept = port::inl(CONFIG_ADDRESS) == 0x8000_0000;
-        port::outl(CONFIG_ADDRESS, old);
-        kept
-    }
+    // SAFETY: reading the address register, or a port nothing is at, has no
+    // side effects.
+    let selected = || unsafe { port::inl(CONFIG_ADDRESS) };
+    let old = selected();
+    select(0x8000_0000);
+    let kept = selected() == 0x8000_0000;
+    select(old);
+    kept
 }
 
 struct EcamSpace<'a>(&'a [Window]);
@@ -296,8 +291,8 @@ pub fn init(info: &BootInfo) -> &'static Pci {
         // Usable entries always have a span (optimal_acpi::mcfg).
         let Some(span) = entry.span() else { continue };
         match paging::map_mmio(info, span.start, (span.end - span.start) / PAGE_SIZE) {
-            Ok(virt) => {
-                let w = Window { entry, virt };
+            Ok(regs) => {
+                let w = Window { entry, regs };
                 match segments.iter_mut().find(|s| s.number == entry.segment) {
                     Some(s) => s.windows.push(w),
                     None => segments.push(Segment {

@@ -1,7 +1,13 @@
 //! Control registers, CPU feature detection and the security baseline.
 
-use core::arch::x86_64::__cpuid_count;
+use core::arch::x86_64::{__cpuid_count, CpuidResult};
 use core::arch::{asm, global_asm};
+
+/// What CPUID says for `leaf` and `sub`-leaf. Leaves past the highest one the
+/// CPU has give the highest one's (Intel) or zeros (AMD).
+pub fn cpuid(leaf: u32, sub: u32) -> CpuidResult {
+    __cpuid_count(leaf, sub)
+}
 
 pub fn read_cr0() -> u64 {
     let v;
@@ -288,13 +294,13 @@ pub fn nx_enabled() -> bool {
 /// everything it uses next, at the same virtual addresses.
 pub unsafe fn load_page_tables(root: u64) {
     let cr4 = read_cr4();
-    // SAFETY: forwarded from the caller; toggling PGE flushes global entries.
-    unsafe {
-        asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
-        write_cr4(cr4 & !CR4_PGE);
-        let pge = if features().pge { CR4_PGE } else { 0 };
-        write_cr4((cr4 & !CR4_PGE) | pge);
-    }
+    // SAFETY: forwarded from the caller.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+    // SAFETY: only PGE changes; clearing it flushes global entries too.
+    unsafe { write_cr4(cr4 & !CR4_PGE) };
+    let pge = if features().pge { CR4_PGE } else { 0 };
+    // SAFETY: as above, and the CPU has it if it is set.
+    unsafe { write_cr4((cr4 & !CR4_PGE) | pge) };
 }
 
 /// Flush the TLB entry for one page on this CPU.

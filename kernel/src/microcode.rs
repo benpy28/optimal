@@ -12,10 +12,14 @@
 //! The other CPUs are not running yet. They get theirs as they start
 //! (Phase 2), from the same module, which stays in memory for them.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::x86_64::__cpuid_count;
 
 use optimal_mm::PAGE_SIZE;
 use optimal_ucode::cpu::{self as model, Cpu, Vendor};
@@ -53,8 +57,8 @@ enum Identity {
 }
 
 fn identify() -> Identity {
-    let l0 = __cpuid_count(0, 0);
-    let l1 = __cpuid_count(1, 0);
+    let l0 = cpu::cpuid(0, 0);
+    let l1 = cpu::cpuid(1, 0);
     if l1.ecx & (1 << 31) != 0 {
         return Identity::Guest;
     }
@@ -90,7 +94,7 @@ impl Processor for ThisCpu {
                 if !unsafe { cpu::try_write_msr(BIOS_SIGN_ID, 0) } {
                     return None;
                 }
-                let _ = __cpuid_count(1, 0);
+                let _ = cpu::cpuid(1, 0);
                 cpu::try_read_msr(BIOS_SIGN_ID).map(|v| (v >> 32) as u32)
             }
             Cpu::Amd { .. } => cpu::try_read_msr(BIOS_SIGN_ID).map(|v| v as u32),

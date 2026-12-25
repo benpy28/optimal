@@ -21,10 +21,14 @@
 //! bound is within [`GOAL_PPB`] or [`BOOT_WINDOW_NS`] has passed. Anything
 //! odd is a warning in the boot log, never a guess.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::x86_64::__cpuid_count;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -41,9 +45,10 @@ use optimal_time::lapic as lapic_timer;
 use optimal_time::select::{self, Clock, HpetCheck, Reference};
 use optimal_time::{pit, pm};
 
+use crate::arch::Mmio;
 use crate::arch::apic::Lapic;
 use crate::arch::cpu;
-use crate::arch::port::{inb, inl, outb};
+use crate::arch::port::{Port, inl};
 use crate::bootinfo::BootInfo;
 use crate::mm::paging;
 use crate::sync::{IrqSpinLock, Once};
@@ -86,7 +91,7 @@ const SAMPLE_TRIES: usize = 8;
 const SURE_LOW: u32 = 0xF000_0000;
 
 pub struct Hpet {
-    regs: u64,
+    regs: Mmio,
     pub caps: Capabilities,
     /// Comparators in use, bit n for comparator n (crate::timer takes one
     /// for timer events when the LAPIC timer cannot be used).
@@ -111,14 +116,12 @@ impl Hpet {
     }
 
     pub fn read(&self, reg: u64) -> u64 {
-        // SAFETY: `regs` maps the HPET's 1 KiB register block uncached
-        // (init), and `reg` is a register offset in it, 8-byte aligned.
-        unsafe { ((self.regs + reg) as *const u64).read_volatile() }
+        self.regs.read64(reg)
     }
 
     pub fn write(&self, reg: u64, value: u64) {
-        // SAFETY: as in read, with a value optimal_time::hpet produced.
-        unsafe { ((self.regs + reg) as *mut u64).write_volatile(value) }
+        // SAFETY: an HPET register, with a value optimal_time::hpet produced.
+        unsafe { self.regs.write64(reg, value) }
     }
 
     pub fn counter(&self) -> u64 {
@@ -159,8 +162,8 @@ impl Hpet {
 #[derive(Clone, Copy, Debug)]
 enum PmAccess {
     Io(u16),
-    /// Virtual address of the 32-bit register.
-    Mem(u64),
+    /// The page with the 32-bit register, and where it is in it.
+    Mem(Mmio, u64),
 }
 
 /// The ACPI PM timer.
@@ -177,8 +180,7 @@ impl Pm {
             // SAFETY: the FADT names this port as the PM timer, whose
             // reads have no side effects.
             PmAccess::Io(p) => unsafe { inl(p) },
-            // SAFETY: mapped uncached by init; a 4-byte register.
-            PmAccess::Mem(va) => unsafe { (va as *const u32).read_volatile() },
+            PmAccess::Mem(m, at) => m.read32(at),
         };
         u64::from(v) & counter::mask(self.bits)
     }
@@ -199,26 +201,30 @@ impl Pm {
 /// Serialises use of PIT channel 2 and port B.
 static PIT_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
+/// One of the PIT's ports, or port B, which opens the gate of its channel 2.
+fn pit(port: u16) -> Port {
+    assert!((pit::CHANNEL0..=pit::COMMAND).contains(&port) || port == pit::PORT_B);
+    // SAFETY: the PIT has no access to memory, and its interrupt has a
+    // handler like every other. Port B's other writable bits are the
+    // speaker's and those of two error checks, which nothing relies on.
+    unsafe { Port::new(port) }
+}
+
 /// Channel 2 counting from 0xFFFF in mode 0 with the speaker off. Returns
 /// port B as it was, for [`pit_stop`].
 pub fn pit_start() -> u8 {
     let _g = PIT_LOCK.lock();
-    // SAFETY: port B and the PIT's command and channel 2 ports; this only
-    // changes channel 2 (whose output only reaches the speaker, kept off).
-    unsafe {
-        let b = inb(pit::PORT_B);
-        outb(pit::PORT_B, pit::gate_open(b));
-        for (port, v) in pit::START {
-            outb(port, v);
-        }
-        b
+    let b = pit(pit::PORT_B).in8();
+    pit(pit::PORT_B).out8(pit::gate_open(b));
+    for (port, v) in pit::START {
+        pit(port).out8(v);
     }
+    b
 }
 
 pub fn pit_stop(port_b: u8) {
     let _g = PIT_LOCK.lock();
-    // SAFETY: restores port B's writable bits as they were.
-    unsafe { outb(pit::PORT_B, pit::restore(port_b)) };
+    pit(pit::PORT_B).out8(pit::restore(port_b));
 }
 
 /// Arm PIT channel 0 for a one-shot of `count` periods (1 to 65,536;
@@ -226,13 +232,10 @@ pub fn pit_stop(port_b: u8) {
 /// out.
 pub fn pit0_arm(count: u32) {
     let _g = PIT_LOCK.lock();
-    // SAFETY: the PIT's command and channel 0 ports. Channel 0's output is
-    // ISA IRQ 0, which only crate::timer unmasks, and only while it owns
-    // the channel.
-    unsafe {
-        for (port, v) in pit::arm0(count) {
-            outb(port, v);
-        }
+    // Channel 0's output is ISA IRQ 0, which only crate::timer unmasks, and
+    // only while it owns the channel.
+    for (port, v) in pit::arm0(count) {
+        pit(port).out8(v);
     }
 }
 
@@ -241,33 +244,27 @@ pub fn pit0_arm(count: u32) {
 /// wave).
 pub fn pit0_disarm() {
     let _g = PIT_LOCK.lock();
-    // SAFETY: as in pit0_arm; the mode write alone changes only channel 0.
-    unsafe { outb(pit::COMMAND, pit::MODE0_CH0) };
+    pit(pit::COMMAND).out8(pit::MODE0_CH0);
 }
 
 /// Has channel 0's armed count run out (its OUT pin, from a read-back
 /// status: optimal_time::pit::out)?
 pub fn pit0_out() -> bool {
     let _g = PIT_LOCK.lock();
-    // SAFETY: the read-back command latches channel 0's status, which
-    // the next channel 0 read returns; it changes neither the count nor
-    // OUT.
-    unsafe {
-        outb(pit::COMMAND, pit::READBACK_STATUS0);
-        pit::out(inb(pit::CHANNEL0))
-    }
+    // The read-back command latches channel 0's status, which the next
+    // channel 0 read returns; it changes neither the count nor OUT.
+    pit(pit::COMMAND).out8(pit::READBACK_STATUS0);
+    pit::out(pit(pit::CHANNEL0).in8())
 }
 
 /// Channel 2's count as an up-counter (16 bits).
 pub fn pit_read() -> u64 {
     let _g = PIT_LOCK.lock();
-    // SAFETY: the latch command then the two bytes of channel 2's count.
-    unsafe {
-        outb(pit::COMMAND, pit::LATCH);
-        let lo = inb(pit::CHANNEL2);
-        let hi = inb(pit::CHANNEL2);
-        pit::up(lo, hi)
-    }
+    // The latch command, then the two bytes of channel 2's count.
+    pit(pit::COMMAND).out8(pit::LATCH);
+    let lo = pit(pit::CHANNEL2).in8();
+    let hi = pit(pit::CHANNEL2).in8();
+    pit::up(lo, hi)
 }
 
 /// A counter a measurement can read.
@@ -513,31 +510,31 @@ impl Time {
 }
 
 fn tsc_features() -> (cpuid::Tsc, Option<Claimed>) {
-    let max = __cpuid_count(0, 0).eax;
-    let l1 = __cpuid_count(1, 0);
-    let max_ext = __cpuid_count(0x8000_0000, 0).eax;
-    let ext7 = (max_ext >= 0x8000_0007).then(|| __cpuid_count(0x8000_0007, 0).edx);
+    let max = cpu::cpuid(0, 0).eax;
+    let l1 = cpu::cpuid(1, 0);
+    let max_ext = cpu::cpuid(0x8000_0000, 0).eax;
+    let ext7 = (max_ext >= 0x8000_0007).then(|| cpu::cpuid(0x8000_0007, 0).edx);
     let features = cpuid::Tsc::decode(l1.ecx, l1.edx, ext7);
     let crystal = (max >= 0x15)
-        .then(|| __cpuid_count(0x15, 0))
+        .then(|| cpu::cpuid(0x15, 0))
         .and_then(|l| cpuid::crystal(l.eax, l.ebx, l.ecx));
     let base = (max >= 0x16)
-        .then(|| __cpuid_count(0x16, 0))
+        .then(|| cpu::cpuid(0x16, 0))
         .and_then(|l| cpuid::base_frequency(l.eax));
     // The hypervisor leaves exist only when CPUID says a hypervisor is
     // present (leaf 1 ECX bit 31).
     let hv = (l1.ecx & (1 << 31) != 0)
-        .then(|| __cpuid_count(0x4000_0000, 0).eax)
+        .then(|| cpu::cpuid(0x4000_0000, 0).eax)
         .filter(|&m| (0x4000_0010..0x5000_0000).contains(&m))
-        .and_then(|_| cpuid::hypervisor(__cpuid_count(0x4000_0010, 0).eax));
+        .and_then(|_| cpuid::hypervisor(cpu::cpuid(0x4000_0010, 0).eax));
     (features, cpuid::best(crystal, hv, base))
 }
 
 /// Whether this processor's TSC-deadline mode can be trusted
 /// (optimal_time::errata).
 fn deadline_errata() -> Deadline {
-    let l0 = __cpuid_count(0, 0);
-    let l1 = __cpuid_count(1, 0);
+    let l0 = cpu::cpuid(0, 0);
+    let l1 = cpu::cpuid(1, 0);
     errata::deadline(
         errata::intel(l0.ebx, l0.ecx, l0.edx),
         l1.ecx & (1 << 31) != 0,
@@ -550,7 +547,7 @@ fn deadline_errata() -> Deadline {
             // microcode's revision (SDM Vol. 3A, "Determining the
             // signature"); the write changes nothing else.
             unsafe { cpu::write_msr(IA32_BIOS_SIGN_ID, 0) };
-            let _ = __cpuid_count(1, 0);
+            let _ = cpu::cpuid(1, 0);
             errata::microcode_revision(cpu::read_msr(IA32_BIOS_SIGN_ID))
         },
     )
@@ -559,8 +556,11 @@ fn deadline_errata() -> Deadline {
 fn find_hpet(info: &BootInfo, warnings: &mut Vec<String>) -> Option<Hpet> {
     let table = crate::acpi::get().as_ref().ok()?.hpet?;
     let page = table.address & !(optimal_mm::PAGE_SIZE - 1);
-    let va = match paging::map_mmio(info, page, 1) {
-        Ok(va) => va + (table.address - page),
+    let regs = match paging::map_mmio(info, page, 1) {
+        Ok(m) => m.part(
+            table.address - page,
+            page + optimal_mm::PAGE_SIZE - table.address,
+        ),
         Err(e) => {
             warnings.push(format!(
                 "HPET at {:#x} could not be mapped ({e:?}); not used",
@@ -569,11 +569,7 @@ fn find_hpet(info: &BootInfo, warnings: &mut Vec<String>) -> Option<Hpet> {
             return None;
         }
     };
-    // SAFETY: `va` maps the register block named by the HPET table
-    // uncached; the capabilities register is its first 8 bytes and
-    // reading it has no side effects.
-    let raw = unsafe { ((va + hpet::CAPABILITIES) as *const u64).read_volatile() };
-    let caps = match Capabilities::decode(raw) {
+    let caps = match Capabilities::decode(regs.read64(hpet::CAPABILITIES)) {
         Ok(c) => c,
         Err(e) => {
             warnings.push(format!(
@@ -584,7 +580,7 @@ fn find_hpet(info: &BootInfo, warnings: &mut Vec<String>) -> Option<Hpet> {
         }
     };
     let h = Hpet {
-        regs: va,
+        regs,
         caps,
         claimed: AtomicU32::new(0),
     };
@@ -638,8 +634,8 @@ fn find_pm(info: &BootInfo, warnings: &mut Vec<String>) -> Option<Pm> {
                 return None;
             }
             match paging::map_mmio(info, page, 1) {
-                Ok(va) => Pm {
-                    access: PmAccess::Mem(va + (phys - page)),
+                Ok(m) => Pm {
+                    access: PmAccess::Mem(m, phys - page),
                     bits,
                     io: false,
                     address: phys,
@@ -730,10 +726,10 @@ pub fn init(info: &BootInfo) -> &'static Time {
         tsc_features.invariant = true;
     }
     // IA32_TSC_ADJUST, before the TSC is measured: a reset moves it.
-    let max_leaf = __cpuid_count(0, 0).eax;
+    let max_leaf = cpu::cpuid(0, 0).eax;
     let tsc_adjust = (tsc_features.present
         && max_leaf >= 7
-        && adjust::supported(__cpuid_count(7, 0).ebx))
+        && adjust::supported(cpu::cpuid(7, 0).ebx))
     .then(|| {
         #[cfg(feature = "ktest")]
         if let Some(v) = fake.adjust {

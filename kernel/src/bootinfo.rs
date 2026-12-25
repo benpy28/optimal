@@ -7,11 +7,16 @@
 //! map, the command line and the framebuffer description into statics, and
 //! afterwards only these copies are used.
 
-use limine::framebuffer::MemoryModel;
-use limine::memory_map::EntryType;
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use optimal_console::screen::{Channel, Mode, Refused, Screen};
 
 use crate::boot;
+use crate::limine;
 use crate::sync::Once;
 
 /// Most memory map entries accepted. Real PCs report tens; a map longer
@@ -35,18 +40,18 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn from_limine(t: EntryType) -> Kind {
+    /// The protocol's memory map types.
+    fn from_limine(t: u64) -> Kind {
         match t {
-            EntryType::USABLE => Kind::Usable,
-            EntryType::RESERVED => Kind::Reserved,
-            EntryType::ACPI_RECLAIMABLE => Kind::AcpiReclaimable,
-            EntryType::ACPI_NVS => Kind::AcpiNvs,
-            EntryType::BAD_MEMORY => Kind::Bad,
-            EntryType::BOOTLOADER_RECLAIMABLE => Kind::BootloaderReclaimable,
-            EntryType::EXECUTABLE_AND_MODULES => Kind::KernelAndModules,
-            EntryType::FRAMEBUFFER => Kind::Framebuffer,
-            // SAFETY: EntryType is a transparent wrapper around the raw u64.
-            other => Kind::Unknown(unsafe { core::mem::transmute::<EntryType, u64>(other) }),
+            0 => Kind::Usable,
+            1 => Kind::Reserved,
+            2 => Kind::AcpiReclaimable,
+            3 => Kind::AcpiNvs,
+            4 => Kind::Bad,
+            5 => Kind::BootloaderReclaimable,
+            6 => Kind::KernelAndModules,
+            7 => Kind::Framebuffer,
+            other => Kind::Unknown(other),
         }
     }
 
@@ -142,23 +147,23 @@ pub fn get() -> &'static BootInfo {
 /// is missing or something doesn't fit.
 pub fn capture() -> &'static BootInfo {
     let map = boot::MEMORY_MAP
-        .get_response()
+        .get()
         .expect("bootloader gave no memory map");
     let hhdm = boot::HHDM
-        .get_response()
+        .get()
         .expect("bootloader gave no direct-map offset")
-        .offset();
+        .offset;
     let exe = boot::EXECUTABLE_ADDRESS
-        .get_response()
+        .get()
         .expect("bootloader gave no kernel address");
-    if let Some(mode) = boot::PAGING_MODE.get_response() {
+    if let Some(mode) = boot::PAGING_MODE.get() {
         assert!(
-            mode.mode() == limine::paging::Mode::FOUR_LEVEL,
+            mode.mode == limine::PAGING_4_LEVEL,
             "bootloader enabled a paging mode other than 4-level"
         );
     }
 
-    let entries = map.entries();
+    let entries = map.iter();
     assert!(
         entries.len() <= MAX_MAP_ENTRIES,
         "memory map has {} entries, more than the {} supported",
@@ -173,8 +178,8 @@ pub fn capture() -> &'static BootInfo {
         }; MAX_MAP_ENTRIES],
         map_len: entries.len(),
         hhdm,
-        kernel_phys: exe.physical_base(),
-        kernel_virt: exe.virtual_base(),
+        kernel_phys: exe.physical,
+        kernel_virt: exe.virt,
         cmdline: [0; MAX_CMDLINE],
         cmdline_len: 0,
         framebuffer: None,
@@ -184,8 +189,8 @@ pub fn capture() -> &'static BootInfo {
     for (slot, e) in info.map.iter_mut().zip(entries) {
         *slot = MapEntry {
             base: e.base,
-            len: e.length,
-            kind: Kind::from_limine(e.entry_type),
+            len: e.len,
+            kind: Kind::from_limine(e.kind),
         };
     }
 
@@ -199,27 +204,24 @@ pub fn capture() -> &'static BootInfo {
     info.cmdline[..cmdline.len()].copy_from_slice(cmdline);
     info.cmdline_len = cmdline.len();
 
-    if let Some(fb) = boot::FRAMEBUFFER
-        .get_response()
-        .and_then(|r| r.framebuffers().next())
-    {
-        let screen = if fb.memory_model() == MemoryModel::RGB {
+    if let Some(fb) = boot::FRAMEBUFFER.get().and_then(|r| r.iter().next()) {
+        let screen = if fb.memory_model == limine::MEMORY_MODEL_RGB {
             Screen::new(&Mode {
-                width: fb.width(),
-                height: fb.height(),
-                pitch: fb.pitch(),
-                bits_per_pixel: fb.bpp(),
+                width: fb.width,
+                height: fb.height,
+                pitch: fb.pitch,
+                bits_per_pixel: fb.bpp,
                 red: Channel {
-                    size: fb.red_mask_size(),
-                    shift: fb.red_mask_shift(),
+                    size: fb.red_mask_size,
+                    shift: fb.red_mask_shift,
                 },
                 green: Channel {
-                    size: fb.green_mask_size(),
-                    shift: fb.green_mask_shift(),
+                    size: fb.green_mask_size,
+                    shift: fb.green_mask_shift,
                 },
                 blue: Channel {
-                    size: fb.blue_mask_size(),
-                    shift: fb.blue_mask_shift(),
+                    size: fb.blue_mask_size,
+                    shift: fb.blue_mask_shift,
                 },
             })
         } else {
@@ -227,11 +229,11 @@ pub fn capture() -> &'static BootInfo {
             Err(Refused::Channels)
         };
         info.framebuffer = Some(Framebuffer {
-            phys: (fb.addr() as u64).wrapping_sub(hhdm),
-            width: fb.width(),
-            height: fb.height(),
-            pitch: fb.pitch(),
-            bpp: fb.bpp(),
+            phys: (fb.address).wrapping_sub(hhdm),
+            width: fb.width,
+            height: fb.height,
+            pitch: fb.pitch,
+            bpp: fb.bpp,
             screen,
         });
     }
@@ -239,8 +241,8 @@ pub fn capture() -> &'static BootInfo {
     // revisions gave an HHDM address; such an address can't be physical
     // (it is in the upper half), so it is converted rather than misread.
     info.rsdp = boot::RSDP
-        .get_response()
-        .map(|r| r.address() as u64)
+        .get()
+        .map(|r| r.address)
         .filter(|&a| a != 0)
         .map(|a| if a >= hhdm { a - hhdm } else { a });
     info.microcode = find_microcode(&info);
@@ -249,9 +251,9 @@ pub fn capture() -> &'static BootInfo {
 
 fn find_microcode(info: &BootInfo) -> Microcode {
     let mut marked = boot::MODULES
-        .get_response()
-        .map_or(&[][..], |r| r.modules())
-        .iter()
+        .get()
+        .into_iter()
+        .flat_map(|r| r.iter())
         .filter(|m| m.string().to_bytes() == MICROCODE_STRING);
     let Some(m) = marked.next() else {
         return Microcode::None;
@@ -259,7 +261,7 @@ fn find_microcode(info: &BootInfo) -> Microcode {
     if marked.next().is_some() {
         return Microcode::Unusable("more than one microcode module");
     }
-    let (phys, len) = ((m.addr() as u64).wrapping_sub(info.hhdm), m.size());
+    let (phys, len) = (m.address.wrapping_sub(info.hhdm), m.size);
     // The kernel reads it through its own direct map, which covers what the
     // memory map lists, so it must be listed. Limine puts a module whose
     // hash it checked in bootloader-reclaimable memory (seen with 9.6.7),

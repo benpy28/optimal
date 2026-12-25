@@ -23,6 +23,12 @@
 //! must leave in place, the FACS (it holds the firmware waking vector), is
 //! never reclaimed, even if firmware wrongly puts it in reclaimable memory.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -36,6 +42,7 @@ use optimal_acpi::tables::{PhysRead, Root, TableRef, Tables};
 use optimal_acpi::{Error, checksum};
 use optimal_mm::paging::{Cache, Flags};
 
+use crate::arch::read_bytes;
 use crate::bootinfo::{BootInfo, Kind};
 use crate::mm::{frames, paging};
 use crate::sync::{IrqSpinLock, Once};
@@ -236,13 +243,10 @@ impl FirmwareMem {
         if paging::map_kernel_page(self.window, page, flags).is_err() {
             return false;
         }
-        let src = (self.window + (phys - page)) as *const u8;
-        for (i, b) in out.iter_mut().enumerate() {
-            // SAFETY: the window maps `page` read-only, `phys..phys+len`
-            // lies inside it (plan never lets a window piece cross a page),
-            // and the planner allowed every byte as firmware memory.
-            *b = unsafe { src.add(i).read_volatile() };
-        }
+        // SAFETY: the window maps `page` read-only, `phys..phys+len` lies
+        // inside it (plan never lets a window piece cross a page), and the
+        // planner allowed every byte as firmware memory.
+        unsafe { read_bytes(self.window + (phys - page), out) };
         paging::unmap_kernel_page(self.window).expect("read window vanished");
         true
     }

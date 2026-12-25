@@ -19,7 +19,7 @@ jobs:
       run:
         working-directory: bootloader
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust (version pinned in bootloader/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
@@ -49,7 +49,7 @@ jobs:
       run:
         working-directory: bootloader
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust (version pinned in bootloader/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
@@ -88,7 +88,7 @@ jobs:
       run:
         working-directory: bootloader
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust (version pinned in bootloader/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
@@ -103,7 +103,7 @@ jobs:
 
       - name: Fetch Limine (BSD-2-Clause, reference loader for the differential runs)
         run: |
-          git clone -q --depth 1 --branch v11.4.1-binary https://github.com/limine-bootloader/limine.git ../build/limine
+          ../scripts/fetch-limine.sh 11.4.1 ../build/limine
           make -C ../build/limine >/dev/null
 
       - name: Conformance (${{ matrix.case }})
@@ -111,7 +111,7 @@ jobs:
 
       - name: Logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: conformance-${{ matrix.case }}
           path: build/ob/*.log
@@ -131,7 +131,7 @@ jobs:
       run:
         working-directory: bootloader
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust (version pinned in bootloader/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
@@ -144,7 +144,7 @@ jobs:
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
 
       - name: Fetch Limine (BSD-2-Clause, reference loader for the differential runs)
-        run: git clone -q --depth 1 --branch v11.4.1-binary https://github.com/limine-bootloader/limine.git ../build/limine
+        run: ../scripts/fetch-limine.sh 11.4.1 ../build/limine
 
       - name: BIOS cases
         run: scripts/bios-case.sh
@@ -154,7 +154,7 @@ jobs:
 
       - name: Logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bios
           path: |
@@ -172,7 +172,7 @@ jobs:
       run:
         working-directory: bootloader
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust (version pinned in bootloader/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
@@ -192,7 +192,7 @@ jobs:
 
       - name: Logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: quirk-tests
           path: build/ob/*.out
@@ -212,7 +212,7 @@ jobs:
       run:
         working-directory: bootloader
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust (version pinned in bootloader/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
@@ -239,7 +239,7 @@ jobs:
 
       - name: Logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: secure-boot
           path: |

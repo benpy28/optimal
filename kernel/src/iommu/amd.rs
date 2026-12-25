@@ -140,7 +140,10 @@ fn inherited(info: &BootInfo, regs: Regs, ioapics: &[&IoApic]) -> Result<Mapped,
     // Refuses anything the memory map does not say is reserved.
     let pages = entries * table::ENTRY_BYTES / PAGE_SIZE;
     match paging::map_mmio(info, phys, pages) {
-        Ok(virt) => Ok(Mapped { virt, entries }),
+        Ok(m) => Ok(Mapped {
+            virt: m.address(),
+            entries,
+        }),
         Err(e) => Err(format!("{e:?}")),
     }
 }

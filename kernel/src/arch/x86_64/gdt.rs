@@ -6,6 +6,11 @@
 //! can strike when the current stack is broken (double fault, NMI, machine
 //! check) each get their own known-good IST stack.
 
+#![allow(
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use core::arch::asm;
 use core::mem::size_of;
 use core::ptr::addr_of;
@@ -92,39 +97,43 @@ fn tss_descriptor(base: u64) -> (u64, u64) {
 /// # Safety
 /// Must be called once per CPU, early in boot, with interrupts disabled.
 pub unsafe fn init() {
-    // SAFETY: single-threaded early boot; nothing else references these
-    // statics yet, so taking raw pointers and writing through them is sound.
+    let (gdt, tss) = (&raw mut GDT, &raw mut TSS_STORE);
+    // SAFETY: early boot on one CPU, and this is called once: nothing else
+    // refers to this static from Rust, before or after.
+    let gdt = unsafe { &mut *gdt };
+    // SAFETY: as above.
+    let tss = unsafe { &mut *tss };
+    let stacks = &raw mut IST_STACKS as u64;
+    for (i, slot) in [IST_DOUBLE_FAULT, IST_NMI, IST_MACHINE_CHECK]
+        .into_iter()
+        .enumerate()
+    {
+        // The stack grows down, so the IST entry is its top end.
+        tss.ist[usize::from(slot) - 1] = stacks + (i as u64 + 1) * IST_STACK_SIZE as u64;
+    }
+    let (tss_low, tss_high) = tss_descriptor(tss as *const _ as u64);
+    *gdt = [
+        0,
+        segment(true, 0),
+        segment(false, 0),
+        segment(false, 3),
+        segment(true, 3),
+        tss_low,
+        tss_high,
+    ];
+    let ptr = DescriptorTablePointer {
+        limit: (size_of::<[u64; 7]>() - 1) as u16,
+        base: gdt as *const _ as u64,
+    };
+    // SAFETY: `ptr` describes the table just filled in, which stays.
     unsafe {
-        let tss = &raw mut TSS_STORE;
-        let stacks = &raw mut IST_STACKS;
-        for (i, slot) in [IST_DOUBLE_FAULT, IST_NMI, IST_MACHINE_CHECK]
-            .iter()
-            .enumerate()
-        {
-            // The stack grows down, so the IST entry is its top end.
-            let top = (&raw mut (*stacks)[i]) as u64 + IST_STACK_SIZE as u64;
-            (*tss).ist[(*slot - 1) as usize] = top;
-        }
+        asm!("lgdt [{}]", in(reg) addr_of!(ptr), options(readonly, nostack, preserves_flags))
+    };
 
-        let (tss_low, tss_high) = tss_descriptor(tss as u64);
-        let gdt = &raw mut GDT;
-        *gdt = [
-            0,
-            segment(true, 0),
-            segment(false, 0),
-            segment(false, 3),
-            segment(true, 3),
-            tss_low,
-            tss_high,
-        ];
-
-        let ptr = DescriptorTablePointer {
-            limit: (size_of::<[u64; 7]>() - 1) as u16,
-            base: gdt as u64,
-        };
-        asm!("lgdt [{}]", in(reg) addr_of!(ptr), options(readonly, nostack, preserves_flags));
-
-        // Reload CS with a far return, then the data segments.
+    // Reload CS with a far return, then the data segments.
+    // SAFETY: the selectors are those of the table just loaded; the far
+    // return goes to the next line.
+    unsafe {
         asm!(
             "push {cs}",
             "lea {tmp}, [rip + 2f]",
@@ -141,8 +150,9 @@ pub unsafe fn init() {
             ds = in(reg) u64::from(KERNEL_DATA),
             tmp = out(reg) _,
             options(preserves_flags),
-        );
+        )
+    };
 
-        asm!("ltr {:x}", in(reg) TSS, options(nostack, preserves_flags));
-    }
+    // SAFETY: that table's TSS, which stays.
+    unsafe { asm!("ltr {:x}", in(reg) TSS, options(nostack, preserves_flags)) };
 }

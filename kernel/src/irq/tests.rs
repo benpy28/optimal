@@ -243,8 +243,10 @@ fn in_service_handler(_: &mut InterruptFrame) {
     // irq::dispatch, which returns.
     unsafe { asm!("int 0xff") };
     STILL[0].store(in_service(), Ordering::SeqCst);
+    // SAFETY: as above.
     unsafe { asm!("int 0x86") };
     STILL[1].store(in_service(), Ordering::SeqCst);
+    // SAFETY: as above.
     unsafe { asm!("int 0x27") };
     STILL[2].store(in_service(), Ordering::SeqCst);
     HITS.fetch_add(1, Ordering::SeqCst);

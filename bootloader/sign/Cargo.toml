@@ -7,4 +7,4 @@ publish.workspace = true
 
 [dependencies]
 optimal-boot-core = { path = "../core" }
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }

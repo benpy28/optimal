@@ -4,19 +4,25 @@
 //! which order, is decided by the host-tested optimal-apic crate; see
 //! `crate::irq` for the setup itself.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use optimal_apic::lapic::{self, ICR_PENDING, Ipi};
 use optimal_apic::{ioapic, pic};
 
+use super::Mmio;
 use super::cpu;
-use super::port::{inb, outb};
+use super::port::{Port, outb};
 
 /// The boot CPU's local APIC, in the mode the kernel put it in.
 #[derive(Clone, Copy, Debug)]
 pub enum Lapic {
     /// x2APIC: registers are MSRs.
     X2,
-    /// xAPIC: registers are uncached MMIO at this virtual address.
-    X { regs: u64 },
+    /// xAPIC: registers are in memory.
+    X { regs: Mmio },
 }
 
 impl Lapic {
@@ -28,9 +34,7 @@ impl Lapic {
             }
             Lapic::X { regs } => {
                 debug_assert!(lapic::xapic_register(reg));
-                // SAFETY: `regs` maps the local APIC's 4 KiB register page
-                // uncached (irq::init), and `reg` is a register offset in it.
-                unsafe { ((regs + u64::from(reg)) as *const u32).read_volatile() }
+                regs.read32(u64::from(reg))
             }
         }
     }
@@ -45,8 +49,9 @@ impl Lapic {
             }
             Lapic::X { regs } => {
                 debug_assert!(lapic::xapic_register(reg));
-                // SAFETY: as in read.
-                unsafe { ((regs + u64::from(reg)) as *mut u32).write_volatile(value) }
+                // SAFETY: a local APIC register, with a value the
+                // optimal-apic encoders produced for it.
+                unsafe { regs.write32(u64::from(reg), value) }
             }
         }
     }
@@ -107,26 +112,22 @@ impl Lapic {
 /// (IOREGSEL then IOWIN is a pair).
 #[derive(Clone, Copy, Debug)]
 pub struct IoApicRegs {
-    pub regs: u64,
+    pub regs: Mmio,
 }
 
 impl IoApicRegs {
     pub fn read(self, reg: u8) -> u32 {
-        // SAFETY: `regs` maps an I/O APIC's register block (irq::init
-        // checked the address with ioapic::address_ok, so IOREGSEL and IOWIN
-        // are in the mapped page).
-        unsafe {
-            ((self.regs + ioapic::IOREGSEL) as *mut u32).write_volatile(u32::from(reg));
-            ((self.regs + ioapic::IOWIN) as *const u32).read_volatile()
-        }
+        // SAFETY: only selects what IOWIN shows.
+        unsafe { self.regs.write32(ioapic::IOREGSEL, u32::from(reg)) };
+        self.regs.read32(ioapic::IOWIN)
     }
 
     pub fn write(self, reg: u8, value: u32) {
         // SAFETY: as in read.
-        unsafe {
-            ((self.regs + ioapic::IOREGSEL) as *mut u32).write_volatile(u32::from(reg));
-            ((self.regs + ioapic::IOWIN) as *mut u32).write_volatile(value);
-        }
+        unsafe { self.regs.write32(ioapic::IOREGSEL, u32::from(reg)) };
+        // SAFETY: an I/O APIC register, with a value the optimal-apic
+        // encoders produced for it.
+        unsafe { self.regs.write32(ioapic::IOWIN, value) };
     }
 
     /// Redirection entry `pin` as (low, high).
@@ -139,10 +140,21 @@ impl IoApicRegs {
     /// caller checked optimal_apic::eoi::IoApic::has_eoi, so the register
     /// exists and is inside the mapped page.
     pub fn eoi(self, vector: u8) {
-        // SAFETY: as in read; +0x40 is in the same page (eoi_in_page).
-        unsafe { ((self.regs + ioapic::EOI) as *mut u32).write_volatile(u32::from(vector)) }
+        // SAFETY: ends interrupts the I/O APIC itself sent.
+        unsafe { self.regs.write32(ioapic::EOI, u32::from(vector)) }
     }
 }
+
+// SAFETY (all four): an 8259's ports. It has no access to memory, and which
+// interrupts it lets through is no matter of memory safety: every vector has
+// a handler.
+const MASTER_CMD: Port = unsafe { Port::new(pic::MASTER_CMD) };
+// SAFETY: as above.
+const MASTER_DATA: Port = unsafe { Port::new(pic::MASTER_DATA) };
+// SAFETY: as above.
+const SLAVE_CMD: Port = unsafe { Port::new(pic::SLAVE_CMD) };
+// SAFETY: as above.
+const SLAVE_DATA: Port = unsafe { Port::new(pic::SLAVE_DATA) };
 
 /// Give a slow 8259 time between commands: a write to the POST port 0x80,
 /// which nothing decodes, takes about a microsecond on the ISA bus.
@@ -154,22 +166,18 @@ fn io_wait() {
 /// Is there an 8259 at the standard ports? Masks everything on both chips
 /// as a side effect (with the master's cascade line open while probing).
 pub fn pic_probe() -> bool {
-    // SAFETY: the 8259 mask registers; masking is always safe, and with no
-    // PIC the writes go nowhere.
-    unsafe {
-        outb(pic::SLAVE_DATA, pic::ALL_MASKED);
-        outb(pic::MASTER_DATA, pic::PROBE);
-        io_wait();
-        let back = inb(pic::MASTER_DATA);
-        outb(pic::MASTER_DATA, pic::ALL_MASKED);
-        back == pic::PROBE
-    }
+    // With no PIC the writes go nowhere.
+    SLAVE_DATA.out8(pic::ALL_MASKED);
+    MASTER_DATA.out8(pic::PROBE);
+    io_wait();
+    let back = MASTER_DATA.in8();
+    MASTER_DATA.out8(pic::ALL_MASKED);
+    back == pic::PROBE
 }
 
 /// The two mask registers, (master, slave).
 pub fn pic_masks() -> (u8, u8) {
-    // SAFETY: reading the mask registers has no side effects.
-    unsafe { (inb(pic::MASTER_DATA), inb(pic::SLAVE_DATA)) }
+    (MASTER_DATA.in8(), SLAVE_DATA.in8())
 }
 
 /// Run a port write sequence from optimal_apic::pic.
@@ -184,22 +192,18 @@ pub fn pic_write(seq: &[(u16, u8)]) {
 
 /// The in-service registers, (master, slave).
 pub fn pic_in_service() -> (u8, u8) {
-    // SAFETY: OCW3 selects the ISR for the next command-port read; it
-    // changes nothing else.
-    unsafe {
-        outb(pic::MASTER_CMD, pic::OCW3_READ_ISR);
-        outb(pic::SLAVE_CMD, pic::OCW3_READ_ISR);
-        (inb(pic::MASTER_CMD), inb(pic::SLAVE_CMD))
-    }
+    // OCW3 selects the ISR for the next command-port read; it changes
+    // nothing else.
+    MASTER_CMD.out8(pic::OCW3_READ_ISR);
+    SLAVE_CMD.out8(pic::OCW3_READ_ISR);
+    (MASTER_CMD.in8(), SLAVE_CMD.in8())
 }
 
 /// Non-specific EOI to the slave (if asked) and the master.
 pub fn pic_eoi(slave: bool) {
-    // SAFETY: OCW2 EOI retires the highest in-service line.
-    unsafe {
-        if slave {
-            outb(pic::SLAVE_CMD, pic::EOI);
-        }
-        outb(pic::MASTER_CMD, pic::EOI);
+    // OCW2 EOI retires the highest in-service line.
+    if slave {
+        SLAVE_CMD.out8(pic::EOI);
     }
+    MASTER_CMD.out8(pic::EOI);
 }

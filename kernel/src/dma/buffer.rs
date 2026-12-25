@@ -16,6 +16,11 @@
 //!
 //! Before Phase 2 there are no threads, so claims do not race.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

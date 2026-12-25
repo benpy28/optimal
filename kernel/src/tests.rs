@@ -43,6 +43,7 @@ ktest!(breakpoint_handler_returns, {
     let before = idt::BREAKPOINTS.load(Ordering::SeqCst);
     // SAFETY: int3 traps into our handler, which counts it and returns.
     unsafe { asm!("int3") };
+    // SAFETY: as above.
     unsafe { asm!("int3") };
     assert_eq!(idt::BREAKPOINTS.load(Ordering::SeqCst), before + 2);
 });

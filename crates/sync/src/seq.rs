@@ -23,6 +23,7 @@ pub struct Words<const N: usize>([AtomicU64; N]);
 
 impl<const N: usize> Words<N> {
     #[inline(always)]
+    #[allow(clippy::indexing_slicing, reason = "callers know how many there are")]
     pub fn get(&self, i: usize) -> u64 {
         self.0[i].load(Ordering::Relaxed)
     }

@@ -1,0 +1,473 @@
+# Every module of the kernel and the loader that contains `unsafe`, with the
+# SHA-256 of the whole module (design/core.md, "Unsafe inventory"). CI fails
+# if one changes without this file: run `scripts/core-rules.py --update` and
+# look at each module it touches as a whole, since the safe code next to an
+# `unsafe` block often upholds what the block relies on.
+#
+# reviewed     who outside the change's author has read this exact version, or
+#              "no". A change resets it. So far nobody has: the outside audit
+#              of the Phase 1 core has not been held.
+# send_sync    the module's `unsafe impl Send` and `Sync`; each one's reason is
+#              the SAFETY comment above it, which clippy insists on.
+
+[[module]]
+path = "kernel/src/acpi.rs"
+sha256 = "c25f1cf095cfe40e2ab088153dfbeee47cf1731adcb2a4907ca8edf8633e4164"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/arch/x86_64/apic.rs"
+sha256 = "2459ba4e27feae030bef78864732e8145504dd9eb914fd235d1701d9e98bb65a"
+blocks = 13
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/arch/x86_64/cpu.rs"
+sha256 = "beff2a94047bd354ac0d152d5f4a47dbe33b3b424a625a24bd91b35a70595e0e"
+blocks = 28
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/arch/x86_64/gdt.rs"
+sha256 = "7019a5f74ddef0acb7ae019217418cae677444f8c7822e4777d912ea95873987"
+blocks = 5
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/arch/x86_64/idt.rs"
+sha256 = "104f3d07a4b02f182bb8403cbc5225718ac898646167df3f7c4c787fd6341896"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/arch/x86_64/mmio.rs"
+sha256 = "f7e94a947570861afbca3b5e187bcd7cb41005ed04fe449e3befa3d30721772f"
+blocks = 6
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/arch/x86_64/mod.rs"
+sha256 = "c219a35ec54c02447cadc457d99960874a0b5d94e3e82b5c1bb48e83e8c448e9"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/arch/x86_64/port.rs"
+sha256 = "e57587dfe78b6a96ccd83e81d3effa19e148b78bae23702403f22b5975c9ef71"
+blocks = 7
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/backtrace.rs"
+sha256 = "0f2eb095df8673e14d893e682ef488b508a1a19b0658ff94364f6340e1f7a57d"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/boot.rs"
+sha256 = "b761b29f99a06e67acc5bf80786e7dab69f69a3bde7173390378eb2a9f34bed7"
+blocks = 0
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/console/tests.rs"
+sha256 = "638c7c8f83b56473b33d6a0237417f0e33374f1a82743922afe4bf2b41065e6e"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/console.rs"
+sha256 = "7096f0b1d45416ee0e7f52e73fd9cc6165db0209d4bf21fd6b90c97ff6f6cfdf"
+blocks = 4
+send_sync = ["Sync for Exclusive"]
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/crashtest.rs"
+sha256 = "a043fb721baa505174334f98910878a1bb3a20bfda52234cbd4df1bd82876f71"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/dma/buffer.rs"
+sha256 = "75cc1acd1d7e33f06875504b6bc880519c8cc8be5712ffeca3723b7ab073beab"
+blocks = 3
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/iommu/amd.rs"
+sha256 = "510afbadba2ddd3e597a0558218399fd96c0a4b5b386a70be726f440980cb765"
+blocks = 7
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/iommu/edu.rs"
+sha256 = "534fce050806800b54f2b8ce3262bb7cec4cbb0fb849d0fb265f67d3b1000cbe"
+blocks = 7
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/iommu/hostile.rs"
+sha256 = "f634794ead3f4a3b7553a4eda477b4268e6845b68ba187a36d76b30e46d4f439"
+blocks = 4
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/iommu/intel.rs"
+sha256 = "4f6807558213511b4e12f0be6f5a80a60b7ce43b3024abd62492327fd84ea174"
+blocks = 3
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/iommu/memory.rs"
+sha256 = "ca7bd89813d392258f90c3c8dbd701f8df78a0a3856abc7f4745456ddae0c780"
+blocks = 4
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/iommu.rs"
+sha256 = "f1f12feaf3173ce09f3b36c71811f3a44f33bce8663e60ae40b3709e64d3ee7a"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/irq/level.rs"
+sha256 = "b9e442aa1aa24ff6e037f192b42235f07e1e4020f17c3e2d4cc03a67fb15e985"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/irq/tests.rs"
+sha256 = "6886c96ca9cd96dba227ff2b389d26f84ffd20a4faf8fc799f32201ec1e33f56"
+blocks = 5
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/irq.rs"
+sha256 = "944ccc9910ecc406fcbd8f4efe4620fd73aa5e0d05a0a3f9a1353e9079301325"
+blocks = 3
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/ktest.rs"
+sha256 = "39832bdfbe2c8fa91a93ac3c70f5fd378cfa376ddf94b60fc9844ddcfbd87bb0"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/limine.rs"
+sha256 = "ba06bb8a8494c76aa7bec3cc68117c1939d53aa06f04dda9bffb5f8763c8687f"
+blocks = 6
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/main.rs"
+sha256 = "47a2562bf45c50d544445a6e32222084fe737817fc1c5eba3004b53234138743"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/microcode/tests.rs"
+sha256 = "4b32ba6b4e536f65e984497bd69f491f11f1fd4bf58f2af0423a36bbe7d72894"
+blocks = 5
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/microcode.rs"
+sha256 = "56f9efe569d22613c1a91535d128303ee762d1d7668eac8d237db132d98cc1a8"
+blocks = 4
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/mm/frames.rs"
+sha256 = "5df18f5ab94d791c92ad2256aba637a2cdbad4dbecf54731dcbc1f6dec649cb3"
+blocks = 3
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/mm/heap.rs"
+sha256 = "62d41f3c77407964eaba983fab6cb7fba98fa714bdbc5a4230804bcd5c946795"
+blocks = 13
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/mm/heap_tests.rs"
+sha256 = "805d218b2f2c03cefeb830df01272f4a32b153ffbf024a33adcf2f745233ca77"
+blocks = 6
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/mm/paging.rs"
+sha256 = "ef5b2a28ff3df0b747ea19d781f53de1687dd2490597cc190b7a0fa372aa7192"
+blocks = 9
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/mm/paging_tests.rs"
+sha256 = "ce5b8083819412609668becc1b37aaf9218343764598baed5074f13efd0d6ec4"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/mm/tests.rs"
+sha256 = "09256e49df33b12c0c8a2f7d93ffa90d4b687dcec15b0671f81e2c8a7a25bee5"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/pci/acs.rs"
+sha256 = "10a96a24b21f695ecb65dff1aaab188928c006bc5c7f961052a7a1979f5d5de5"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/pci.rs"
+sha256 = "d5ab6d19cd6b029c3ef08c52f8aa4c6957e945111b61ea611ad245daceab1fe3"
+blocks = 8
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/serial.rs"
+sha256 = "12f5cbb9e9675218f1d68912311376746f72f1f72479c87002641a0033e558bb"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/tests.rs"
+sha256 = "145713160ee269edbb8fbe2f77449189d4996401d92a75e15366e4169d0c6911"
+blocks = 8
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/time/tests.rs"
+sha256 = "51545625a822c712826114b0ca1c7625c64c0438a3a150ea11039f6bf80a66aa"
+blocks = 3
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/time.rs"
+sha256 = "1ed395491603cbf59545c2c4e7596e2e812eed859894934762628653efd1eef0"
+blocks = 6
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/timer.rs"
+sha256 = "4fa66ae453fe2bf24fb0939a7918777e500f840e67afb5410de7d6f25ba912e8"
+blocks = 5
+reviewed = "no"
+
+[[module]]
+path = "crates/sync/src/cell.rs"
+sha256 = "9a48169633dc485d99374a56a4a1da97c9b40127b860c87bc77d58bff896d81a"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "crates/sync/src/once.rs"
+sha256 = "910c2ebbb1b624b504c86f072c9be02a935cd024e368e26a75401e92ead12d88"
+blocks = 2
+send_sync = ["Sync for Once", "Send for Once"]
+reviewed = "no"
+
+[[module]]
+path = "crates/sync/src/spin.rs"
+sha256 = "66dc5f308b42cd9aded55d03d77d3d8f957b394768839274e33b5d81b76387de"
+blocks = 2
+send_sync = ["Sync for IrqSpinLock", "Send for IrqSpinLock"]
+reviewed = "no"
+
+[[module]]
+path = "bootloader/handoff/src/finish.rs"
+sha256 = "77fe6e03217ff7fb9eebad5a10ee3b7155f42bd6fea75ea9a512c431fff18997"
+blocks = 18
+reviewed = "no"
+
+[[module]]
+path = "bootloader/handoff/src/hw.rs"
+sha256 = "15d6f6503e7e970f1571fee411b905611c210a1d30f21c7773270e750133c21a"
+blocks = 13
+reviewed = "no"
+
+[[module]]
+path = "bootloader/handoff/src/mem.rs"
+sha256 = "d7f5f853e979695fc423c4cd45ee6878822e6ef1050c6770ce4696d412e2ab07"
+blocks = 3
+reviewed = "no"
+
+[[module]]
+path = "bootloader/handoff/src/mp.rs"
+sha256 = "5b78e261d9e885d32860a0ae71d9cbf51a29057196cb69e14074cdb8d3f18208"
+blocks = 28
+reviewed = "no"
+
+[[module]]
+path = "bootloader/handoff/src/platform.rs"
+sha256 = "d3b46e693304e0f8c8770a6a92ca91fb6c4c1e911c6826f3c62b9382c1bc0afc"
+blocks = 11
+reviewed = "no"
+
+[[module]]
+path = "bootloader/handoff/src/sys.rs"
+sha256 = "e887465c8254aebcd5371eedd358de2a333813926c111daf5240b4e3df1ba5cf"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "bootloader/handoff/src/trampoline.rs"
+sha256 = "605be7f88eda237c0ae4a80f90febd429544c9ee94c3300db84ab6a0083e113e"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "bootloader/loader/src/boot.rs"
+sha256 = "8df27ae2658d3d905d9cc73d9ef3ee8d8e3793399c289878fb2bd127b68f8772"
+blocks = 6
+reviewed = "no"
+
+[[module]]
+path = "bootloader/loader/src/console.rs"
+sha256 = "b63288548b327ff4f89076f9397ddbb285e53d04c8e8ac3676c96d823aadf7f3"
+blocks = 4
+reviewed = "no"
+
+[[module]]
+path = "bootloader/loader/src/fs.rs"
+sha256 = "076791299916464154703f38e7b25f1b867d5bb2b7c27454dfe5a2ceb0edfadc"
+blocks = 15
+reviewed = "no"
+
+[[module]]
+path = "bootloader/loader/src/gop.rs"
+sha256 = "e0e03ed0abc89ff404413a001cc8db0b336e40cfd7d245a5f8f76a99fa125da2"
+blocks = 9
+reviewed = "no"
+
+[[module]]
+path = "bootloader/loader/src/main.rs"
+sha256 = "222b59c70219d84798502e97f1254228689eb77fa08b7d0b191710fad9b35a5b"
+blocks = 0
+reviewed = "no"
+
+[[module]]
+path = "bootloader/loader/src/memory.rs"
+sha256 = "d033c2a27737cab0642c58f62b0c7f38037a31e799582a2e4b229464545091ac"
+blocks = 4
+reviewed = "no"
+
+[[module]]
+path = "bootloader/loader/src/menu.rs"
+sha256 = "2cb061a967a87e5381307625502e9f3d51a82d7b1feaa3e1f68d5ea51a430c0c"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "bootloader/loader/src/tpm.rs"
+sha256 = "d481a8849a001b3bda0e087bb703d7dff46f123a9ede4518aa5582c8d60e6c8f"
+blocks = 8
+reviewed = "no"
+
+[[module]]
+path = "bootloader/bios/src/bios.rs"
+sha256 = "9b915277642078d7bf1770c41d18b9aca3c671838f678fcd1d827bb1cc2bc254"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "bootloader/bios/src/boot.rs"
+sha256 = "dbfc8c60beb3abdbc6f4c8e53ddf66006c0e1694a9f85fb4b70f439448c3bd81"
+blocks = 4
+reviewed = "no"
+
+[[module]]
+path = "bootloader/bios/src/console.rs"
+sha256 = "8998d2de3f6d14ef67184f79f40c1cf19fad6b7164591da31c319671332df7f7"
+blocks = 3
+reviewed = "no"
+
+[[module]]
+path = "bootloader/bios/src/disk.rs"
+sha256 = "6c63d154c9569c2d9548a95e5423ed1c8ae5a7d25792cbbd82c7be655ce9d07a"
+blocks = 5
+reviewed = "no"
+
+[[module]]
+path = "bootloader/bios/src/handoff.rs"
+sha256 = "7e2f178aa4b0043dacd5b9acecc6b6c5776d31c7997031a9721bb577ac0f7a0b"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "bootloader/bios/src/hw.rs"
+sha256 = "e81a1fcf63ddc4d0f4470af9d166417a387657b3d1cfe509c0e6b2ee8ff18e51"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "bootloader/bios/src/idt.rs"
+sha256 = "d4cf9d7005310cd8dcf1883d85f0ca50fc71ec6c1953841f4906f468c247704e"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "bootloader/bios/src/main.rs"
+sha256 = "74cc02db86c77aa8b153e8ccefd29614e02a80adcbaf360d1fd8531fe5847d04"
+blocks = 0
+reviewed = "no"
+
+[[module]]
+path = "bootloader/bios/src/mem.rs"
+sha256 = "9bed142dc5f7b700ee72d518f236c17a13a8c0988bb1dcf07be4fed83ded183b"
+blocks = 9
+send_sync = ["Sync for Global"]
+reviewed = "no"
+
+[[module]]
+path = "bootloader/bios/src/vbe.rs"
+sha256 = "0a4726f6612da4d5fe60e6f5dc88c97ee6939de707980f44787d48d41086a22e"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "bootloader/conformance/src/checks.rs"
+sha256 = "11a3c8b5ea8b8b164dfe34d2243ee92f40465a304505aa969d6e874aa8acf8da"
+blocks = 35
+reviewed = "no"
+
+[[module]]
+path = "bootloader/conformance/src/main.rs"
+sha256 = "f10d7b1b4814adf78d0cf6232894ee4fb120e00785eef6867e2ba6a2cc2b289d"
+blocks = 1
+reviewed = "no"
+
+[[module]]
+path = "bootloader/conformance/src/phys.rs"
+sha256 = "18c627ddf38f559d40ddf0afd49af42b8b8205e3726f3950d7249a8fcb3b7b31"
+blocks = 10
+reviewed = "no"
+
+[[module]]
+path = "bootloader/conformance/src/req.rs"
+sha256 = "03b25f16a6954f969974aaef163e9d43dcb249e8ed15a7ce38e212343a8e84b9"
+blocks = 2
+send_sync = ["Sync for Raw", "Sync for EntryReq"]
+reviewed = "no"
+
+[[module]]
+path = "bootloader/conformance/src/serial.rs"
+sha256 = "74c75a54edeeef056bfc5e0d60b9a5f8682baaceece562ceb33a1d20190f0fb7"
+blocks = 2
+reviewed = "no"
+
+[[module]]
+path = "bootloader/quirk/src/acpi_edit.rs"
+sha256 = "1170962b077c4b337e7c2b21f8c34c7b3458656dacdef83b13e2c06167895bd4"
+blocks = 11
+reviewed = "no"
+
+[[module]]
+path = "bootloader/quirk/src/main.rs"
+sha256 = "ee62f3f049d72dd52d2d8558911c4b093cca919f622eecad7b41df7906a09faf"
+blocks = 38
+send_sync = ["Sync for Shared"]
+reviewed = "no"

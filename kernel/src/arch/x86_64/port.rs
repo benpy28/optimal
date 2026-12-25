@@ -57,3 +57,27 @@ pub unsafe fn outl(port: u16, value: u32) {
         asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags))
     };
 }
+
+/// A port that any code may read and write: no access of it can break memory
+/// safety.
+#[derive(Clone, Copy)]
+pub struct Port(u16);
+
+impl Port {
+    /// # Safety
+    /// No read or write of `port`, whatever the value, makes a device touch
+    /// memory or turns off something memory safety rests on.
+    pub const unsafe fn new(port: u16) -> Port {
+        Port(port)
+    }
+    #[inline]
+    pub fn out8(self, value: u8) {
+        // SAFETY: `new`'s contract.
+        unsafe { outb(self.0, value) }
+    }
+    #[inline]
+    pub fn in8(self) -> u8 {
+        // SAFETY: `new`'s contract.
+        unsafe { inb(self.0) }
+    }
+}

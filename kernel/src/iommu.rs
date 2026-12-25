@@ -9,6 +9,12 @@
 //! with every interrupt blocked but for those the kernel gave out
 //! ([`remap`], 1c4b3).
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -25,6 +31,7 @@ use optimal_iommu::vtd::fault;
 use optimal_iommu::{amdvi, vtd};
 use optimal_mm::PAGE_SIZE;
 
+use crate::arch::Mmio;
 use crate::bootinfo::{BootInfo, Kind as MemoryKind};
 use crate::dma::{Dma, Keep};
 use crate::mm::paging;
@@ -59,37 +66,26 @@ pub enum Kind {
 
 /// A unit's registers, mapped.
 #[derive(Clone, Copy, Debug)]
-pub struct Regs {
-    virt: u64,
-    len: u64,
-}
+pub struct Regs(Mmio);
 
 impl Regs {
-    fn at(self, offset: u64, bytes: u64) -> u64 {
-        assert!(offset.is_multiple_of(bytes) && offset + bytes <= self.len);
-        self.virt + offset
-    }
     pub fn read32(self, offset: u64) -> u32 {
-        // SAFETY: `at` checked it is an aligned register inside the unit's
-        // range, which is mapped uncached for good; no IOMMU register has a
-        // read side effect.
-        unsafe { (self.at(offset, 4) as *const u32).read_volatile() }
+        self.0.read32(offset)
     }
     pub fn read64(self, offset: u64) -> u64 {
-        // SAFETY: as in read32.
-        unsafe { (self.at(offset, 8) as *const u64).read_volatile() }
+        self.0.read64(offset)
     }
     fn write32(self, offset: u64, value: u32) {
         crate::arch::cpu::mfence();
-        // SAFETY: as in read32. What a write makes the unit do is up to
-        // the callers, `intel` and `amd` alone: they only ever point it at
-        // tables from `memory`, which are never freed, and block more DMA.
-        unsafe { (self.at(offset, 4) as *mut u32).write_volatile(value) }
+        // SAFETY: what a write makes the unit do is up to the callers,
+        // `intel` and `amd` alone: they only ever point it at tables from
+        // `memory`, which are never freed, and block more DMA.
+        unsafe { self.0.write32(offset, value) }
     }
     fn write64(self, offset: u64, value: u64) {
         crate::arch::cpu::mfence();
         // SAFETY: as in write32.
-        unsafe { (self.at(offset, 8) as *mut u64).write_volatile(value) }
+        unsafe { self.0.write64(offset, value) }
     }
 }
 
@@ -235,7 +231,7 @@ fn count(w: &mut Vec<String>, table: &str, n: usize, what: &str) {
 
 fn map(info: &BootInfo, base: u64, len: u64) -> Result<Regs, String> {
     paging::map_mmio(info, base, len / PAGE_SIZE)
-        .map(|virt| Regs { virt, len })
+        .map(Regs)
         .map_err(|e| format!("{e:?}"))
 }
 

@@ -25,6 +25,11 @@
 //! register write in directed mode. MSIs, which later phases use for
 //! every device that has them, need none of this.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
 #![cfg_attr(
     not(feature = "ktest"),
     expect(

@@ -14,6 +14,11 @@
 //! straight to that device, past the unit; there is no such window where
 //! there is RAM. They also stay clear of the interrupt range (FEExxxxxh).
 
+#![allow(
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

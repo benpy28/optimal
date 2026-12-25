@@ -5,6 +5,14 @@
 //! `optimal_mm::zones::plan` from the usable entries of the memory map;
 //! the metadata arrays are reached through the current direct map.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use optimal_mm::PAGE_SIZE;
@@ -96,11 +104,16 @@ pub fn init(info: &BootInfo) -> Summary {
         // divides the page-aligned start. Each entry is written before the
         // slice is formed, so no invalid value is ever read.
         let meta = unsafe {
-            for k in 0..z.frames as usize {
-                ptr.add(k).write(FrameMeta::RESERVED);
-            }
-            core::slice::from_raw_parts_mut(ptr, z.frames as usize)
+            core::slice::from_raw_parts_mut(
+                ptr.cast::<core::mem::MaybeUninit<FrameMeta>>(),
+                z.frames as usize,
+            )
         };
+        for m in &mut *meta {
+            m.write(FrameMeta::RESERVED);
+        }
+        // SAFETY: every entry was just written.
+        let meta = unsafe { meta.assume_init_mut() };
         a.buddies[i] = Some(Buddy::new(meta, z.base_frame));
         metadata_bytes += z.meta.len();
     }

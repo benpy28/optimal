@@ -25,12 +25,18 @@
 //!   510       never mapped
 //!   511       kernel image (Limine places it at random in the top 2 GiB)
 
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use optimal_mm::PAGE_SIZE;
 use optimal_mm::paging::{AddressSpace, Cache, Flags, PageSize, TableMemory, for_each_page};
 
-use crate::arch::cpu;
+use crate::arch::{Mmio, cpu};
 use crate::bootinfo::BootInfo;
 use crate::mm::frames;
 use crate::sync::{IrqSpinLock, Once};
@@ -91,39 +97,32 @@ pub fn layout() -> &'static Layout {
     LAYOUT.get().expect("kernel page tables not built yet")
 }
 
+/// The address of one entry of the table at `table`, through the direct map.
+fn entry(table: u64, index: usize) -> u64 {
+    assert!(index < 512);
+    frames::phys_to_virt(table) + 8 * index as u64
+}
+
 /// Page-table memory, reached through whatever direct map is current.
 pub struct KernelTables;
 
 impl TableMemory for KernelTables {
     fn read(&self, table: u64, index: usize) -> u64 {
-        assert!(index < 512);
         // SAFETY: `table` is a page-table frame this kernel allocated, and
         // the direct map covers all RAM.
-        unsafe {
-            (frames::phys_to_virt(table) as *const u64)
-                .add(index)
-                .read_volatile()
-        }
+        unsafe { (entry(table, index) as *const u64).read_volatile() }
     }
 
     fn write(&mut self, table: u64, index: usize, value: u64) {
-        assert!(index < 512);
         // SAFETY: as in read; the frame belongs to the page tables.
-        unsafe {
-            (frames::phys_to_virt(table) as *mut u64)
-                .add(index)
-                .write_volatile(value)
-        }
+        unsafe { (entry(table, index) as *mut u64).write_volatile(value) }
     }
 
     fn swap(&mut self, table: u64, index: usize, value: u64) -> u64 {
-        assert!(index < 512);
         // SAFETY: as in read; an entry is 8 bytes and aligned, and the CPU's
         // own updates of it are atomic too.
-        unsafe {
-            AtomicU64::from_ptr((frames::phys_to_virt(table) as *mut u64).add(index))
-                .swap(value, Ordering::AcqRel)
-        }
+        let entry = unsafe { AtomicU64::from_ptr(entry(table, index) as *mut u64) };
+        entry.swap(value, Ordering::AcqRel)
     }
 
     fn alloc_table(&mut self) -> Option<u64> {
@@ -503,8 +502,7 @@ pub enum MmioError {
 static MMIO_NEXT: IrqSpinLock<u64> = IrqSpinLock::new(0);
 
 /// Map `pages` pages of device registers starting at page-aligned `phys`,
-/// uncached, read-write, no-execute and global, and return their virtual
-/// address. Mappings are never removed: device registers stay mapped for
+/// uncached, read-write, no-execute and global. Mappings are never removed: device registers stay mapped for
 /// the kernel's lifetime. Each mapping is followed by at least one
 /// unmapped guard page, so a read or write running off the end of one
 /// device's registers faults instead of reaching the next device's (two
@@ -516,7 +514,7 @@ static MMIO_NEXT: IrqSpinLock<u64> = IrqSpinLock::new(0);
 /// such block is mapped with one 2 MiB page (4 KiB pages at the edges): a
 /// 256-bus PCI ECAM range (256 MiB) then takes one page directory instead
 /// of 128 page tables.
-pub fn map_mmio(info: &BootInfo, phys: u64, pages: u64) -> Result<u64, MmioError> {
+pub fn map_mmio(info: &BootInfo, phys: u64, pages: u64) -> Result<Mmio, MmioError> {
     let len = pages.checked_mul(PAGE_SIZE).ok_or(MmioError::BadRange)?;
     let end = phys.checked_add(len).ok_or(MmioError::BadRange)?;
     if pages == 0 || !phys.is_multiple_of(PAGE_SIZE) || end > 1 << 52 {
@@ -566,7 +564,10 @@ pub fn map_mmio(info: &BootInfo, phys: u64, pages: u64) -> Result<u64, MmioError
         map_kernel(v, p, size, flags).map_err(MmioError::Map)?;
         done += size.bytes();
     }
-    Ok(virt)
+    // SAFETY: just mapped so, and never unmapped; the memory map says it is
+    // not RAM. (Registers whose reads do harm are the callers' to avoid:
+    // they map what the firmware's tables name.)
+    Ok(unsafe { Mmio::new(virt, len) })
 }
 
 /// Look up a kernel virtual address in the kernel's tables.

@@ -10,6 +10,16 @@
 
 #![cfg_attr(not(any(test, loom)), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
+#![cfg_attr(
+    any(test, loom),
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        reason = "tests and models fail by panicking"
+    )
+)]
 
 mod cell;
 #[cfg(loom)]

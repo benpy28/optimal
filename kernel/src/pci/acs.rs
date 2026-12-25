@@ -8,6 +8,11 @@
 //! root complex may still refuse requests between devices, and Source
 //! Validation stops a device from using another's ID.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -16,7 +21,7 @@ use optimal_pci::addr::Bdf;
 use optimal_pci::caps::port_type;
 use optimal_pci::scan::Function;
 
-use super::{Mechanism, Pci, bdf_name, ecam_address};
+use super::{Mechanism, Pci, bdf_name, ecam};
 use crate::sync::Once;
 
 /// A function that has ACS, and its control register after [`init`].
@@ -59,13 +64,12 @@ fn set(p: &Pci, segment: u16, bdf: Bdf, acs: Acs) -> u16 {
     let value = control(p, segment, bdf, acs) & !KNOWN | acs.wanted();
     let s = p.segments.iter().find(|s| s.number == segment);
     if p.mechanism == Mechanism::Ecam
-        && let Some(a) = s.and_then(|s| ecam_address(&s.windows, bdf, acs.register()))
+        && let Some((m, at)) = s.and_then(|s| ecam(&s.windows, bdf, acs.register()))
     {
-        // SAFETY: `a` is the dword of this function's ACS capability and
-        // control registers, mapped uncached and writable. The first is
-        // read-only. The second decides which way requests between devices
+        // SAFETY: the dword of this function's ACS capability and control
+        // registers. The first is read-only. The second decides which way requests between devices
         // go and which are refused, and moves nothing in the memory map.
-        unsafe { core::ptr::write_volatile(a as *mut u32, u32::from(value) << 16) }
+        unsafe { m.write32(at, u32::from(value) << 16) }
     }
     control(p, segment, bdf, acs)
 }
