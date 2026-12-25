@@ -4,7 +4,10 @@ pub mod apic;
 pub mod cpu;
 pub mod gdt;
 pub mod idt;
+mod mmio;
 pub mod port;
+
+pub use mmio::{Mmio, read_bytes};
 
 /// Bring this CPU from "Limine handed us control" to "safe to run kernel
 /// code": descriptor tables, exception handling and hardware protections.

@@ -48,7 +48,9 @@ impl Hostile {
             .expect("no hostile device");
         let bar = pci.read(segment, f.bdf, 0x10);
         assert_eq!(bar & 0xF, 0, "its BAR 0 is 32-bit memory");
-        let regs = paging::map_mmio(crate::bootinfo::get(), u64::from(bar), 2).unwrap();
+        let regs = paging::map_mmio(crate::bootinfo::get(), u64::from(bar), 2)
+            .unwrap()
+            .address();
         let h = Hostile { regs, segment, f };
         assert_eq!(h.get(0), 0x0B57_1234);
         h

@@ -24,7 +24,6 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::x86_64::__cpuid_count;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -41,6 +40,7 @@ use optimal_time::lapic as lapic_timer;
 use optimal_time::select::{self, Clock, HpetCheck, Reference};
 use optimal_time::{pit, pm};
 
+use crate::arch::Mmio;
 use crate::arch::apic::Lapic;
 use crate::arch::cpu;
 use crate::arch::port::{inb, inl, outb};
@@ -86,7 +86,7 @@ const SAMPLE_TRIES: usize = 8;
 const SURE_LOW: u32 = 0xF000_0000;
 
 pub struct Hpet {
-    regs: u64,
+    regs: Mmio,
     pub caps: Capabilities,
     /// Comparators in use, bit n for comparator n (crate::timer takes one
     /// for timer events when the LAPIC timer cannot be used).
@@ -111,14 +111,12 @@ impl Hpet {
     }
 
     pub fn read(&self, reg: u64) -> u64 {
-        // SAFETY: `regs` maps the HPET's 1 KiB register block uncached
-        // (init), and `reg` is a register offset in it, 8-byte aligned.
-        unsafe { ((self.regs + reg) as *const u64).read_volatile() }
+        self.regs.read64(reg)
     }
 
     pub fn write(&self, reg: u64, value: u64) {
-        // SAFETY: as in read, with a value optimal_time::hpet produced.
-        unsafe { ((self.regs + reg) as *mut u64).write_volatile(value) }
+        // SAFETY: an HPET register, with a value optimal_time::hpet produced.
+        unsafe { self.regs.write64(reg, value) }
     }
 
     pub fn counter(&self) -> u64 {
@@ -159,8 +157,8 @@ impl Hpet {
 #[derive(Clone, Copy, Debug)]
 enum PmAccess {
     Io(u16),
-    /// Virtual address of the 32-bit register.
-    Mem(u64),
+    /// The page with the 32-bit register, and where it is in it.
+    Mem(Mmio, u64),
 }
 
 /// The ACPI PM timer.
@@ -177,8 +175,7 @@ impl Pm {
             // SAFETY: the FADT names this port as the PM timer, whose
             // reads have no side effects.
             PmAccess::Io(p) => unsafe { inl(p) },
-            // SAFETY: mapped uncached by init; a 4-byte register.
-            PmAccess::Mem(va) => unsafe { (va as *const u32).read_volatile() },
+            PmAccess::Mem(m, at) => m.read32(at),
         };
         u64::from(v) & counter::mask(self.bits)
     }
@@ -513,31 +510,31 @@ impl Time {
 }
 
 fn tsc_features() -> (cpuid::Tsc, Option<Claimed>) {
-    let max = __cpuid_count(0, 0).eax;
-    let l1 = __cpuid_count(1, 0);
-    let max_ext = __cpuid_count(0x8000_0000, 0).eax;
-    let ext7 = (max_ext >= 0x8000_0007).then(|| __cpuid_count(0x8000_0007, 0).edx);
+    let max = cpu::cpuid(0, 0).eax;
+    let l1 = cpu::cpuid(1, 0);
+    let max_ext = cpu::cpuid(0x8000_0000, 0).eax;
+    let ext7 = (max_ext >= 0x8000_0007).then(|| cpu::cpuid(0x8000_0007, 0).edx);
     let features = cpuid::Tsc::decode(l1.ecx, l1.edx, ext7);
     let crystal = (max >= 0x15)
-        .then(|| __cpuid_count(0x15, 0))
+        .then(|| cpu::cpuid(0x15, 0))
         .and_then(|l| cpuid::crystal(l.eax, l.ebx, l.ecx));
     let base = (max >= 0x16)
-        .then(|| __cpuid_count(0x16, 0))
+        .then(|| cpu::cpuid(0x16, 0))
         .and_then(|l| cpuid::base_frequency(l.eax));
     // The hypervisor leaves exist only when CPUID says a hypervisor is
     // present (leaf 1 ECX bit 31).
     let hv = (l1.ecx & (1 << 31) != 0)
-        .then(|| __cpuid_count(0x4000_0000, 0).eax)
+        .then(|| cpu::cpuid(0x4000_0000, 0).eax)
         .filter(|&m| (0x4000_0010..0x5000_0000).contains(&m))
-        .and_then(|_| cpuid::hypervisor(__cpuid_count(0x4000_0010, 0).eax));
+        .and_then(|_| cpuid::hypervisor(cpu::cpuid(0x4000_0010, 0).eax));
     (features, cpuid::best(crystal, hv, base))
 }
 
 /// Whether this processor's TSC-deadline mode can be trusted
 /// (optimal_time::errata).
 fn deadline_errata() -> Deadline {
-    let l0 = __cpuid_count(0, 0);
-    let l1 = __cpuid_count(1, 0);
+    let l0 = cpu::cpuid(0, 0);
+    let l1 = cpu::cpuid(1, 0);
     errata::deadline(
         errata::intel(l0.ebx, l0.ecx, l0.edx),
         l1.ecx & (1 << 31) != 0,
@@ -550,7 +547,7 @@ fn deadline_errata() -> Deadline {
             // microcode's revision (SDM Vol. 3A, "Determining the
             // signature"); the write changes nothing else.
             unsafe { cpu::write_msr(IA32_BIOS_SIGN_ID, 0) };
-            let _ = __cpuid_count(1, 0);
+            let _ = cpu::cpuid(1, 0);
             errata::microcode_revision(cpu::read_msr(IA32_BIOS_SIGN_ID))
         },
     )
@@ -559,8 +556,11 @@ fn deadline_errata() -> Deadline {
 fn find_hpet(info: &BootInfo, warnings: &mut Vec<String>) -> Option<Hpet> {
     let table = crate::acpi::get().as_ref().ok()?.hpet?;
     let page = table.address & !(optimal_mm::PAGE_SIZE - 1);
-    let va = match paging::map_mmio(info, page, 1) {
-        Ok(va) => va + (table.address - page),
+    let regs = match paging::map_mmio(info, page, 1) {
+        Ok(m) => m.part(
+            table.address - page,
+            page + optimal_mm::PAGE_SIZE - table.address,
+        ),
         Err(e) => {
             warnings.push(format!(
                 "HPET at {:#x} could not be mapped ({e:?}); not used",
@@ -569,11 +569,7 @@ fn find_hpet(info: &BootInfo, warnings: &mut Vec<String>) -> Option<Hpet> {
             return None;
         }
     };
-    // SAFETY: `va` maps the register block named by the HPET table
-    // uncached; the capabilities register is its first 8 bytes and
-    // reading it has no side effects.
-    let raw = unsafe { ((va + hpet::CAPABILITIES) as *const u64).read_volatile() };
-    let caps = match Capabilities::decode(raw) {
+    let caps = match Capabilities::decode(regs.read64(hpet::CAPABILITIES)) {
         Ok(c) => c,
         Err(e) => {
             warnings.push(format!(
@@ -584,7 +580,7 @@ fn find_hpet(info: &BootInfo, warnings: &mut Vec<String>) -> Option<Hpet> {
         }
     };
     let h = Hpet {
-        regs: va,
+        regs,
         caps,
         claimed: AtomicU32::new(0),
     };
@@ -638,8 +634,8 @@ fn find_pm(info: &BootInfo, warnings: &mut Vec<String>) -> Option<Pm> {
                 return None;
             }
             match paging::map_mmio(info, page, 1) {
-                Ok(va) => Pm {
-                    access: PmAccess::Mem(va + (phys - page)),
+                Ok(m) => Pm {
+                    access: PmAccess::Mem(m, phys - page),
                     bits,
                     io: false,
                     address: phys,
@@ -730,10 +726,10 @@ pub fn init(info: &BootInfo) -> &'static Time {
         tsc_features.invariant = true;
     }
     // IA32_TSC_ADJUST, before the TSC is measured: a reset moves it.
-    let max_leaf = __cpuid_count(0, 0).eax;
+    let max_leaf = cpu::cpuid(0, 0).eax;
     let tsc_adjust = (tsc_features.present
         && max_leaf >= 7
-        && adjust::supported(__cpuid_count(7, 0).ebx))
+        && adjust::supported(cpu::cpuid(7, 0).ebx))
     .then(|| {
         #[cfg(feature = "ktest")]
         if let Some(v) = fake.adjust {

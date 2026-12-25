@@ -1,7 +1,13 @@
 //! Control registers, CPU feature detection and the security baseline.
 
-use core::arch::x86_64::__cpuid_count;
+use core::arch::x86_64::{__cpuid_count, CpuidResult};
 use core::arch::{asm, global_asm};
+
+/// What CPUID says for `leaf` and `sub`-leaf. Leaves past the highest one the
+/// CPU has give the highest one's (Intel) or zeros (AMD).
+pub fn cpuid(leaf: u32, sub: u32) -> CpuidResult {
+    __cpuid_count(leaf, sub)
+}
 
 pub fn read_cr0() -> u64 {
     let v;

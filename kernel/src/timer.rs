@@ -46,7 +46,6 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::x86_64::__cpuid_count;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -450,7 +449,7 @@ fn set_mode(l: Lapic, e: Option<Events>) {
 /// Once, on the boot CPU, after crate::clock::init (interrupts on).
 pub fn init(t: &'static Time) -> &'static Timer {
     let mut warnings = Vec::new();
-    let leaf6 = (__cpuid_count(0, 0).eax >= 6).then(|| __cpuid_count(6, 0).eax);
+    let leaf6 = (cpu::cpuid(0, 0).eax >= 6).then(|| cpu::cpuid(6, 0).eax);
     let skip = match crate::boot::arg(crate::bootinfo::get().cmdline(), "notimer") {
         Some(words) => {
             let (skip, unknown) = Skip::parse(words);

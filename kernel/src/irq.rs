@@ -22,7 +22,6 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::x86_64::__cpuid_count;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -37,6 +36,7 @@ use optimal_apic::{ioapic, pic, vectors};
 pub mod level;
 use optimal_mm::PAGE_SIZE;
 
+use crate::arch::Mmio;
 use crate::arch::apic::{self, IoApicRegs, Lapic};
 use crate::arch::cpu;
 use crate::arch::idt::InterruptFrame;
@@ -339,25 +339,26 @@ struct CpuApic {
 }
 
 fn cpu_apic() -> CpuApic {
-    let l1 = __cpuid_count(1, 0);
-    let max_ext = __cpuid_count(0x8000_0000, 0).eax;
+    let l1 = cpu::cpuid(1, 0);
+    let max_ext = cpu::cpuid(0x8000_0000, 0).eax;
     CpuApic {
         present: l1.edx & (1 << 9) != 0,
         x2apic: l1.ecx & (1 << 21) != 0,
         // Without leaf 0x80000008, 36 bits (SDM 4.1.4).
         maxphyaddr: if max_ext >= 0x8000_0008 {
-            __cpuid_count(0x8000_0008, 0).eax as u8
+            cpu::cpuid(0x8000_0008, 0).eax as u8
         } else {
             36
         },
     }
 }
 
-/// Maps one page of device registers, or says why not.
-fn map_regs(info: &BootInfo, phys: u64) -> Result<u64, String> {
+/// Maps the device registers from `phys` to the end of its page, or says why
+/// not.
+fn map_regs(info: &BootInfo, phys: u64) -> Result<Mmio, String> {
     let page = phys & !(PAGE_SIZE - 1);
     paging::map_mmio(info, page, 1)
-        .map(|v| v + (phys - page))
+        .map(|m| m.part(phys - page, page + PAGE_SIZE - phys))
         .map_err(|e| match e {
             MmioError::NotReserved { phys, kind } => {
                 format!("{phys:#x} is {kind:?} memory, not device registers; refused")

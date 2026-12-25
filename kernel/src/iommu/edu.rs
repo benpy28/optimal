@@ -142,7 +142,9 @@ impl Edu {
         let bar = crate::pci::get().read(segment, f.bdf, 0x10);
         assert_eq!(bar & 0xF, 0, "edu's BAR 0 is 32-bit memory");
         // 1 MiB; the registers used are in the first page.
-        let regs = paging::map_mmio(crate::bootinfo::get(), u64::from(bar), 1).unwrap();
+        let regs = paging::map_mmio(crate::bootinfo::get(), u64::from(bar), 1)
+            .unwrap()
+            .address();
         let e = Edu { regs };
         // Identification: 010000EDh.
         // SAFETY: a register of the device, just mapped.

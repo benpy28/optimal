@@ -7,6 +7,7 @@
 use optimal_apic::lapic::{self, ICR_PENDING, Ipi};
 use optimal_apic::{ioapic, pic};
 
+use super::Mmio;
 use super::cpu;
 use super::port::{inb, outb};
 
@@ -15,8 +16,8 @@ use super::port::{inb, outb};
 pub enum Lapic {
     /// x2APIC: registers are MSRs.
     X2,
-    /// xAPIC: registers are uncached MMIO at this virtual address.
-    X { regs: u64 },
+    /// xAPIC: registers are in memory.
+    X { regs: Mmio },
 }
 
 impl Lapic {
@@ -28,9 +29,7 @@ impl Lapic {
             }
             Lapic::X { regs } => {
                 debug_assert!(lapic::xapic_register(reg));
-                // SAFETY: `regs` maps the local APIC's 4 KiB register page
-                // uncached (irq::init), and `reg` is a register offset in it.
-                unsafe { ((regs + u64::from(reg)) as *const u32).read_volatile() }
+                regs.read32(u64::from(reg))
             }
         }
     }
@@ -45,8 +44,9 @@ impl Lapic {
             }
             Lapic::X { regs } => {
                 debug_assert!(lapic::xapic_register(reg));
-                // SAFETY: as in read.
-                unsafe { ((regs + u64::from(reg)) as *mut u32).write_volatile(value) }
+                // SAFETY: a local APIC register, with a value the
+                // optimal-apic encoders produced for it.
+                unsafe { regs.write32(u64::from(reg), value) }
             }
         }
     }
@@ -107,26 +107,22 @@ impl Lapic {
 /// (IOREGSEL then IOWIN is a pair).
 #[derive(Clone, Copy, Debug)]
 pub struct IoApicRegs {
-    pub regs: u64,
+    pub regs: Mmio,
 }
 
 impl IoApicRegs {
     pub fn read(self, reg: u8) -> u32 {
-        // SAFETY: `regs` maps an I/O APIC's register block (irq::init
-        // checked the address with ioapic::address_ok, so IOREGSEL and IOWIN
-        // are in the mapped page).
-        unsafe {
-            ((self.regs + ioapic::IOREGSEL) as *mut u32).write_volatile(u32::from(reg));
-            ((self.regs + ioapic::IOWIN) as *const u32).read_volatile()
-        }
+        // SAFETY: only selects what IOWIN shows.
+        unsafe { self.regs.write32(ioapic::IOREGSEL, u32::from(reg)) };
+        self.regs.read32(ioapic::IOWIN)
     }
 
     pub fn write(self, reg: u8, value: u32) {
         // SAFETY: as in read.
-        unsafe {
-            ((self.regs + ioapic::IOREGSEL) as *mut u32).write_volatile(u32::from(reg));
-            ((self.regs + ioapic::IOWIN) as *mut u32).write_volatile(value);
-        }
+        unsafe { self.regs.write32(ioapic::IOREGSEL, u32::from(reg)) };
+        // SAFETY: an I/O APIC register, with a value the optimal-apic
+        // encoders produced for it.
+        unsafe { self.regs.write32(ioapic::IOWIN, value) };
     }
 
     /// Redirection entry `pin` as (low, high).
@@ -139,8 +135,8 @@ impl IoApicRegs {
     /// caller checked optimal_apic::eoi::IoApic::has_eoi, so the register
     /// exists and is inside the mapped page.
     pub fn eoi(self, vector: u8) {
-        // SAFETY: as in read; +0x40 is in the same page (eoi_in_page).
-        unsafe { ((self.regs + ioapic::EOI) as *mut u32).write_volatile(u32::from(vector)) }
+        // SAFETY: ends interrupts the I/O APIC itself sent.
+        unsafe { self.regs.write32(ioapic::EOI, u32::from(vector)) }
     }
 }
 

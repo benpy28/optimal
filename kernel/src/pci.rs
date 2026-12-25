@@ -25,7 +25,7 @@ use optimal_pci::header;
 use optimal_pci::scan::{self, Scan, Space, Warning};
 use optimal_pci::slot;
 
-use crate::arch::port;
+use crate::arch::{Mmio, port};
 use crate::bootinfo::BootInfo;
 use crate::mm::paging::{self, MmioError};
 use crate::sync::{IrqSpinLock, Once};
@@ -49,7 +49,7 @@ pub enum Mechanism {
 pub struct Window {
     pub entry: Ecam,
     /// Virtual address of the entry's start bus.
-    pub virt: u64,
+    pub regs: Mmio,
 }
 
 pub struct Segment {
@@ -109,12 +109,11 @@ impl Pci {
         match self.mechanism {
             Mechanism::Ecam => {
                 if let Some(s) = self.segments.iter().find(|s| s.number == segment)
-                    && let Some(a) = ecam_address(&s.windows, bdf, at)
+                    && let Some((m, at)) = ecam(&s.windows, bdf, at)
                 {
-                    // SAFETY: `a` is this function's command and status
-                    // dword, mapped uncached and writable; see
+                    // SAFETY: this function's command and status dword; see
                     // `legacy_write_command` for what the write can do.
-                    unsafe { core::ptr::write_volatile(a as *mut u32, value) }
+                    unsafe { m.write32(at, value) }
                 }
             }
             Mechanism::Legacy if segment == 0 => legacy_write_command(bdf, value),
@@ -137,12 +136,11 @@ impl Pci {
         match self.mechanism {
             Mechanism::Ecam => {
                 if let Some(s) = self.segments.iter().find(|s| s.number == segment)
-                    && let Some(a) = ecam_address(&s.windows, bdf, at)
+                    && let Some((m, at)) = ecam(&s.windows, bdf, at)
                 {
-                    // SAFETY: `a + 2` is this port's slot status register,
-                    // mapped uncached and writable; a 1 clears the bit it is
-                    // written to, and nothing else happens.
-                    unsafe { core::ptr::write_volatile((a + 2) as *mut u16, slot::CHANGED) }
+                    // SAFETY: this port's slot status register: a 1 clears
+                    // the bit it is written to, and nothing else happens.
+                    unsafe { m.write16(at + 2, slot::CHANGED) }
                 }
             }
             Mechanism::Legacy if segment == 0 => {
@@ -170,11 +168,10 @@ impl Pci {
     /// Only where ECAM reaches it; elsewhere nothing happens.
     pub fn write(&self, segment: u16, bdf: Bdf, offset: u16, value: u32) {
         let s = self.segments.iter().find(|s| s.number == segment);
-        if let Some(a) = s.and_then(|s| ecam_address(&s.windows, bdf, offset)) {
-            // SAFETY: an aligned dword of the function's configuration
-            // space, mapped uncached; the tests write the MSI capability of
-            // a device nothing else uses.
-            unsafe { core::ptr::write_volatile(a as *mut u32, value) }
+        if let Some((m, at)) = s.and_then(|s| ecam(&s.windows, bdf, offset)) {
+            // SAFETY: the tests write the MSI capability of a device
+            // nothing else uses.
+            unsafe { m.write32(at, value) }
         }
     }
 }
@@ -186,23 +183,17 @@ pub fn get() -> &'static Pci {
     PCI.get().expect("PCI read before init")
 }
 
-/// The virtual address of a configuration dword, if a window has it.
-fn ecam_address(windows: &[Window], bdf: Bdf, offset: u16) -> Option<u64> {
+/// Where a configuration dword is, if a window has it.
+fn ecam(windows: &[Window], bdf: Bdf, offset: u16) -> Option<(Mmio, u64)> {
     let w = windows
         .iter()
         .find(|w| (w.entry.start_bus..=w.entry.end_bus).contains(&bdf.bus()))?;
     let o = addr::ecam_offset(&w.entry, bdf, offset).ok()?;
-    Some(w.virt + o)
+    Some((w.regs, o))
 }
 
 fn ecam_read(windows: &[Window], bdf: Bdf, offset: u16) -> u32 {
-    match ecam_address(windows, bdf, offset) {
-        // SAFETY: the window maps the entry's whole bus range uncached, and
-        // `ecam_offset` gives an aligned dword inside it; a configuration
-        // read has no side effects on any function.
-        Some(a) => unsafe { core::ptr::read_volatile(a as *const u32) },
-        None => u32::MAX,
-    }
+    ecam(windows, bdf, offset).map_or(u32::MAX, |(m, at)| m.read32(at))
 }
 
 /// Serialises the 0xCF8 write and the 0xCFC access that go together.
@@ -296,8 +287,8 @@ pub fn init(info: &BootInfo) -> &'static Pci {
         // Usable entries always have a span (optimal_acpi::mcfg).
         let Some(span) = entry.span() else { continue };
         match paging::map_mmio(info, span.start, (span.end - span.start) / PAGE_SIZE) {
-            Ok(virt) => {
-                let w = Window { entry, virt };
+            Ok(regs) => {
+                let w = Window { entry, regs };
                 match segments.iter_mut().find(|s| s.number == entry.segment) {
                     Some(s) => s.windows.push(w),
                     None => segments.push(Segment {

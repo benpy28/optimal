@@ -158,9 +158,9 @@ ktest!(boot_stack_has_an_unmapped_guard_page, {
 ktest!(mmio_mappings_are_separated_by_a_guard_page, {
     let info = bootinfo::get();
     let phys = 0xFEC0_0000;
-    let a = paging::map_mmio(info, phys, 1).unwrap();
-    let b = paging::map_mmio(info, phys, 2).unwrap();
-    let c = paging::map_mmio(info, phys, 1).unwrap();
+    let a = paging::map_mmio(info, phys, 1).unwrap().address();
+    let b = paging::map_mmio(info, phys, 2).unwrap().address();
+    let c = paging::map_mmio(info, phys, 1).unwrap().address();
     for (v, pages) in [(a, 1), (b, 2), (c, 1)] {
         for i in 0..pages {
             let t = translate(v + i * PAGE_SIZE).expect("MMIO page unmapped");
