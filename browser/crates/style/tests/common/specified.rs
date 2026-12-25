@@ -58,12 +58,10 @@ pub fn specified(sheets: &[(&str, Origin)], t: &Tree, prop: &str) -> Vec<Option<
         }
         (0..t.nodes.len())
             .map(|i| {
-                let v = if prop.starts_with("--") {
-                    out[i].custom(prop)?
-                } else {
-                    out[i].get(prop).expect("a longhand in the table")
-                };
-                Some(match v {
+                if prop.starts_with("--") {
+                    return Some(out[i].custom(prop)?.text().to_string_lossy());
+                }
+                Some(match out[i].get(prop).expect("a longhand in the table") {
                     Value::Initial => LONGHANDS
                         .iter()
                         .find(|l| l.name == prop)
@@ -71,8 +69,9 @@ pub fn specified(sheets: &[(&str, Origin)], t: &Tree, prop: &str) -> Vec<Option<
                         .initial
                         .to_string(),
                     Value::Declared { source, element } => {
-                        value_text(&set, &styles, element as usize, source)
+                        value_text(&set, &styles, *element as usize, *source)
                     }
+                    Value::Substituted { value, .. } => value.text().to_string_lossy(),
                 })
             })
             .collect()

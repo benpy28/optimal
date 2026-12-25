@@ -1,8 +1,15 @@
 //! Tests: hand-worked machines and register values (with the working in
 //! comments), and random topologies against a plain reference model.
 
+mod build;
 mod cover;
+mod domain;
+mod formats;
 mod regs;
+mod remap;
+mod ring;
+mod space;
+mod storm;
 
 use proptest::test_runner::Config;
 

@@ -143,6 +143,8 @@ pub fn walk_extended(mut read: impl FnMut(u16) -> u32) -> Walk<ExtCap> {
 /// topology.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Express {
+    /// Where the capability is.
+    pub offset: u16,
     /// Device/port type (PCI Express Capabilities register bits 7:4).
     pub port_type: u8,
     /// Device Control 2 bit 5: a downstream port forwards configuration
@@ -173,6 +175,7 @@ impl Express {
                 .filter(|&at| at < 0x100)
                 .is_some_and(|at| read(at) & (1 << 5) != 0);
         Express {
+            offset,
             port_type: ((d >> 20) & 0xF) as u8,
             ari_forwarding,
         }

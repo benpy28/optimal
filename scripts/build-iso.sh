@@ -17,23 +17,39 @@ if [ ! -d "$BUILD/limine" ]; then
 fi
 make -C "$BUILD/limine" >/dev/null
 
+# The CPU vendors' microcode, which the shipped image carries.
+VENDOR_UCODE="$BUILD/microcode-vendor"
+scripts/fetch-microcode.sh "$VENDOR_UCODE"
+
 # make_iso <kernel ELF> <output ISO> [kernel command line [microcode blob...]]
 # Each blob becomes a module with the string "microcode", its hash pinned in
 # limine.conf (the kernel refuses more than one).
+# RESOLUTION, if set, is the screen mode to ask Limine for (as in 1024x768x24).
 make_iso() {
     local kernel="$1" out="$2" cmdline="${3:-}"
     shift 2; [ "$#" -gt 0 ] && shift
     local root
     root="$(mktemp -d "$BUILD/iso_root.XXXXXX")"
     mkdir -p "$root/boot/limine" "$root/EFI/BOOT"
-    cp "$kernel" "$root/boot/optimal-kernel"
+    # Without the debug sections: Limine reads the whole file into memory, and
+    # with them (nine tenths of it) a UEFI PC with 128 MiB ran out. They stay
+    # in build/ for debugging.
+    objcopy --strip-debug "$kernel" "$root/boot/optimal-kernel"
     sed "s|^\(    kernel_path:.*\)$|\1\n    cmdline: ${cmdline}|" boot/limine.conf > "$root/boot/limine/limine.conf"
+    if [ -n "${RESOLUTION:-}" ]; then
+        printf '\n    resolution: %s\n' "$RESOLUTION" >> "$root/boot/limine/limine.conf"
+    fi
     local blob n=0
     for blob in "$@"; do
         cp "$blob" "$root/boot/microcode$n.bin"
         printf '\n    module_path: boot():/boot/microcode%s.bin#%s\n    module_string: microcode\n' \
             "$n" "$(b2sum "$blob" | cut -d' ' -f1)" >> "$root/boot/limine/limine.conf"
         n=$((n + 1))
+        if [ "$blob" = "$VENDOR_UCODE/microcode.bin" ]; then
+            # Both vendors ask for their licence to go with the files.
+            mkdir -p "$root/licenses/microcode"
+            cp firmware/microcode/* "$root/licenses/microcode/"
+        fi
     done
     cp "$BUILD"/limine/limine-bios.sys "$BUILD"/limine/limine-bios-cd.bin "$BUILD"/limine/limine-uefi-cd.bin "$root/boot/limine/"
     cp "$BUILD"/limine/BOOTX64.EFI "$BUILD"/limine/BOOTIA32.EFI "$root/EFI/BOOT/"
@@ -53,11 +69,24 @@ cp "$TARGET" "$BUILD/optimal-kernel-ktest"
 (cd kernel && cargo build --release)
 cp "$TARGET" "$BUILD/optimal-kernel"
 
-make_iso "$BUILD/optimal-kernel" "$BUILD/optimal.iso"
+make_iso "$BUILD/optimal-kernel" "$BUILD/optimal.iso" "" "$VENDOR_UCODE/microcode.bin"
+# Other pixel formats and screen sizes for scripts/screen-test.sh, crash
+# reports among them.
+for mode in 1024x768x16 1024x768x24 640x480x32 3840x2160x32; do
+    RESOLUTION="$mode" make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-$mode.iso"
+done
+for mode in 640x480x32 3840x2160x32; do
+    RESOLUTION="$mode" make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-$mode-divide.iso" "crashtest=divide"
+done
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest.iso"
 # The test suite after the kernel itself dirties the 8259s, I/O APICs and
 # local APIC the way sloppy firmware leaves them (kernel/src/irq/dirt.rs).
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-irqdirt.iso" "irqdirt=pic,ioapic,lapic"
+# The test suite with an IOMMU that the "firmware" left on, with DMA getting
+# through it (kernel/src/iommu/dirt.rs).
+for word in legacy scalable remap table small lost parts; do
+    make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-iommudirt-$word.iso" "iommudirt=$word"
+done
 # The TSC taken as invariant (so it is the clock under TCG), and with a
 # CPUID claim 2000 ppm off (kernel/src/time/fake.rs).
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-invariant.iso" "tscfake=invariant"
@@ -96,6 +125,22 @@ python3 scripts/microcode-test-blob.py "$BUILD/microcode-test"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode.iso" "" "$BUILD/microcode-test/good.bin"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-cut.iso" "" "$BUILD/microcode-test/cut.bin"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-twice.iso" "" "$BUILD/microcode-test/good.bin" "$BUILD/microcode-test/good.bin"
+# And the vendors' real files, as the shipped image has them.
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-microcode-vendor.iso" "" "$VENDOR_UCODE/microcode.bin"
+# A device pulled out of a hotplug port and others put in
+# (kernel/src/dma/swap.rs).
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-hotplug.iso" "hotplug=1"
+# A device that causes faults as fast as it can (kernel/src/iommu/storm.rs).
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-faultstorm.iso" "faultstorm=1"
+# A device that attacks memory (kernel/src/iommu/hostile.rs).
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-hostile.iso" "hostile=1"
+# The normal kernel, writing its clock on the serial port once a second for
+# scripts/drift-test.py: 10 minutes for a measurement, 1 to see it work.
+make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-drift.iso" "drift=600"
+make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-drift-short.iso" "drift=60"
+# And with its clock 200 ppm fast, under what the watchdog acts on: the
+# script has to find that.
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-drift-fast.iso" "tscfake=invariant,skew+200 drift=60"
 for name in "${!CRASHTESTS[@]}"; do
     make_iso "$BUILD/optimal-kernel" "$BUILD/crash-$name.iso" "crashtest=$name"
 done

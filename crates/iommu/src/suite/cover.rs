@@ -3,6 +3,7 @@ use proptest::prelude::*;
 use optimal_acpi::dmar::{Drhd, Rmrr, Scope, ScopeKind, Units};
 use optimal_acpi::ivrs::{Devices, Ivhd, Ivmd, Ivrs, Special};
 use optimal_pci::addr::Bdf;
+use optimal_pci::caps::{Express, port_type};
 use optimal_pci::header::{BusNumbers, Class, HeaderType, Id, Layout};
 use optimal_pci::scan::Function;
 
@@ -30,6 +31,7 @@ fn function(bus: u8, dev: u8, func: u8, below: Option<(u8, u8)>) -> Function {
             subordinate,
         }),
         express: None,
+        acs: None,
     }
 }
 
@@ -469,4 +471,119 @@ proptest! {
         }
         prop_assert_eq!(c.conflicts, conflicts);
     }
+}
+
+/// 00:1c.0 root port to 1-3; 01:00.0 PCIe-to-PCI bridge to 2-3 with
+/// 02:03.0 and a conventional bridge 02:04.0 to 3 with 03:01.0; 00:1e.0, a
+/// conventional bridge on the root bus, to 4 with 04:05.0.
+#[test]
+fn requesters_hand_worked() {
+    let port = |mut f: Function, port_type| {
+        f.express = Some(Express {
+            port_type,
+            offset: 0x40,
+            ari_forwarding: false,
+        });
+        f
+    };
+    let m = [
+        port(function(0, 0x1c, 0, Some((1, 3))), port_type::ROOT_PORT),
+        function(0, 0x1e, 0, Some((4, 4))),
+        port(function(1, 0, 0, Some((2, 3))), port_type::PCIE_TO_PCI),
+        function(2, 3, 0, None),
+        function(2, 4, 0, Some((3, 3))),
+        function(3, 1, 0, None),
+        function(4, 5, 0, None),
+    ];
+    // Nothing between the first bridges and the unit but the port.
+    assert_eq!(requesters(&m, 0x00E0), [0xE0]);
+    assert_eq!(requesters(&m, 0x0100), [0x100]);
+    // 02:03.0 is 218h: also as 01:00.0, and as 02:00.0.
+    assert_eq!(requesters(&m, 0x0218), [0x100, 0x200, 0x218]);
+    // 03:01.0 (308h) crosses 02:04.0 (220h) too.
+    assert_eq!(requesters(&m, 0x0308), [0x100, 0x200, 0x220, 0x308]);
+    // 04:05.0 (428h) or its bridge (F0h).
+    assert_eq!(requesters(&m, 0x0428), [0xF0, 0x428]);
+    // A device that already is the alias is listed once.
+    assert_eq!(requesters(&m, 0x0200), [0x100, 0x200]);
+}
+
+/// The same machine's interrupt messages: the PCI Express to PCI bridge
+/// 01:00.0 decides for all behind it, on buses 2 to 3, the conventional
+/// bridge 02:04.0 below it for nothing; 00:1e.0 puts its own ID.
+#[test]
+fn sender_hand_worked() {
+    use crate::vtd::remap::Sender::*;
+    let port = |mut f: Function, port_type| {
+        f.express = Some(Express {
+            port_type,
+            offset: 0x40,
+            ari_forwarding: false,
+        });
+        f
+    };
+    let mut m = [
+        port(function(0, 0x1c, 0, Some((1, 3))), port_type::ROOT_PORT),
+        function(0, 0x1e, 0, Some((4, 4))),
+        port(function(1, 0, 0, Some((2, 3))), port_type::PCIE_TO_PCI),
+        function(2, 3, 0, None),
+        function(2, 4, 0, Some((3, 3))),
+        function(3, 1, 0, None),
+        function(4, 5, 0, None),
+    ];
+    for _ in 0..2 {
+        assert_eq!(sender(&m, 0x00E0), Id(0xE0));
+        assert_eq!(sender(&m, 0x0100), Id(0x100));
+        assert_eq!(sender(&m, 0x0218), Buses(2, 3));
+        assert_eq!(sender(&m, 0x0308), Buses(2, 3));
+        assert_eq!(sender(&m, 0x0428), Id(0xF0));
+        // In whatever order they were found.
+        m.reverse();
+    }
+}
+
+/// 03:00.0 and what is beside it send requests as 01:00.0; an alias on
+/// another segment, or for IDs with no function, says nothing.
+#[test]
+fn amdvi_aliases() {
+    let f = machine();
+    let entry = |first, last, alias| Devices {
+        first,
+        last,
+        alias,
+        settings: 0,
+    };
+    let unit = |segment, devices| Ivhd {
+        kind: 0x11,
+        flags: 0,
+        device: 2,
+        capability: 0x40,
+        base: 0xfeb8_0000,
+        segment,
+        devices,
+        special: vec![],
+        acpi_devices: 0,
+    };
+    let ivrs = Ivrs {
+        units: vec![
+            unit(
+                0,
+                vec![
+                    entry(0, 0x2FF, None),
+                    entry(0x300, 0x3FF, Some(0x100)),
+                    entry(0x500, 0x500, Some(1)),
+                ],
+            ),
+            unit(1, vec![entry(0, 0xFFFF, Some(9))]),
+        ],
+        ..Ivrs::default()
+    };
+    let c = amdvi(
+        &ivrs,
+        &[Segment {
+            number: 0,
+            functions: &f,
+        }],
+    );
+    assert_eq!(c.aliases, [(src(0, 0x300), 0x100)]);
 }

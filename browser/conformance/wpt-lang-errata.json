@@ -1,0 +1,50 @@
+{
+  "selectors-4/lang-020.html": {
+    "expect": "red",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): the tag and the range are canonicalized and converted to extlang form (RFC 5646 4.5) before filtering. The extlang ase replaces the primary language iw (step 3), and its prefix is sgn, so iw-ase-jpan-basiceng is sgn-ase-jpan-basiceng, which iw (canonically he) does not match. The test applies extended filtering alone."
+  },
+  "selectors-4/lang-023.html": {
+    "expect": "red",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): a range that is not a well-formed language tag matches nothing, and RFC 5646 2.1 needs a subtag after a singleton. The test's own comment says that x is not a well-formed tag."
+  },
+  "selectors-4/lang-024.html": {
+    "expect": "red",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): the tag is canonicalized before filtering, and art-lojban's preferred value is jbo (RFC 5646 4.5 step 2), which art does not match. The test applies extended filtering alone."
+  },
+  "selectors-4/lang-singleton-subtag-matching.html :lang(cocoa-1) first": {
+    "expect": "",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): a range that is not a well-formed language tag matches nothing, and RFC 5646 2.1 needs a subtag after a singleton."
+  },
+  "selectors-4/lang-singleton-subtag-matching.html :lang(cocoa-1) length": {
+    "expect": "0",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): a range that is not a well-formed language tag matches nothing, and RFC 5646 2.1 needs a subtag after a singleton."
+  },
+  "selectors-4/lang-singleton-subtag-matching.html :lang(cocoa-a) first": {
+    "expect": "",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): a range that is not a well-formed language tag matches nothing, and RFC 5646 2.1 needs a subtag after a singleton."
+  },
+  "selectors-4/lang-singleton-subtag-matching.html :lang(cocoa-a) length": {
+    "expect": "0",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): a range that is not a well-formed language tag matches nothing, and RFC 5646 2.1 needs a subtag after a singleton."
+  },
+  "selectors-4/lang-singleton-subtag-matching.html :lang(en-x) first": {
+    "expect": "",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): a range that is not a well-formed language tag matches nothing, and RFC 5646 2.1 needs a subtag after a singleton."
+  },
+  "selectors-4/lang-singleton-subtag-matching.html :lang(en-x) length": {
+    "expect": "0",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): a range that is not a well-formed language tag matches nothing, and RFC 5646 2.1 needs a subtag after a singleton."
+  },
+  "selectors-4/lang-singleton-subtag-matching.html :lang(fr) length": {
+    "expect": "2",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): a content language that is not a valid tag matches nothing, and the tag fr-x is ill-formed (RFC 5646 2.1 needs a subtag after x). Only fr-x-standard and fr-standard match."
+  },
+  "selectors-4/lang-singleton-subtag-matching.html :lang(fr-x) length": {
+    "expect": "0",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): a range that is not a well-formed language tag matches nothing, and RFC 5646 2.1 needs a subtag after a singleton."
+  },
+  "selectors-4/lang-singleton-subtag-matching.html :lang(zh-x) length": {
+    "expect": "0",
+    "reason": "selectors-4 7.2 (csswg-drafts 7027ab6): a range that is not a well-formed language tag matches nothing, and RFC 5646 2.1 needs a subtag after a singleton."
+  }
+}

@@ -337,7 +337,7 @@ pub fn wait_start(limit_ns: u64) -> bool {
     true
 }
 
-fn name(c: Clock) -> &'static str {
+pub fn name(c: Clock) -> &'static str {
     match c {
         Clock::Tsc | Clock::TscNotInvariant => "tsc",
         Clock::Hpet => "hpet",

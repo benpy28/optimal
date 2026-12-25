@@ -9,6 +9,10 @@
 #   and XOR give the same value, so these mutants are equivalent. The
 #   layouts are pinned by hand-worked values and by decoding every field
 #   back out in src/suite/addr.rs.
+# - The same in Acs::wanted, redirects and keeps_apart: each ORs ACS fields,
+#   which are different bits.
+# - `<< with >>` in acs.rs's SOURCE: shifting by 0 either way.
 exclude_re = [
-    "replace \\| with \\^ in (Bdf::routing_id|ecam_offset|legacy_address)",
+    "replace \\| with \\^ in (Bdf::routing_id|ecam_offset|legacy_address|Acs::wanted|redirects|keeps_apart)",
+    "acs.rs:22:.* replace << with >>",
 ]

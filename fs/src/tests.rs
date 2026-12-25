@@ -255,23 +255,9 @@ fn tree_shrinks_after_mass_delete() {
     // leaf at least a quarter full (1020 bytes) that is at most 27 leaves,
     // plus at most a few internal nodes. Without rebalancing, the ~180
     // original leaves would mostly survive half-empty.
-    use crate::tree::{Key, NodeCache, Store, Tree};
+    use crate::tree::{Key, Tree};
     let mut rng = Rng::new(5);
-    let io = crate::io::Io::new(
-        MemDevice::new(4096),
-        crate::crypto::Sealer::new([0; 16], None, &mut rng),
-    );
-    let mut st = Store {
-        io,
-        space: crate::space::Space::format(4096, 6).unwrap(),
-        cache: NodeCache::new(64),
-        latest_snap_gen: 0,
-        dead_pending: vec![],
-        log: Vec::new(),
-        written: Default::default(),
-        undo: None,
-        space_unlogged: false,
-    };
+    let mut st = tree_store(&mut rng);
     let mut t = Tree::new(TreeId::Meta, BlockPtr::NULL).unwrap();
     for i in 0..20_000u64 {
         t.insert(&mut st, Key::new(i, 1, 0), i.to_le_bytes().to_vec())
@@ -636,4 +622,67 @@ fn redirty_rewrites_exactly_one_clean_chunk_table_path() {
         }
     }
     assert!(crate::fsck::check(&mut fs, true).unwrap().ok());
+}
+
+/// Trees on a bare store: a 4096-block RAM device and small caches.
+fn tree_store(rng: &mut Rng) -> crate::tree::Store<MemDevice> {
+    use crate::tree::{NodeCache, Store};
+    let io = crate::io::Io::new(
+        MemDevice::new(4096),
+        crate::crypto::Sealer::new([0; 16], None, rng),
+    );
+    Store {
+        io,
+        space: crate::space::Space::format(4096, 6).unwrap(),
+        cache: NodeCache::new(64),
+        ahead: crate::readahead::ReadAhead::new(64),
+        latest_snap_gen: 0,
+        dead_pending: vec![],
+        log: Vec::new(),
+        written: Default::default(),
+        undo: None,
+        space_unlogged: false,
+    }
+}
+
+#[test]
+fn both_copies_mode_is_not_satisfied_by_read_around() {
+    // Recovery reads both copies of every node so a bad copy 1 is found
+    // while copy 0 is still good. Neither a block read ahead earlier nor
+    // one read around a neighbour now may stand in for that.
+    use crate::io::CopyMode;
+    use crate::tree::{Key, Tree};
+    let mut rng = Rng::new(6);
+    let mut st = tree_store(&mut rng);
+    let mut t = Tree::new(TreeId::Meta, BlockPtr::NULL).unwrap();
+    for i in 0..4_000u64 {
+        t.insert(&mut st, Key::new(i, 1, 0), i.to_le_bytes().to_vec())
+            .unwrap();
+    }
+    t.write(&mut st, 1).unwrap();
+    st.io.write_batch().unwrap();
+    let nodes = st.written.keys().copied().collect::<Vec<_>>();
+    assert!((20..64).contains(&nodes.len()), "{} nodes", nodes.len());
+    for &l in &nodes {
+        let (_, p1) = st.space.chunks.resolve(&mut st.io, l).unwrap();
+        st.io.dev.image_mut()[p1 as usize * crate::BLOCK_SIZE + 9] ^= 1;
+    }
+    let scan = |st: &mut crate::tree::Store<MemDevice>, n: u64| {
+        let mut seen = 0;
+        t.scan(st, &Key::MIN, &Key::new(n, 0, 0), &mut |_, _| {
+            seen += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(seen, n);
+    };
+    // Copy 0 alone satisfies normal reads, and leaves blocks in the pool.
+    st.cache.clear();
+    scan(&mut st, 1);
+    assert_eq!(st.io.stats.bad_copies, 0);
+    assert!(st.io.stats.nodes_ahead > 0);
+    st.cache.clear();
+    st.io.copy_mode = CopyMode::Both;
+    scan(&mut st, 4_000);
+    assert_eq!(st.io.stats.bad_copies, nodes.len() as u64);
 }

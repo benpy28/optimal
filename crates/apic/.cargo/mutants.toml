@@ -14,7 +14,11 @@
 #   shifted to bits 19:12 (the function refuses wider ones first), never
 #   overlaps 0xFEE00000 (bits 31:20). Pinned by msi::fixed_edge_hand_worked
 #   and fixed_edge_decodes.
+# - `replace | with ^` in remappable and Redirection::encode_remapped: the
+#   index's low 15 bits, its top bit, the format bit and the fixed address
+#   each own their own bits, so OR and XOR give the same value. Pinned by
+#   hand-worked values in src/suite/msi.rs and ioapic.rs.
 exclude_re = [
-    "replace \\| with \\^ in fixed_edge",
+    "replace \\| with \\^ in (fixed_edge|remappable)",
     "replace \\| with \\^ in (Mode::bits|transition|Lvt::encode|Ipi::low|Ipi::x2apic|svr|Redirection::encode)",
 ]

@@ -15,6 +15,8 @@ extern crate alloc;
 
 pub mod chunk;
 mod codec;
+#[cfg(any(test, kani))]
+mod cow_model;
 pub mod crypto;
 pub mod device;
 #[cfg(test)]
@@ -24,11 +26,16 @@ mod fs;
 pub mod fsck;
 mod io;
 #[cfg(test)]
+mod key_tests;
+#[cfg(test)]
 mod op_undo_tests;
 mod ptr;
 mod rangeset;
+mod readahead;
 mod recover;
 pub mod sim;
+#[cfg(kani)]
+mod slot_proofs;
 mod snapshot;
 mod space;
 mod superblock;

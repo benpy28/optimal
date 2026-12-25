@@ -167,6 +167,54 @@ fn namespaces() {
     assert_eq!(hits, [a]);
 }
 
+/// selectors-4 5.3: with a default namespace, "compound selectors without
+/// type selectors in them still only match elements in that default
+/// namespace"; 4.2 and 4.3 except the subject inside `:is()` and `:not()`.
+#[test]
+fn default_namespace_without_a_type_selector() {
+    // r (HTML) > (h.k (HTML) > hh.k (HTML), x.k (urn:x) > xx.k (urn:x))
+    let mut t = Tree::new(true);
+    let r = t.element(HTML, "html", &[("id", "r")]);
+    t.append(0, r);
+    for (ns, outer, inner) in [(HTML, "h", "hh"), ("urn:x", "x", "xx")] {
+        let o = t.element(ns, "e", &[("id", outer), ("class", "k")]);
+        t.append(r, o);
+        let i = t.element(ns, "e", &[("id", inner), ("class", "k")]);
+        t.append(o, i);
+    }
+    let mut ns = Namespaces::new();
+    ns.set_default("urn:x");
+    let ids = |s: &str| -> Vec<&str> {
+        let list = parse_selector(s, &ns).unwrap();
+        t.subtree(0)
+            .into_iter()
+            .filter(|&n| t.is_element(n) && matches(&list, &El::new(&t, n), &MatchContext::new()))
+            .map(|n| t.attr(n, "", "id").unwrap())
+            .collect()
+    };
+    assert_eq!(ids(".k"), ["x", "xx"]);
+    assert_eq!(ids("*|*.k"), ["h", "hh", "x", "xx"]);
+    // Every compound selector, not only the subject.
+    assert_eq!(ids(".k > *|*"), ["xx"]);
+    assert_eq!(ids("*|* > .k"), ["x", "xx"]);
+    assert!(ids(":root").is_empty());
+    // The spec's example shape: the subject in :is() is left alone, unless
+    // it has a type or universal selector itself.
+    assert_eq!(ids("*|*:is(.k)"), ["h", "hh", "x", "xx"]);
+    assert_eq!(ids("*|*:where(.k)"), ["h", "hh", "x", "xx"]);
+    assert_eq!(ids("*|*:is(*.k)"), ["x", "xx"]);
+    assert_eq!(ids("*|*:not(.k)"), ["r"]);
+    assert_eq!(ids("*|*:not(*.k)"), ["r", "h", "hh"]);
+    // Only the subject: the .k on the left is in the default namespace.
+    assert_eq!(ids("*|*:is(.k > .k)"), ["xx"]);
+    assert_eq!(ids("*|*:is(:is(.k))"), ["h", "hh", "x", "xx"]);
+    // Other arguments aren't named in the exception, also inside :is().
+    assert_eq!(ids("*|*:has(> .k)"), ["r", "x"]);
+    assert_eq!(ids("*|*:is(:has(> .k))"), ["r", "x"]);
+    // Among h and x, only x counts.
+    assert_eq!(ids("*|*:nth-child(1 of .k)"), ["x", "xx"]);
+}
+
 #[test]
 fn structural_pseudo_classes() {
     let mut t = Tree::new(true);

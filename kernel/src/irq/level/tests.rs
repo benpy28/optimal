@@ -121,6 +121,10 @@ impl Dev {
         let now = h.counter();
         let d = hpet::deadline(now, self.ticks, self.config);
         h.write(hpet::timer_comparator(self.n), d);
+        // A comparator that may not interrupt still sets its status bit when
+        // it matches (2.3.8), as it can on the old deadline above, and would
+        // assert the line for that as soon as it may (QEMU 10.2 does).
+        ack(h, self.n);
         h.write(hpet::timer_config(self.n), on);
         ARMED.store(now, Ordering::SeqCst);
         d
@@ -196,7 +200,14 @@ fn entry_of(c: &Controllers, ioapic: usize, pin: u8) -> ioapic::Readback {
     let regs = c.ioapics[ioapic].unwrap();
     let _g = IOAPIC_LOCK.lock();
     let (lo, hi) = regs.entry(pin);
-    Redirection::decode(lo, hi)
+    let mut r = Redirection::decode(lo, hi);
+    if let Some(index) = crate::iommu::pin_index(ioapic, pin) {
+        // The high dword names the pin's remapping entry, which has the
+        // destination.
+        assert_eq!(hi, u32::from(index) << 17 | 1 << 16);
+        r.entry.destination = c.plan.destination.unwrap();
+    }
+    r
 }
 
 fn handler(frame: &mut InterruptFrame) -> Done {
@@ -272,6 +283,21 @@ fn counters() -> (u64, u64, u64) {
         super::CLEARED_TOGGLE.load(Ordering::SeqCst),
         super::STUCK_PINS.load(Ordering::SeqCst),
     )
+}
+
+/// Did the last interrupt leave Remote IRR for the kernel to clear? QEMU's
+/// AMD IOMMU (seen on 8.2) makes every interrupt it remaps an edge, so the
+/// EOI is not broadcast to the I/O APIC. Nothing else may do that.
+fn left_remote_irr(c: &Controllers) -> bool {
+    if SAW_TMR.load(Ordering::SeqCst) {
+        return false;
+    }
+    assert_eq!(
+        crate::iommu::get().kind,
+        crate::iommu::Kind::AmdVi,
+        "the local APIC took it as edge"
+    );
+    c.eoi != Mode::Directed
 }
 
 /// The method that clears a stuck Remote IRR on this line's I/O APIC.
@@ -428,7 +454,8 @@ ktest!(level_claims_are_refused_by_name, {
 // 25 level interrupts, each arriving once: in the handler the pin is
 // masked with Remote IRR set, the local APIC has the vector in service and
 // its TMR says level; afterwards Remote IRR is clear, the pin is unmasked,
-// nothing is in service, and no stuck Remote IRR was needed.
+// nothing is in service, and no stuck Remote IRR was cleared (but where the
+// IOMMU turned the interrupt into an edge).
 ktest!(level_interrupts_arrive_once_and_retire, {
     let Some((c, dev, line)) = setup() else {
         return;
@@ -436,6 +463,7 @@ ktest!(level_interrupts_arrive_once_and_retire, {
     line.unmask().unwrap();
     let before = counters();
     let seen = crate::irq::count(VECTOR);
+    let mut cleared = 0;
     for k in 1..=25u64 {
         dev.fire();
         // No second delivery: the device was acknowledged.
@@ -449,17 +477,20 @@ ktest!(level_interrupts_arrive_once_and_retire, {
             SAW_MASKED.load(Ordering::SeqCst),
             "round {k}: not masked in the handler"
         );
-        assert!(
-            SAW_TMR.load(Ordering::SeqCst),
-            "round {k}: the local APIC took it as edge"
-        );
+        cleared += u64::from(left_remote_irr(c));
         assert!(SAW_ISR.load(Ordering::SeqCst), "round {k}: not in service");
         let e = entry_of(c, line.ioapic, line.pin);
         assert!(!e.remote_irr && !e.entry.masked, "round {k}: {e:?}");
         assert!(!dev.asserted());
         assert_eq!(c.lapic.read_array(lapic::ISR), [0; 8], "round {k}");
     }
-    assert_eq!(counters(), before, "a Remote IRR needed clearing");
+    let (eoi, toggle, stuck) = counters();
+    assert_eq!(stuck, before.2);
+    assert_eq!(
+        eoi + toggle,
+        before.0 + before.1 + cleared,
+        "a Remote IRR needed clearing"
+    );
     // Masked, an asserted level line waits; unmasked, it arrives once.
     line.mask();
     dev.assert_line();
@@ -506,7 +537,8 @@ ktest!(held_level_line_waits_for_done, {
     );
     assert!(dev.asserted());
     let e = entry_of(c, line.ioapic, line.pin);
-    assert!(e.entry.masked && !e.remote_irr, "{e:?}");
+    assert!(e.entry.masked, "{e:?}");
+    assert_eq!(e.remote_irr, left_remote_irr(c), "{e:?}");
     // Still asserted: done() re-delivers once, and the handler holds again.
     line.done().unwrap();
     wait_fires(2);
@@ -556,7 +588,9 @@ ktest!(stuck_remote_irr_is_cleared, {
     dev.fire();
     spin(200_000);
     assert_eq!(FIRES.load(Ordering::SeqCst), 2);
-    assert_eq!(counters(), (eoi1, toggle1, stuck1));
+    let (eoi2, toggle2, stuck2) = counters();
+    let cleared = u64::from(left_remote_irr(c));
+    assert_eq!((eoi2 + toggle2, stuck2), (eoi1 + toggle1 + cleared, stuck1));
     teardown(dev, line);
 });
 

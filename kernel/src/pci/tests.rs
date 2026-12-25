@@ -198,3 +198,23 @@ ktest!(pci_looping_capability_list_is_cut_and_reported, {
         "pci: warning: 0002:00:00.0 capability list cut short: 0x50 loops back to 0x40"
     );
 });
+
+// Every function with ACS kept what was asked for, and reads so now.
+ktest!(pci_access_control_stays_on, {
+    let p = get();
+    let i = super::acs::get();
+    let with = p.functions().filter(|(_, f)| f.acs.is_some()).count();
+    assert_eq!(i.set.len(), with);
+    for s in &i.set {
+        let now = super::acs::control(p, s.segment, s.bdf, s.acs);
+        assert_eq!(now, s.control);
+        // All it can do, without Egress Control and Direct Translated P2P.
+        assert_eq!(now & 0x7F, s.acs.supported & 0x1F);
+    }
+    // The chipset's functions have no ACS, so they can't be told apart from
+    // the outside; the q35 machine's are 1f.0, 1f.2 and 1f.3.
+    if p.read(0, bdf(0, 0, 0), header::ID) == 0x29C0_8086 {
+        let chipset = [bdf(0, 0x1F, 0), bdf(0, 0x1F, 2), bdf(0, 0x1F, 3)];
+        assert!(i.joined.iter().any(|(s, set)| *s == 0 && set == &chipset));
+    }
+});

@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::match_reference::{Model, RefScope};
+use common::match_reference::{Model, RefScope, RefView};
 use common::tree::{El, HTML, Kind, Tree};
 use optimal_selectors::{
     MatchContext, MatchSession, Namespaces, Scope, SelectorList, matches, parse_selector, query_all,
@@ -238,6 +238,8 @@ fn check(
     };
     let model = Model {
         t,
+        host: None,
+        view: RefView::Tree,
         scope,
         quirks,
         nesting: nesting.iter().map(|l| (*l).clone()).collect(),
@@ -307,6 +309,44 @@ proptest! {
         if let Ok(p) = parse_selector(&parent, &ns) {
             check(&t, &list, RefScope::Element(some), quirks, &[&p], pick)?;
         }
+    }
+}
+
+/// A `:has()` with one or two relative selectors of up to four simple
+/// units, which often match partway: the parts name what the trees hold.
+fn has_selector() -> impl Strategy<Value = String> {
+    let part =
+        prop::sample::select(&["*", "a", "b", "div", ".x", ":scope", ":empty", ":not(a)"][..]);
+    let unit = (prop::sample::select(COMB), part);
+    let rel = prop::collection::vec(unit, 1..5).prop_map(|v| {
+        v.into_iter()
+            .map(|(c, p)| format!("{c}{p}"))
+            .collect::<String>()
+    });
+    (
+        prop::sample::select(&["*", "a", ":scope", "* ", ":not(.x)", ":scope > *"][..]),
+        rel.clone(),
+        prop::option::of(rel),
+    )
+        .prop_map(|(a, r, second)| match second {
+            Some(r2) => format!("{a}:has({r}, {r2})"),
+            None => format!("{a}:has({r})"),
+        })
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn has_agrees_with_the_model(s in spec(), sel in has_selector(), pick in any::<usize>()) {
+        let list = parse_selector(&sel, &namespaces()).unwrap();
+        let (t, fragment) = build(&s);
+        let els = elements(&t);
+        let some = els[pick % els.len()];
+        check(&t, &list, RefScope::None, false, &[], pick)?;
+        check(&t, &list, RefScope::Element(some), false, &[], pick)?;
+        check(&t, &list, RefScope::Root(0), false, &[], pick)?;
+        check(&t, &list, RefScope::Root(fragment), false, &[], pick)?;
     }
 }
 

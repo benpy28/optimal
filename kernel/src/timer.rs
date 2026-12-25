@@ -840,6 +840,8 @@ pub fn interrupt(lapic: bool) {
             STALE_DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        #[cfg(feature = "ktest")]
+        STALE_OWN.fetch_add(1, Ordering::Relaxed);
     }
     if a.periodic {
         PERIODIC_TICKS.fetch_add(1, Ordering::Relaxed);
@@ -918,10 +920,6 @@ pub fn set_hook(f: Option<fn(u64)>) {
 
 /// Run the hook once the clock reaches `deadline_ns` (never before),
 /// replacing any earlier deadline. A deadline already past fires at once.
-#[cfg_attr(
-    not(feature = "ktest"),
-    expect(dead_code, reason = "first user outside tests is the scheduler")
-)]
 pub fn arm_at(deadline_ns: u64) {
     let mut a = ARMED.lock();
     a.deadline = Some(deadline_ns);
@@ -1038,6 +1036,15 @@ pub static LATCH_AT_PERIODIC: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "ktest")]
 pub fn stale_dropped() -> u64 {
     STALE_DROPPED.load(Ordering::SeqCst)
+}
+
+/// Interrupts of a stopped arming that arrived as one with that of the new
+/// arming, which had run out too.
+#[cfg(feature = "ktest")]
+static STALE_OWN: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "ktest")]
+pub fn stale_own() -> u64 {
+    STALE_OWN.load(Ordering::SeqCst)
 }
 
 #[cfg_attr(

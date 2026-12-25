@@ -24,6 +24,8 @@
 //!   cascaded value is the first declaration in the sorted list that no
 //!   description covers; inheritance by looking up the parent's result.
 //!
+//! - substitution by the model in `substitution_model.rs`.
+//!
 //! It shares the CSS parser, the selector parser and matcher, and the
 //! value grammar matcher with the production code: those have their own
 //! suites and models. It shares the
@@ -42,6 +44,9 @@ use optimal_selectors::{
 use optimal_style::property::{ALIASES, LONGHANDS, NOT_RESET_BY_ALL, SHORTHANDS};
 use optimal_wtf8::Wtf8;
 use std::cmp::Ordering;
+use std::rc::Rc;
+
+use super::substitution_model as model;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Origin {
@@ -84,6 +89,8 @@ pub struct ModelDecl {
     pub sets: Vec<String>,
     /// Its CSS-wide keyword, lowercase.
     pub keyword: Option<String>,
+    /// Its value.
+    pub value: Rc<Vec<model::Node>>,
     /// Its rule: one per run of declarations.
     pub block: usize,
     pub important: bool,
@@ -105,12 +112,16 @@ pub struct Model {
 /// What a declaration's name and value make it: the longhands (or the
 /// custom property) it sets and its keyword; `None` if it is invalid.
 pub fn classify(
+    parsed: &Parsed<'_>,
     name: &str,
     values: &[ComponentValue<'_, '_>],
 ) -> Option<(Vec<String>, Option<String>)> {
     // Legacy name aliases are converted at parse time.
     let name = ALIASES.iter().find(|a| a.0 == name).map_or(name, |a| a.1);
     let custom = name.starts_with("--");
+    if name == "--" {
+        return None;
+    }
     let sets: Vec<String> = if custom {
         vec![name.to_string()]
     } else if name == "all" {
@@ -139,32 +150,13 @@ pub fn classify(
     {
         return Some((sets, Some(k)));
     }
-    if custom {
-        return Some((sets, None));
-    }
-    fn substitution(v: &ComponentValue<'_, '_>) -> bool {
-        match v.kind() {
-            Kind::Function(n, inner) => {
-                let n = n.to_ascii_lowercase();
-                n.starts_with("--")
-                    || [
-                        "var",
-                        "env",
-                        "attr",
-                        "if",
-                        "inherit",
-                        "ident",
-                        "random-item",
-                    ]
-                    .contains(&n.as_str())
-                    || inner.collect::<Vec<_>>().iter().any(substitution)
-            }
-            Kind::Block(_, inner) => inner.collect::<Vec<_>>().iter().any(substitution),
-            Kind::Token(_) => false,
-        }
-    }
-    if values.iter().any(substitution) {
-        return Some((sets, None));
+    let nodes = values
+        .first()
+        .zip(values.last())
+        .map(|(f, l)| model::nodes(parsed, f.index()..l.end()))
+        .unwrap_or_default();
+    if custom || model::has_references(&nodes) {
+        return model::is_declaration_value(&nodes).then_some((sets, None));
     }
     // `all` takes only the keywords; nothing else takes an empty value;
     // the keywords can't be combined with other values.
@@ -187,7 +179,7 @@ pub struct ModelValidity;
 impl Validity for ModelValidity {
     fn declaration(&mut self, parsed: &Parsed<'_>, d: &Declaration, _nested: bool) -> bool {
         let values: Vec<_> = parsed.values(d.value.clone()).collect();
-        classify(&name_of(parsed, d), &values).is_some()
+        classify(parsed, &name_of(parsed, d), &values).is_some()
     }
 }
 
@@ -197,6 +189,9 @@ impl Validity for ModelValidity {
 pub enum MValue {
     Initial,
     Declared(Id, u32),
+    /// A value with something substituted (its tokens), or a custom
+    /// property's.
+    Computed(Id, u32, String),
 }
 
 /// One element's specified values: every longhand, and the custom
@@ -216,6 +211,9 @@ pub struct Applied<'m> {
     pub spec: Specificity,
     pub order: usize,
     pub keyword: Option<String>,
+    pub value: Rc<Vec<model::Node>>,
+    /// The name of the property it was declared for.
+    pub declared: String,
     pub block: usize,
 }
 
@@ -580,7 +578,7 @@ impl Model {
             let order = self.decls.len();
             let name = name_of(w.parsed, decl);
             let values: Vec<_> = w.parsed.values(decl.value.clone()).collect();
-            let Some((sets, keyword)) = classify(&name, &values) else {
+            let Some((sets, keyword)) = classify(w.parsed, &name, &values) else {
                 continue;
             };
             self.decls.push(ModelDecl {
@@ -588,6 +586,7 @@ impl Model {
                 name,
                 sets,
                 keyword,
+                value: Rc::new(model::nodes(w.parsed, decl.value.clone())),
                 block,
                 important: decl.important,
                 rule,
@@ -756,6 +755,8 @@ impl Model {
                     spec,
                     order: d.order,
                     keyword: d.keyword.clone(),
+                    value: d.value.clone(),
+                    declared: d.name.clone(),
                     block: d.block,
                 });
             }
@@ -764,7 +765,8 @@ impl Model {
             // Every declaration the parser kept is valid here.
             for (i, d) in style_decls.iter().enumerate() {
                 let values: Vec<_> = p.values(d.value.clone()).collect();
-                let (sets, keyword) = classify(&name_of(p, d), &values).expect("parsed as valid");
+                let (sets, keyword) =
+                    classify(p, &name_of(p, d), &values).expect("parsed as valid");
                 for n in sets {
                     applied.push(Applied {
                         id: Id::Attribute(i),
@@ -777,6 +779,8 @@ impl Model {
                         spec: Specificity::ZERO,
                         order: self.decls.len() + i,
                         keyword: keyword.clone(),
+                        value: Rc::new(model::nodes(p, d.value.clone())),
+                        declared: name_of(p, d),
                         block: usize::MAX,
                     });
                 }
@@ -861,9 +865,15 @@ impl Model {
     }
 
     /// The model's reading of a property's sorted list: the declaration
-    /// whose value it takes (`Ok`), or `Err(keyword)` for initial, inherit
-    /// and unset (no declaration left is unset).
-    pub fn resolve<'m>(&'m self, list: &[Applied<'m>]) -> Result<Id, &'static str> {
+    /// whose value it takes (`Ok`, with its value if something was
+    /// substituted in it), or `Err(keyword)` for initial, inherit and unset
+    /// (no declaration left is unset), or `Err("invalid")` for invalid at
+    /// computed-value time.
+    pub fn resolve<'m>(
+        &'m self,
+        list: &[Applied<'m>],
+        mut substitute: impl FnMut(&Applied<'m>) -> Option<Vec<model::Node>>,
+    ) -> Result<(Id, Option<Vec<model::Node>>), &'static str> {
         let mut gone: Vec<Gone<'m>> = Vec::new();
         loop {
             let Some(w) = list
@@ -872,8 +882,20 @@ impl Model {
             else {
                 return Err("unset");
             };
-            match w.keyword.as_deref() {
-                None => return Ok(w.id),
+            let mut value = None;
+            let mut keyword = w.keyword.clone();
+            if model::has_references(&w.value) {
+                let v = substitute(w).ok_or("invalid")?;
+                if let [model::Node::Token(Token::Ident(i), _)] = model::trim(&v)
+                    && let Some(k) = CSS_WIDE.iter().find(|k| k.eq_ignore_ascii_case(i))
+                {
+                    keyword = Some(k.to_string());
+                } else {
+                    value = Some(v);
+                }
+            }
+            match keyword.as_deref() {
+                None => return Ok((w.id, value)),
                 Some("initial") => return Err("initial"),
                 Some("inherit") => return Err("inherit"),
                 Some("unset") => return Err("unset"),
@@ -903,6 +925,7 @@ impl Model {
         attrs: &[Option<(Parsed<'_>, Vec<Declaration>)>],
     ) -> Vec<MStyle> {
         let mut out: Vec<MStyle> = Vec::new();
+        let mut customs: Vec<Customs> = Vec::new();
         for (i, (e, parent)) in elements.iter().enumerate() {
             let (p, d) = match &attrs[i] {
                 Some((p, d)) => (Some(p), d.as_slice()),
@@ -915,12 +938,16 @@ impl Model {
                     Some(pi) => out[*pi]
                         .iter()
                         .find(|(n, _)| n == name)
-                        .map(|(_, v)| match v {
-                            MValue::Initial => MValue::Initial,
-                            MValue::Declared(id, el) => MValue::Declared(*id, *el),
-                        }),
+                        .map(|(_, v)| v.clone()),
                 }
             };
+            let el = ModelElement {
+                model: self,
+                lists: &sorted,
+                inherited: parent.map(|p| &customs[p]),
+                index: i as u32,
+            };
+            let mut custom_values: Customs = Vec::new();
             let mut style: MStyle = Vec::new();
             let mut names: Vec<String> = LONGHANDS.iter().map(|l| l.name.to_string()).collect();
             if let Some(pi) = parent {
@@ -935,32 +962,101 @@ impl Model {
             names.sort();
             names.dedup();
             for n in names {
-                let custom = n.starts_with("--");
-                let inherited = custom || LONGHANDS.iter().any(|l| l.name == n && l.inherited);
+                if n.starts_with("--") {
+                    let mut guards = model::Guards::default();
+                    if let Some((id, on, v)) = el.computed(&n, &mut guards) {
+                        style.push((n.clone(), MValue::Computed(id, on, model::tokens(&v))));
+                        custom_values.push((n, (id, on, v)));
+                    }
+                    continue;
+                }
+                let inherited = LONGHANDS.iter().any(|l| l.name == n && l.inherited);
                 let list = sorted
                     .iter()
                     .find(|(m, _)| *m == n)
                     .map_or(&[][..], |(_, l)| l);
-                let v = match self.resolve(list) {
-                    Ok(id) => Some(MValue::Declared(id, i as u32)),
+                let resolved = self.resolve(list, |a| {
+                    let v = model::substitute(&a.value, &el, &mut model::Guards::default())?;
+                    valid_after(&a.declared, &v).then_some(v)
+                });
+                let v = match resolved {
+                    Ok((id, None)) => Some(MValue::Declared(id, i as u32)),
+                    Ok((id, Some(v))) => Some(MValue::Computed(
+                        id,
+                        i as u32,
+                        model::tokens(model::trim(&v)),
+                    )),
                     Err("initial") => Some(MValue::Initial),
                     Err("inherit") => inherit(&n),
                     Err(_) if inherited => inherit(&n),
                     Err(_) => Some(MValue::Initial),
                 };
-                // A custom property's initial value is the guaranteed-
-                // invalid value: no entry. (An absent parent entry is
-                // that too.)
-                match v {
-                    Some(MValue::Initial) if custom => {}
-                    Some(v) => style.push((n, v)),
-                    None => {}
-                }
+                style.extend(v.map(|v| (n, v)));
             }
+            customs.push(custom_values);
             out.push(style);
         }
         out
     }
+}
+
+/// The computed custom properties of an element: each with its declaration
+/// and the element that is on.
+type Customs = Vec<(String, (Id, u32, Vec<model::Node>))>;
+
+/// An element, for substitution.
+struct ModelElement<'m, 'l> {
+    model: &'m Model,
+    lists: &'l [(String, Vec<Applied<'m>>)],
+    inherited: Option<&'l Customs>,
+    index: u32,
+}
+
+impl ModelElement<'_, '_> {
+    /// A custom property's computed value, computed from its declarations.
+    fn computed(&self, name: &str, s: &mut model::Guards) -> Option<(Id, u32, Vec<model::Node>)> {
+        let inherited = || {
+            let (_, v) = self.inherited?.iter().find(|(n, _)| n == name)?;
+            Some(v.clone())
+        };
+        let Some((_, list)) = self.lists.iter().find(|(n, _)| n == name) else {
+            return inherited();
+        };
+        s.guard(name, |s| {
+            match self
+                .model
+                .resolve(list, |a| model::substitute(&a.value, self, s))
+            {
+                Ok((id, v)) => {
+                    let v = match &v {
+                        Some(v) => model::trim(v).to_vec(),
+                        None => {
+                            let a = list.iter().find(|a| a.id == id).unwrap();
+                            a.value.to_vec()
+                        }
+                    };
+                    Some((id, self.index, v))
+                }
+                Err("initial" | "invalid") => None,
+                Err(_) => inherited(),
+            }
+        })
+    }
+}
+
+impl model::Element for ModelElement<'_, '_> {
+    fn custom(&self, name: &str, s: &mut model::Guards) -> Option<Vec<model::Node>> {
+        self.computed(name, s).map(|(_, _, v)| v)
+    }
+}
+
+/// Whether a value after substitution matches its property's grammar, or is
+/// one CSS-wide keyword.
+fn valid_after(name: &str, v: &[model::Node]) -> bool {
+    let text = model::text(model::trim(v));
+    let (p, range) = optimal_css::parse_component_values(Wtf8::from_str(&text));
+    let values: Vec<_> = p.values(range).collect();
+    classify(&p, name, &values).is_some()
 }
 
 /// Parses a style attribute as the model reads it.

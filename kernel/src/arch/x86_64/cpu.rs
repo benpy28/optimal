@@ -330,6 +330,47 @@ pub fn mfence() {
     unsafe { asm!("mfence", options(nostack, preserves_flags)) };
 }
 
+/// CMPXCHG16B, which every x86-64 CPU since 2006 has.
+pub fn has_cmpxchg16b() -> bool {
+    __cpuid_count(1, 0).ecx & 1 << 13 != 0
+}
+
+/// Store 16 bytes at once, so that nothing that reads them whole ever sees
+/// half of them.
+///
+/// # Safety
+/// The CPU has the instruction ([`has_cmpxchg16b`]). `at` is 16-byte
+/// aligned, mapped for reading and writing, and only written by this CPU.
+pub unsafe fn store128(at: *mut [u64; 2], value: [u64; 2]) {
+    // SAFETY: the caller's.
+    let [mut low, mut high] = unsafe { at.read_volatile() };
+    loop {
+        let done: u8;
+        // SAFETY: the caller's; it writes only `at`, and only `value`. RBX
+        // can't be an operand (LLVM keeps it), so it is swapped in and back.
+        // The others are named, as the compiler may well pick RBX for a
+        // plain `reg`: for `at`, that would store to the wrong place.
+        unsafe {
+            asm!(
+                "xchg rsi, rbx",
+                "lock cmpxchg16b [rdi]",
+                "mov rbx, rsi",
+                "setz r8b",
+                in("rdi") at,
+                inout("rsi") value[0] => _,
+                in("rcx") value[1],
+                inout("rax") low,
+                inout("rdx") high,
+                out("r8b") done,
+                options(nostack)
+            )
+        };
+        if done != 0 {
+            return;
+        }
+    }
+}
+
 pub fn rdtsc() -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: RDTSC has no side effects (CR4.TSD is clear at ring 0 anyway).

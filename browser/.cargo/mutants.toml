@@ -1,6 +1,16 @@
 # Mutants that cannot change behaviour, each with the reason. Everything else
 # that survives fails the CI job.
 exclude_re = [
+    # style computed values, replace_leaf: the reference and alternative
+    # wrappers it keeps serialize as their child, so replacing the wrapper
+    # by the leaf (deleting either arm) writes the same text. Equivalent.
+    "delete match arm SpecKind::Inner\\(i\\) in replace_leaf",
+    "delete match arm SpecKind::Alternative\\(n, i\\) in replace_leaf",
+    # style computed values, relative_weight: at w = 900 bolder gives 900
+    # either way ("no change"), and at w = 100 lighter gives 100 either way.
+    # Equivalent at the only point where < and <= differ. Line-pinned.
+    "computed\\.rs:456:24: replace < with <= in relative_weight",
+    "computed\\.rs:457:25: replace < with <= in relative_weight",
     # position_of: when the queried offset equals the anchor, rescanning from
     # the buffer start gives the same answer as using the anchor. Equivalent.
     "replace < with <= in Input::position_of",
@@ -21,20 +31,19 @@ exclude_re = [
     # css parser, TokenList::push_run: `end` is below UNCLOSED (asserted just
     # above), so its top bit is clear and `^` sets it exactly as `|` does.
     # Equivalent. Line-pinned.
-    "css/src/parser\\.rs:99:39: replace \\| with \\^ in TokenList<'a>::push_run",
+    "css/src/parser\\.rs:100:39: replace \\| with \\^ in TokenList<'a>::push_run",
     # css parser, has_curly_block_and_more: the value it checks has no
     # whitespace at either end (5.5.6 steps 4 and 7 removed it), so any
     # whitespace in it sits between two other values and `other` is set by
     # them anyway; counting whitespace as "other" (the mutant) changes no
     # result. Equivalent. Line-pinned.
-    "css/src/parser\\.rs:628:17: delete match arm Token::Whitespace in Parser<'p, 'a, V>::has_curly_block_and_more",
-    # selectors matching, Matcher::complex: looking a search up in the cache
+    "css/src/parser\\.rs:662:17: delete match arm Token::Whitespace in Parser<'p, 'a, V>::has_curly_block_and_more",
+    # selectors matching, Matcher::leftwards: looking a search up in the cache
     # for every frame (the mutant), not only the cached ones, finds nothing
-    # more: only descendant and subsequent-sibling searches outside :has()
-    # are stored, and the key holds the selector, so a lookup for any other
-    # search misses and the search runs as before. Equivalent. Line-pinned.
-    "selectors/src/matching\\.rs:518:28: replace match guard cached\\(i\\) with true in Matcher<'c, E>::complex",
-    # selectors matching, Matcher::complex: the restart results only cut
+    # more: only descendant and subsequent-sibling searches are stored, and
+    # the key holds the selector, so a lookup for any other search misses and the search runs as before. Equivalent. Line-pinned.
+    "selectors/src/matching\\.rs:678:28: replace match guard cached\\(i\\) with true in Matcher<'c, E>::leftwards",
+    # selectors matching, Matcher::leftwards: the restart results only cut
     # the search short. Without the (RestartDescendant, SubsequentSibling)
     # arm, the sibling loop goes on trying earlier siblings, which all fail
     # for the same reason (the nearest descendant combinator to the right
@@ -43,8 +52,8 @@ exclude_re = [
     # an ancestor chain that has already failed. Same results, more work;
     # the differential test against the full-backtracking model checks the
     # results and the scaling test the cost. Equivalent. Line-pinned.
-    "selectors/src/matching\\.rs:542:21: delete match arm \\(Res::RestartDescendant, Combinator::SubsequentSibling\\) in Matcher<'c, E>::complex",
-    "selectors/src/matching\\.rs:565:21: delete match arm Combinator::Descendant \\| Combinator::Child in Matcher<'c, E>::complex",
+    "selectors/src/matching\\.rs:702:21: delete match arm \\(Res::RestartDescendant, Combinator::SubsequentSibling\\) in Matcher<'c, E>::leftwards",
+    "selectors/src/matching\\.rs:725:21: delete match arm Combinator::Descendant \\| Combinator::Child in Matcher<'c, E>::leftwards",
     # style value matcher, state(): the position is shifted above the
     # comma bits (0 to 3) and the bang bit (4), so the three parts share no
     # bits and `^` gives the same number as `|`. Equivalent. Line-pinned.
@@ -73,4 +82,9 @@ exclude_re = [
     # does. Equivalent. Line-pinned.
     "style/src/values/parse\\.rs:350:80: replace \\| with \\^ in Parser<'_, 't, 'a>::extract",
     "style/src/values/parse\\.rs:371:75: replace \\| with \\^ in Parser<'_, 't, 'a>::extract",
+    # style var(), the name: one with nothing to substitute that isn't a
+    # single identifier is no name. Going through substitution anyway gives
+    # the same text back, which isn't a single identifier either, so there is
+    # no name again. Equivalent, only slower.
+    "style/src/substitution/replace\\.rs:.*: replace match guard .* with true in Resolver<'r, 'n>::replace_var",
 ]

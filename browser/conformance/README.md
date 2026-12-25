@@ -115,6 +115,8 @@ matching prefix.
 |---|---|---|---|
 | web-platform-tests `css/selectors/parsing` | 6852422 | 352 / 352 | every `test_valid_selector`, `test_invalid_selector` and related call, read from the files' JavaScript; each run through "parse a selector" and as a style rule's prelude (the two must agree), and each valid serialization parsed again (it must give itself back) |
 | web-platform-tests `dom/nodes` (Selectors API) | 6852422 | 941 / 941 | `selectors.js` against `ParentNode-querySelector-All-content.html` parsed with `optimal-html`, set up as `ParentNode-querySelector-All.js` does (namespaced elements, clones, appended divs), in the document, element, detached element and fragment contexts: every `querySelectorAll` case, the invalid selectors, `null`/`undefined` tag names and `*` in tree order |
+| web-platform-tests `css/selectors/i18n/css3-selectors-lang-*`, `css/selectors/selectors-4/lang-*` | 6852422 | 104 / 104 | each `offsetWidth` assert, "must be green" reference test and `querySelectorAll` count, through a cascade just big enough for them; 12 with errata |
+| web-platform-tests `css/css-shadow` (with `part`), `css/selectors/featureless-*`, `css/css-nesting/host-nesting-*` | 6852422 | 273 / 273 | 153 files: the `assert_*` calls that follow a straight-line script, each reference test's "a green box and no red", and the two featureless tables, through a small script reader and cascade; 6 with errata |
 
 Four files are left out because their features are Selectors Level 5 or
 tentative: `parse-heading.html` (`:heading`), the two
@@ -157,14 +159,50 @@ matching every element through one `MatchSession` in reverse and in
 rotated order (caches filled from elsewhere first) must agree too. The
 scaling test also times matching: linear on wide trees for 12 hostile
 selectors, and linear on one run of up to 320,000 siblings and one chain of
-up to 320,000 ancestors for 14 selectors that make each element look at all
+up to 320,000 ancestors for 20 selectors that make each element look at all
 of its earlier siblings or ancestors unless earlier answers are reused
-(`~`, `:nth-*()` with and without `of S`, `:*-of-type`, descendant chains),
-in tree order and in reverse. Without the caches the first of them does not
-finish in 5 minutes. `:has()` over a deep chain is still pinned at
-quadratic: it has no cache yet. `:lang()` checks that
-tags and ranges are well-formed (RFC 5646) but not yet that they are valid
-or canonical, which needs the IANA subtag registry.
+(`~`, `:nth-*()` with and without `of S`, `:*-of-type`, descendant chains,
+and `:has()` with descendant and sibling combinators), in tree order and in
+reverse. Without the caches the first of them does not finish in 5 minutes.
+A second random test aims at `:has()`, with relative selectors of up to four
+compound selectors.
+
+`:lang()` compares canonical extlang forms (RFC 5646 4.5), with data from the
+IANA Language Subtag Registry of 2026-11-30 (Unicode CLDR's copy, pinned).
+`crates/selectors/tests/lang.rs` checks the generated tables and the code
+against a literal model that reads the registry itself, on every record and
+on random tags. [`wpt-lang-errata.json`](wpt-lang-errata.json) records 12
+cases: selectors-4 7.2 makes ill-formed ranges and tags (`fr-x`, `x`) match
+nothing, and canonicalizes both sides, where the tests apply extended
+filtering alone. An unregistered subtag still matches, although 7.2 also
+says that tags that aren't valid match nothing: its own example says
+`:lang(qq)` could match with `qq` unregistered, 24 of these test files need
+`lang=xx` to match, and a subtag registered after a release would otherwise
+stop matching in it. The conditions on validity that don't depend on the
+registry (no repeated variant or singleton, one extlang at most) apply.
+
+In the shadow tree tests, the harness attaches declarative shadow roots
+itself (our HTML parser doesn't make them yet). [`wpt-shadow.json`](wpt-shadow.json)
+lists every file that is left out with the reason: features outside
+selectors (`@font-face`, animations, constructed style sheets), parsing and
+script interface tests, scripts with functions, loops or events, and the
+tentative functional `:has-slotted()`. A file that isn't listed must run.
+Its 6 errata are for `featureless-007.html`, which expects a default
+namespace to keep `:is(:host)`, `:where(:host)` and `:not(:not(:host))` from
+matching the host; selectors-4 says that it does not prevent the match.
+
+`crates/selectors/tests/shadow_differential.rs` runs the literal model on
+random documents with nested shadow trees, named slots, fallback content and
+exported parts: each selector is taken as the document's and as each shadow
+tree's, against every element there, with fresh and shared caches, with and
+without scoping roots and nesting, and `::slotted()` and `::part()` against
+every element of every tree. The model reads the flattened slottables and
+the part element map off their definitions. `:scope` with no scoping root
+matches nothing in a shadow tree: css-shadow-1's list of what matches the
+host leaves it out and `scope-pseudo-in-shadow.html` tests that, though
+selectors-4 8.4 makes it equivalent to `:host`. Pseudo-elements after
+`::slotted()` and `::part()`, and those that `exportparts` forwards, are left
+to the cascade.
 
 ## Cascade
 
@@ -183,16 +221,17 @@ or canonical, which needs the IANA subtag registry.
 
 | Suite | Pinned commit | Passed | Notes |
 |---|---|---|---|
-| web-platform-tests `test_valid_value` / `test_invalid_value` calls in `css/css-values` and the `parsing` directory of each module the property table cites | 6852422 | 3,120 / 3,334 (214 listed) | `crates/style/tests/wpt_values.rs`: every call whose property and value are string literals, for properties in the table (824 calls for other properties and 264 non-literal calls are counted, not run; `*.tentative.*` pages skipped). Only validity is checked: whether the declaration is kept. Serialization of the valid cases is a later step's |
+| web-platform-tests `test_valid_value` / `test_invalid_value` calls in `css/css-values` and the `parsing` directory of each module the property table cites | 6852422 | 3,146 / 3,354 (208 listed) | `crates/style/tests/wpt_values.rs`: every call whose property and value are string literals, for properties in the table (824 calls for other properties and 264 non-literal calls are counted, not run; `*.tentative.*` pages skipped). Only validity is checked here: whether the declaration is kept |
+| web-platform-tests expected serializations of the valid longhand cases, plus the `css/css-values` math serialization pages and the `css/css-color/parsing` color tables | 6852422 | 2,231 / 2,339 (108 listed) | `wpt_valid_values_serialize` in the same file: the specified value's serialization must be one of the expected strings. 1,253 cases are page calls; 1,086 come from the pages' own helpers (`test_serialization`-style math pages with their templates, the fuzzy `rgb`/`hsl`/`hwb` tables within 0.01 per number, the exact `lab()` table and the `color()` template loop). 317 shorthand cases are counted and not run (shorthand serialization is a later step), as are values holding a substitution function |
 
-The 214 listed cases are in `conformance/wpt-values-expected.json`, each
+The 208 listed cases are in `conformance/wpt-values-expected.json`, each
 with its reason; the harness fails when a listed case passes. 196 are
 later spec levels the table doesn't follow yet: css-color-5 (81),
 css-sizing-4 (24), css-fonts-5 (18), css-images-4 `image()` and
 `cross-fade()` (16), css-transforms-2 (16), container query units (8),
-css-backgrounds-4 (6), css-logical-1 (4), css-overflow-4 (3), plus 18
-values holding a substitution function whose own arguments are invalid
-(checked in the `var()` step). The other 18 are errata, where the test
+css-backgrounds-4 (6), css-logical-1 (4), css-overflow-4 (3), plus 12
+invalid uses of `attr()`, `inherit()` and `random-item()`, whose own
+argument grammars aren't checked yet (`var()`'s is). The other 18 are errata, where the test
 disagrees with the spec text at 7027ab6:
 
 - css-align-3 gives `align-items` and `justify-items`
@@ -231,6 +270,49 @@ function, ranges, unitless zero, the comma rule, colors and the
 reorderable combinators. Matching time grows linearly with the value on
 long and nested hostile values for every property (`scaling.rs`,
 `CSS_SCALING=1`).
+
+The 108 listed serialization cases are in
+`conformance/wpt-serialization-expected.json`, each with its reason; the
+harness fails when a listed case passes. 21 are later spec levels:
+`palette-mix()` percentages, which css-fonts-4 normalizes by css-color-5
+(18), and `sibling-index()`, which is css-values-5 (3). The other 87 are
+places where the test disagrees with the spec text at 7027ab6:
+
+- css-cascade-5 "Value Aliasing" converts a legacy value alias at parse
+  time, so `flex-start` and `flex-end` (css-align-3) are declared as, and
+  serialize as, `flow-start` and `flow-end`; the tests expect the alias
+  back, though the computed value tests expect the new value (14);
+- a second `auto` in `caret-color` is what an omitted second value means
+  (css-ui-4), so it is omitted, by the same cssom-1 rule as the counter
+  integers below (2);
+- css-color-4 "Resolving color() values" makes only the computed and used
+  value of `color(xyz ...)` be `xyz-d65`; for the sRGB functions it says
+  "declared, computed and used", so the declared value keeps `xyz` (34);
+- `hanging-punctuation` components are written in grammar order, the
+  canonical order cssom-1 asks for; the tests keep the author's order (8);
+- `transform-origin` with one value stays one value: css-transforms-1
+  assumes the missing ones but has no serialization text that writes them
+  (8);
+- `counter-increment`, `counter-reset` and `counter-set` omit an integer
+  equal to its default, by cssom-1's rule to omit what can be omitted (9);
+- a single-child Product in a calculation is its child, so
+  `calc(pow(2, sign(1em - 18px)))` serializes as `pow(...)`. The literal
+  reading (no unwrap) keeps `calc()` here, but fails 11 cases elsewhere,
+  including `calc(clamp(1px, 1em, 1vh))`, which `clamp-length-serialize`
+  expects as `clamp(1px, 1em, 1vh)`: the tests disagree with each other
+  (3);
+- `background-size: auto` serializes as `auto auto`, as css-backgrounds-3
+  "Serialization of background-size values" says (2);
+- `translateX()` is written `translatex()`, the lowercase name of
+  css-values-4 "Serialization of Functional Notations"; the same page
+  expects `skewx()` (2);
+- `1.28rad` in `lch()` and `oklch()` is `73.338598` to cssom-1's six
+  decimals; the tests expect six significant digits (2);
+- a first color stop at `0%` drops the `0%`, as css-images-3's own
+  serialization example does (`red 0%` becomes `red`), since an omitted
+  first position is 0%; the tests keep it (2);
+- `font-style: oblique 0deg` is not `normal`: css-fonts-4 matches them by
+  different paths and defines no equivalence (1).
 
 There are no computed values yet, so a value is checked as the specified
 value's text (a declaration's value as written, or the property table's
@@ -307,3 +389,77 @@ cases passed locally). `crates/style/tests/scaling.rs` (with
 `CSS_SCALING=1`) times 14 hostile shapes (many rules, long selector lists,
 many classes, deep and wide trees, many layers, deep layers, deep nesting
 with many rules, long style attributes), which must grow linearly.
+
+## Computed values
+
+| Suite | Pinned commit | Passed | Notes |
+|---|---|---|---|
+| web-platform-tests `test_computed_value` calls in the same directories as the value tests | 6852422 | 1,338 / 1,576 (238 listed) | `crates/style/tests/wpt_computed.rs`: each page's `<style>` elements are its author sheets and its markup the tree; the case's declaration is added to `#target`'s `style` attribute, every element's values are computed root first, and `#target`'s resolved value, serialized, must be one the call accepts. No user-agent sheet, an 800×600 viewport, fallback font metrics. 231 shorthand cases, 462 cases of properties not in the table and 126 calls with a comparison function or non-literal arguments are counted, not run |
+
+The 238 listed cases are in `conformance/wpt-computed-expected.json`,
+each with its reason; the harness fails when a listed case passes.
+147 are values not valid here (the later spec levels and substitution
+functions the value tests list). 36 need layout: the resolved value of
+`padding`, `width` and `transform-origin` is the used value (cssom-1
+#resolved-values), and a percentage needs the containing block or the
+reference box. 44 are rules not built yet: `palette-mix()` and the
+substitution functions other than `var()`. 11 are errata, where the test disagrees with the
+spec text at 7027ab6:
+
+- `background-size: auto` computes and serializes as `auto auto`
+  (css-backgrounds-3 #bg-size-serialization) (5);
+- `font-style: oblique 0deg` stays `oblique 0deg`: the computed value is
+  "the keyword specified, plus angle in degrees if specified" (2);
+- a color stop with two positions stays one stop: it is equivalent to two
+  stops of that color (css-images-4 #color-stop-syntax), and the shorter
+  form is serialized (1);
+- `calc(10% + 0px)` keeps both terms: simplification only combines
+  identical units (1);
+- a first color stop at `0%` drops the `0%`, and `1.5708rad` is
+  `90.00021deg` to six decimal places, as in the serialization errata (2).
+
+Hand-worked cases (`values_computed_hand_worked.rs`) cover every length
+unit against odd font metrics and viewport sizes, canonical angles, math
+functions (relative units, kept percentages, NaN, infinity, ranges),
+integer rounding, colors and `currentcolor`, `font-size` keywords and
+relative sizes, font-relative units in font properties, the
+`font-weight` table's edges, `line-height`, border width snapping,
+`opacity`, and inheritance of computed values.
+
+## Custom properties and `var()`
+
+| Suite | Pinned commit | Passed | Notes |
+|---|---|---|---|
+| web-platform-tests `css/css-variables` | 6852422 | 524 / 577 (53 listed) | `crates/style/tests/wpt_variables.rs`: 192 pages. There is no script engine, so the harness reads what each page's script does and does the same: every innermost element of a green-text reftest must compute to green, tables of cases are read and run, and single asserts are listed in the harness and checked against the page. The pages' `test_valid_value` and `test_computed_value` calls run with the tables above. 60 pages are not run, each with its reason in the harness (animations, script changes through CSSOM, pseudo-elements, external sheets, `@font-face`, pictures, and crash tests with nothing to compare) |
+
+The 53 listed cases are in `conformance/wpt-variables-expected.json`; the
+harness fails when a listed case passes. 34 need a shorthand's value split
+into its longhands' values, 9 need `@property`, 5 need `ident()`, `attr()`,
+`if()` or `random-item()`, 2 are of properties not in the table and 1 needs
+the system color palette. 2 are errata, where the test disagrees with the
+spec text at 7027ab6:
+
+- `variable-substitution-variable-declaration.html` `#target6` expects
+  `--varC` to keep its value, but a fallback that is used is substituted
+  (css-values-5 appendix A), so `--varC` is in the cycle;
+- a gradient's first and last color stops drop the `0%` and `100%` they
+  would have without them, as in the serialization errata.
+
+Values keep the comments, case and number formats they were written
+with, and `/**/` goes between two tokens that would read as one, by
+css-syntax-3's serialization table. The table leaves out four pairs, which
+are kept apart here too: `--` and `>`, `<!` and `--`, an escape and a
+space, and a backslash and anything but a newline.
+
+`crates/style/tests/common/substitution_model.rs` is a literal model
+written separately, on lists of tokens: it follows each step of the
+replacement algorithms and finds cycles by asking, for each property,
+whether it reaches itself. Random sets of custom properties (fallbacks,
+names made by substitution, `...var()`, `{}` arguments, variable units,
+CSS-wide keywords, cycles, two elements) must give the same tokens (100,000
+cases passed locally). `substitution_hand_worked.rs` has the specs'
+examples and every row of the serialization table.
+`substitution_scaling.rs` times 18 hostile shapes (long chains and cycles,
+deep nesting, many references), which must grow linearly, and checks that
+4 that would grow without bound are cut off: a value may grow to 2 MiB by
+substitution, and one element may copy 32 MiB.

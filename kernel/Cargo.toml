@@ -9,12 +9,16 @@ publish = false
 limine = "0.5"
 # Frame allocator, zones and page-table logic, tested on the host.
 optimal-mm = { path = "../crates/mm" }
+# The text screen: font, pixel formats, scrolling log and crash report, tested on the host.
+optimal-console = { path = "../crates/console" }
 # CPU microcode: walking the vendors' files, choosing and checking an update, tested on the host.
 optimal-ucode = { path = "../crates/ucode" }
 # ACPI table parsing, tested on the host.
 optimal-acpi = { path = "../crates/acpi" }
 # Interrupt controller logic (APIC modes, register encodings, routing), tested on the host.
 optimal-apic = { path = "../crates/apic" }
+# Locks and one-time initialisation, checked with loom on the host.
+optimal-sync = { path = "../crates/sync" }
 # Clocks, frequencies and calibration maths, tested on the host.
 optimal-time = { path = "../crates/time" }
 # PCI configuration-space addressing, header decoding and enumeration, tested on the host.
