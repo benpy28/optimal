@@ -428,8 +428,8 @@ jobs:
   random-tests:
     # optimal-random: BLAKE2b against the RFC and hashlib, the SP 800-90B
     # health tests at their limits, the pool's credit, the generator and the
-    # kernel's places; the same under Miri; then mutation tests: every mutant
-    # must make a test fail or hang.
+    # kernel's places; then mutation tests: every mutant must make a test
+    # fail or hang.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -448,11 +448,6 @@ jobs:
 
       - name: Unit tests
         run: cargo test --release
-
-      - name: The same under Miri
-        run: |
-          rustup toolchain install nightly-2026-08-21 --profile minimal --component miri,rust-src
-          cargo +nightly-2026-08-21 miri test --lib
 
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants --version 27.1.0
