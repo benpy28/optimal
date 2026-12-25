@@ -55,7 +55,11 @@ def run(name, proof, bug, number):
 
 def main():
     proofs = tomllib.loads((ROOT / "proofs.toml").read_text())["kani"]
-    version = subprocess.run(["cargo", "kani", "--version"], text=True, capture_output=True).stdout
+    # From here, so that rustup installs the crates' toolchain now if it is
+    # missing: the runs below would all try to at the same time.
+    version = subprocess.run(
+        ["cargo", "kani", "--version"], cwd=ROOT / "crates", text=True, stdout=subprocess.PIPE
+    ).stdout
     if KANI not in version:
         sys.exit(f"needs Kani {KANI}, not {version!r}")
     wrong = []
