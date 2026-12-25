@@ -423,7 +423,13 @@ ktest!(pit_reaches_long_deadlines_in_pieces, {
     let pieces = super::pieces() - p0;
     let (_, early1) = fires();
     restore(was);
-    assert_eq!(early1, early0, "the PIT fired before it was armed for");
+    assert_eq!(
+        early1,
+        early0,
+        "the PIT fired before it was armed for, last by {} ns, at {:?}",
+        super::LAST_EARLY.load(Ordering::SeqCst),
+        super::rates().pit
+    );
     // 60 ms is two armings (one piece), 150 ms at least three (two).
     assert!(pieces >= 3, "only {pieces} armings in pieces");
     crate::println!("ktest: pit: 60 and 150 ms timers in {pieces} pieces, never early");
@@ -874,7 +880,13 @@ ktest!(a_replaced_arming_that_ran_out_is_a_stray, {
             );
             let (f1, e1) = fires();
             let (_, _, s1, _) = hpet_retries();
-            assert_eq!(e1, e0, "{what}: an early interrupt");
+            assert_eq!(
+                e1,
+                e0,
+                "{what}: an early interrupt, by {} ns, at {:?}",
+                super::LAST_EARLY.load(Ordering::SeqCst),
+                super::rates()
+            );
             assert_eq!(super::lapic_strays(), ls0, "{what}");
             if !clear {
                 assert!(

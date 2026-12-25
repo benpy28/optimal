@@ -50,8 +50,9 @@ use crate::arch::apic::Lapic;
 use crate::arch::cpu;
 use crate::arch::port::{Port, inl};
 use crate::bootinfo::BootInfo;
+use crate::cpus;
 use crate::mm::paging;
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{IrqSpinLock, Once, order};
 
 /// A measurement stops once its bound is this tight: 10 ppm, 0.86 s a
 /// day. That takes tens of milliseconds against the HPET even under
@@ -199,7 +200,7 @@ impl Pm {
 }
 
 /// Serialises use of PIT channel 2 and port B.
-static PIT_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+static PIT_LOCK: IrqSpinLock<()> = IrqSpinLock::new(order::PIT, ());
 
 /// One of the PIT's ports, or port B, which opens the gate of its channel 2.
 fn pit(port: u16) -> Port {
@@ -472,6 +473,8 @@ pub struct Time {
     /// done (optimal_time::adjust); `None` without the MSR.
     pub tsc_adjust: Option<BootAdjust>,
     pub tsc: Option<TscFreq>,
+    /// The CPUs' TSCs are not in step, so it doesn't count as invariant.
+    pub out_of_step: bool,
     pub clock: Option<Clock>,
     pub warnings: Vec<String>,
 }
@@ -682,7 +685,7 @@ fn pit_works() -> Option<u8> {
 }
 
 /// Once, on the boot CPU, after ACPI and interrupts.
-pub fn init(info: &BootInfo) -> &'static Time {
+pub fn init(info: &'static BootInfo) -> &'static Time {
     let mut warnings = Vec::new();
     let hpet = find_hpet(info, &mut warnings);
     let pm = find_pm(info, &mut warnings);
@@ -751,8 +754,8 @@ pub fn init(info: &BootInfo) -> &'static Time {
         a
     });
     let mut deadline_erratum = false;
-    // Only checked when the mode exists. The boot CPU only, for now: APs
-    // are checked when they are brought up.
+    // Only checked when the mode exists. The boot CPU only: no other has
+    // timer events until the scheduler gives it some, and it must ask there.
     if tsc_features.deadline
         && let Deadline::Erratum { sig, fix, running } = deadline_errata()
     {
@@ -780,6 +783,7 @@ pub fn init(info: &BootInfo) -> &'static Time {
         deadline_erratum,
         tsc_adjust,
         tsc: None,
+        out_of_step: false,
         clock: None,
         warnings,
     };
@@ -842,9 +846,19 @@ pub fn init(info: &BootInfo) -> &'static Time {
     // A TSC counts as calibrated when it was measured or an exact CPUID
     // claim gave its frequency (not leaf 16h's base frequency alone).
     let calibrated = t.tsc_estimate().is_some();
+    // The other CPUs start here, because the TSC can only be the clock if
+    // theirs are in step with this one's.
+    let hz = t.tsc_estimate().map(|e| e.freq.hz_rounded());
+    if cpus::start(info, hz) == cpus::Step::Out {
+        t.tsc_features.invariant = false;
+        t.out_of_step = true;
+        t.warnings.push(String::from(
+            "the CPUs' TSCs are not in step, so the TSC is not used as steady",
+        ));
+    }
     t.clock = select::clock(
         calibrated,
-        tsc_features.invariant,
+        t.tsc_features.invariant,
         hpet_trusted,
         t.pm.is_some(),
     );
@@ -935,7 +949,13 @@ pub fn report(t: &Time) {
         let _ = write!(
             line,
             ", {}invariant, {}",
-            if t.tsc_features.invariant { "" } else { "not " },
+            if t.out_of_step {
+                "not in step on all CPUs, not "
+            } else if t.tsc_features.invariant {
+                ""
+            } else {
+                "not "
+            },
             if t.tsc_features.deadline {
                 "TSC-deadline"
             } else if t.deadline_erratum {

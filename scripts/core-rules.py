@@ -46,7 +46,7 @@ OVER = {"loader": (36922, 2818)}
 
 # Modules older than the panic lints that still allow one for the whole file.
 # This number may only shrink.
-EXEMPT = 25
+EXEMPT = 24
 
 # What makes a tier-0 module a shim (design/verification.md): assembly,
 # target-specific code, or its own access to hardware or physical memory.

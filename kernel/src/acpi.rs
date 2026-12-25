@@ -45,7 +45,7 @@ use optimal_mm::paging::{Cache, Flags};
 use crate::arch::read_bytes;
 use crate::bootinfo::{BootInfo, Kind};
 use crate::mm::{frames, paging};
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{IrqSpinLock, Once, order};
 
 /// The legacy BIOS area, where the ACPI specification (5.2.5.1) says BIOS
 /// firmware may put the RSDP. Readable where the memory map has nothing.
@@ -158,7 +158,7 @@ pub struct FirmwareMem {
 static RECLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// One firmware page mapped at a time.
-static WINDOW_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+static WINDOW_LOCK: IrqSpinLock<()> = IrqSpinLock::new(order::ACPI_WINDOW, ());
 
 impl FirmwareMem {
     /// The reader for this machine. With `include_reclaimable` false, ACPI

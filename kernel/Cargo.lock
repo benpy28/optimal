@@ -105,6 +105,15 @@ name = "optimal-console"
 version = "0.0.1"
 
 [[package]]
+name = "optimal-cpu"
+version = "0.0.1"
+dependencies = [
+ "loom",
+ "optimal-acpi",
+ "optimal-sync",
+]
+
+[[package]]
 name = "optimal-iommu"
 version = "0.0.1"
 dependencies = [
@@ -119,6 +128,7 @@ dependencies = [
  "optimal-acpi",
  "optimal-apic",
  "optimal-console",
+ "optimal-cpu",
  "optimal-iommu",
  "optimal-mm",
  "optimal-pci",

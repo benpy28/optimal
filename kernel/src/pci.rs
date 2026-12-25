@@ -33,7 +33,7 @@ use optimal_pci::slot;
 use crate::arch::{Mmio, port};
 use crate::bootinfo::BootInfo;
 use crate::mm::paging::{self, MmioError};
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{IrqSpinLock, Once, order};
 
 pub mod acs;
 #[cfg(feature = "ktest")]
@@ -200,7 +200,7 @@ fn ecam_read(windows: &[Window], bdf: Bdf, offset: u16) -> u32 {
 }
 
 /// Serialises the 0xCF8 write and the 0xCFC access that go together.
-static LEGACY: IrqSpinLock<()> = IrqSpinLock::new(());
+static LEGACY: IrqSpinLock<()> = IrqSpinLock::new(order::PCI_LEGACY, ());
 
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;

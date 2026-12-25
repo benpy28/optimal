@@ -29,7 +29,7 @@ use optimal_pci::slot;
 
 use super::buffer::bus_mastering;
 use crate::pci::{Pci, bdf_name};
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{IrqSpinLock, Once, order};
 
 /// Why nothing below a port may do DMA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +134,7 @@ pub fn init(pci: &Pci) {
             closed.count()
         );
     }
-    PORTS.set(IrqSpinLock::new(ports));
+    PORTS.set(IrqSpinLock::new(order::DMA_PORTS, ports));
 }
 
 /// Close the ports whose slots changed since the last look.

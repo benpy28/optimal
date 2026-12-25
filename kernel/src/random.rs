@@ -5,9 +5,10 @@
 use optimal_random::{Credit, Generator, Pool, jitter};
 
 use crate::arch::cpu;
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{IrqSpinLock, Once, order};
 
-static GENERATOR: IrqSpinLock<Generator> = IrqSpinLock::new(Generator::fixed([0; 32]));
+static GENERATOR: IrqSpinLock<Generator> =
+    IrqSpinLock::new(order::RANDOM, Generator::fixed([0; 32]));
 static CREDIT: Once<Credit> = Once::new();
 
 /// Gathers the seed. Once, before the first number is drawn.

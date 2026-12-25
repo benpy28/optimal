@@ -48,7 +48,7 @@ use optimal_time::watchdog::{self as wd, READS, Read, Unstable, Verdict, Watch};
 use super::Counter;
 use super::refine::{self, Skip};
 use crate::clock;
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, order};
 
 /// Added on both sides when counting the reference's wraps, for reads
 /// that straddle a clock tick: 1 us. It only widens the range, so it can
@@ -130,8 +130,8 @@ struct Run {
 // SAFETY (for IrqSpinLock's Send bound): Counter holds shared references
 // to the HPET and PM timer descriptions, which live in a Once forever
 // and are only read.
-static RUN: IrqSpinLock<Option<Run>> = IrqSpinLock::new(None);
-static STATUS: IrqSpinLock<Status> = IrqSpinLock::new(Status::NotStarted);
+static RUN: IrqSpinLock<Option<Run>> = IrqSpinLock::new(order::WATCHDOG, None);
+static STATUS: IrqSpinLock<Status> = IrqSpinLock::new(order::WATCHDOG_STATUS, Status::NotStarted);
 /// Bit 0: the first line is printed; bit 1: the outcome line is.
 static REPORTED: AtomicU8 = AtomicU8::new(0);
 

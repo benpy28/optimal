@@ -26,7 +26,7 @@ use core::ptr::null_mut;
 use optimal_mm::slab::{CLASSES, SLAB_BYTES, SlabHeader, class_for, large_order};
 
 use crate::mm::frames;
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, order};
 
 struct State {
     /// Per class: the first slab page (virtual address) with free room, or
@@ -38,12 +38,15 @@ struct State {
     slab_pages: u64,
 }
 
-static STATE: IrqSpinLock<State> = IrqSpinLock::new(State {
-    partial: [0; CLASSES.len()],
-    secret: 0,
-    ready: false,
-    slab_pages: 0,
-});
+static STATE: IrqSpinLock<State> = IrqSpinLock::new(
+    order::HEAP,
+    State {
+        partial: [0; CLASSES.len()],
+        secret: 0,
+        ready: false,
+        slab_pages: 0,
+    },
+);
 
 pub struct KernelHeap;
 

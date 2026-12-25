@@ -13,6 +13,6 @@ mod paging_tests;
 mod tests;
 
 /// Below this physical address nothing goes to the frame allocator: the
-/// first MiB holds firmware structures, and the SMP startup trampoline
-/// (Phase 2) needs a page there that nothing else may own.
+/// first MiB holds firmware structures, and the other CPUs start on a page
+/// there (crate::cpus) that nothing else may own.
 pub const LOW_MEMORY_END: u64 = 1 << 20;

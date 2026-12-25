@@ -1,4 +1,4 @@
-//! CPU microcode on the boot CPU.
+//! CPU microcode, on the boot CPU first and on every other as it starts.
 //!
 //! Mitigations depend on the microcode revision, so this runs before
 //! anything is chosen from it (design/boot.md, "Microcode"). The loader
@@ -9,8 +9,10 @@
 //! microcode is the host's, and the revision a guest sees is whatever the
 //! hypervisor chose to show.
 //!
-//! The other CPUs are not running yet. They get theirs as they start
-//! (Phase 2), from the same module, which stays in memory for them.
+//! The other CPUs get theirs as they start ([`load_here`]), from the same
+//! module, which stays in memory: every CPU needs it again after sleep. The
+//! threads of a core share one microcode, which the first of them loads; for
+//! the next it is then current.
 
 #![allow(
     clippy::expect_used,
@@ -59,7 +61,7 @@ enum Identity {
 fn identify() -> Identity {
     let l0 = cpu::cpuid(0, 0);
     let l1 = cpu::cpuid(1, 0);
-    if l1.ecx & (1 << 31) != 0 {
+    if cpu::hypervisor() {
         return Identity::Guest;
     }
     let signature = l1.eax;
@@ -143,8 +145,34 @@ fn with_aligned(
     r
 }
 
-/// Load the boot CPU's microcode. Call once, on the boot CPU, on the
-/// kernel's own page tables, before any other CPU starts.
+/// A CPU model and the microcode revision it runs.
+pub type Running = (u32, u32);
+
+/// This CPU's, if the kernel manages its microcode.
+pub fn running() -> Option<Running> {
+    let Identity::Known(cpu) = identify() else {
+        return None;
+    };
+    let (Cpu::Intel { signature, .. } | Cpu::Amd { signature }) = cpu;
+    Some((signature, ThisCpu(cpu).revision()?))
+}
+
+/// Load the microcode of the CPU this runs on, not the boot CPU. Returns a
+/// warning if it is of the boot CPU's model and ends up with another revision:
+/// anything else that is wrong the boot CPU has said.
+pub fn load_here(info: &BootInfo, boot: Option<Running>) -> Option<String> {
+    let state = init(info);
+    let (own, boot) = (running()?, boot?);
+    (own.0 == boot.0 && own.1 != boot.1).then(|| {
+        format!(
+            "it runs microcode {:#x} and the boot CPU {:#x} ({})",
+            own.1, boot.1, state.summary
+        )
+    })
+}
+
+/// Load the microcode of the CPU this runs on, on the kernel's own page
+/// tables, while no other thread of its core runs anything.
 pub fn init(info: &BootInfo) -> State {
     let mut warnings = Vec::new();
     let blob: Option<&[u8]> = match info.microcode {

@@ -29,9 +29,9 @@
 //! read against that would put an atomic read-modify-write on the
 //! clock's fastest path, shared by every CPU once there are several, so
 //! the guarantee is instead that the new timeline starts past them.)
-//! With one CPU that is the whole story. When the other CPUs start (SMP
-//! bring-up), their TSCs must be checked to be in step with this one
-//! before the TSC may stay the clock; that check belongs with SMP.
+//! Across CPUs too: the TSC is the clock only if every CPU's is in step
+//! (crate::cpus::setup), so that a read that comes after another CPU's read
+//! never gives less. The other counters are one for the whole machine.
 
 #![allow(
     clippy::expect_used,
@@ -46,7 +46,7 @@ use optimal_time::select::{Clock, Reference};
 use optimal_time::timeline::Timeline;
 
 use crate::arch::cpu;
-use crate::sync::{self, IrqSpinLock, Once};
+use crate::sync::{self, IrqSpinLock, Once, order};
 use crate::time::{Counter, Time};
 
 /// A counter the clock can keep time with.
@@ -66,7 +66,7 @@ impl Source {
             kind,
             counter,
             freq,
-            narrow: (bits < 64).then(|| IrqSpinLock::new(Extend::new(bits, 0))),
+            narrow: (bits < 64).then(|| IrqSpinLock::new(order::CLOCK_BITS, Extend::new(bits, 0))),
             bits,
         }
     }
@@ -143,7 +143,7 @@ pub fn init(t: &'static Time) -> Option<Clock> {
     };
     STATE.set(State {
         sources: [Some(first), fallback],
-        live: Live::new(timeline, freq),
+        live: Live::new(order::CLOCK, timeline, freq),
     });
     Some(kind)
 }
