@@ -22,17 +22,26 @@ pub fn group(requesters: &[Vec<u16>], of: &[u16]) -> Vec<u16> {
     }
 }
 
-/// Pages the unit can read. The kernel's makes every write reach memory
-/// (units need not see the CPU's caches); the tests' is a map.
+/// Pages the unit can read. It need not see the CPU's caches (Intel's say so
+/// in ECAP.C), so every write is flushed to memory at once.
 pub trait Memory {
     /// A zeroed 4 KiB page, for good: tables are never freed. `None` when
     /// there is no more memory.
     fn page(&mut self) -> Option<u64>;
     /// The same, 2 MiB long and aligned to that.
     fn large_page(&mut self) -> Option<u64>;
-    /// Read and write the 8 bytes at `phys`, in a page from this.
+    /// The 8 bytes at `phys`, in a page from this.
     fn read(&self, phys: u64) -> u64;
-    fn write(&mut self, phys: u64, value: u64);
+    fn write(&mut self, phys: u64, value: u64) {
+        self.store(phys, value);
+        self.flush(phys);
+    }
+    /// Write the 8 bytes at `phys` as one. The unit may see them at once, or
+    /// not before [`Memory::flush`].
+    fn store(&mut self, phys: u64, value: u64);
+    /// Bring the cache line `phys` is in to memory. It is there before the
+    /// next command to the unit.
+    fn flush(&mut self, phys: u64);
 }
 
 /// Memory a device may reach: bytes `first` to `last`.

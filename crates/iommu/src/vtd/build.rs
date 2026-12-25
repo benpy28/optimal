@@ -153,11 +153,12 @@ impl Tables {
     }
 
     /// Block a source again. The unit has to be told to forget its entry
-    /// before anything else is put there.
+    /// before anything else is put there. Until then it may still be reading
+    /// the old one, so the other word stays: a present entry with that word
+    /// gone would name another domain and depth of tables.
     pub fn detach(&self, mem: &mut impl Memory, source: u16) -> Result<(), Refused> {
         let context = self.context(mem, source)?;
         mem.write(context, 0);
-        mem.write(context + 8, 0);
         Ok(())
     }
 
@@ -168,7 +169,6 @@ impl Tables {
     pub fn silence(&self, mem: &mut impl Memory, source: u16) -> Result<(), Refused> {
         let context = self.context(mem, source)?;
         mem.write(context, 1 << 1);
-        mem.write(context + 8, 0);
         Ok(())
     }
 

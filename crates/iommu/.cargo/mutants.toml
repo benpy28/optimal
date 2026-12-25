@@ -21,6 +21,9 @@
 #   by the hand-worked values, the field-by-field property and the model
 #   unit in src/suite/remap.rs.
 # - And for `blocked`: V, TV, the mode and a page's address.
+# - src/proofs.rs, which is only built for Kani: scripts/kani-tests.py
+#   checks the proofs with seeded bugs instead.
+exclude_globs = ["src/proofs.rs"]
 exclude_re = [
     "replace \\| with \\^ in (address_register|base_register|root_register|root_legacy|root_scalable|Invalidate::encode|Command::encode|Tables::allow|child|Format::table|Format::page|Domain::entry|dma_half|Tables::attach|control_from_flags|queues_off)",
     "replace \\| with \\^ in Domain::map$",

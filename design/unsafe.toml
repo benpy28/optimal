@@ -97,7 +97,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/iommu/amd.rs"
-sha256 = "510afbadba2ddd3e597a0558218399fd96c0a4b5b386a70be726f440980cb765"
+sha256 = "4a4d4493d1176cdd4a863dc9c94e4f8a486d764a9c9903aa8f98d4a8af65fc7f"
 blocks = 7
 reviewed = "no"
 
@@ -121,7 +121,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/iommu/memory.rs"
-sha256 = "ca7bd89813d392258f90c3c8dbd701f8df78a0a3856abc7f4745456ddae0c780"
+sha256 = "0183d29f167ae981a02e36cb91d777dc395863291e9d36fee877c26736d2c6b4"
 blocks = 4
 reviewed = "no"
 

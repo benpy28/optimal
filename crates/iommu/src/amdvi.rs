@@ -3,6 +3,7 @@
 
 pub mod build;
 pub mod event;
+pub mod live;
 pub mod queue;
 pub mod remap;
 pub mod table;

@@ -36,5 +36,7 @@ fn page_field(phys: u64) -> Option<u64> {
     (phys & !0x000F_FFFF_FFFF_F000 == 0).then_some(phys)
 }
 
+#[cfg(kani)]
+mod proofs;
 #[cfg(test)]
 mod suite;

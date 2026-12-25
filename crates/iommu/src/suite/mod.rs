@@ -5,6 +5,7 @@ mod build;
 mod cover;
 mod domain;
 mod formats;
+mod live;
 mod regs;
 mod remap;
 mod ring;

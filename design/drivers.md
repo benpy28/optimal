@@ -542,7 +542,10 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   them single-copy atomically. On Intel, where a not-present entry blocks,
   the core writes an entry with its present bit (P) clear, then the other
   words, then P, and invalidates the entry after; changing a live entry
-  first clears P and invalidates. On AMD-Vi, where V=0 passes DMA
+  first clears P and invalidates. Until that invalidation the entry's other
+  words keep their old values, so that a unit which had read P before can't
+  pair it with a cleared word. The order rests on the unit reading the word
+  with P first, or the entry whole. On AMD-Vi, where V=0 passes DMA
   untranslated, V is never 0 on a live device: each 128-bit half is
   written by the `write_dte_half` shim (`cmpxchg16b` in `asm!`, with a
   written contract; target 3b at 1c and the `core-io` estimate; every other
