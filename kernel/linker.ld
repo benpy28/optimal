@@ -1,7 +1,8 @@
 /* Optimal kernel layout. The kernel is a static position-independent
    executable: it is linked at the start of the top 2 GiB, and Limine slides
-   it to a random address (KASLR) and applies the relocations listed in
-   .rela.dyn, which it finds through the PT_DYNAMIC segment. */
+   it to a random address there and applies the relocations listed in
+   .rela.dyn, which it finds through the PT_DYNAMIC segment. The kernel then
+   moves itself further and applies them again (kernel/src/mm/image.rs). */
 OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(kmain)
 
@@ -38,12 +39,10 @@ SECTIONS
     .dynstr   : { *(.dynstr) } :rodata
     .hash     : { *(.hash) } :rodata
     .gnu.hash : { *(.gnu.hash) } :rodata
-    .rela.dyn : { *(.rela.dyn .rela.*) } :rodata
-
-    .ktests : {
-        __ktests_start = .;
-        KEEP(*(.ktests))
-        __ktests_end = .;
+    .rela.dyn : {
+        __rela_start = .;
+        *(.rela.dyn .rela.*)
+        __rela_end = .;
     } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
@@ -54,6 +53,12 @@ SECTIONS
        so those page permissions cover exactly this. */
     __relro_start = .;
     .data.rel.ro : { *(.data.rel.ro .data.rel.ro.*) } :relro
+    /* The test build's list of tests: function pointers. */
+    .ktests : {
+        __ktests_start = .;
+        KEEP(*(.ktests))
+        __ktests_end = .;
+    } :relro
     .dynamic : { *(.dynamic) } :relro :dynamic
     .got : { *(.got .got.*) } :relro
     . = ALIGN(CONSTANT(MAXPAGESIZE));

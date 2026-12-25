@@ -12,7 +12,7 @@
 
 [[module]]
 path = "kernel/src/acpi.rs"
-sha256 = "c25f1cf095cfe40e2ab088153dfbeee47cf1731adcb2a4907ca8edf8633e4164"
+sha256 = "33dbc4fadb2b1feab67c0498cf8fad3c63b16c5e96aab0dfe47a57d3df87a8d6"
 blocks = 2
 reviewed = "no"
 
@@ -60,7 +60,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/backtrace.rs"
-sha256 = "0f2eb095df8673e14d893e682ef488b508a1a19b0658ff94364f6340e1f7a57d"
+sha256 = "e7f1dde63822e41459bf2d2be79e6cd5d0982bfa150cc177435f491f09165d38"
 blocks = 2
 reviewed = "no"
 
@@ -163,8 +163,8 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/main.rs"
-sha256 = "47a2562bf45c50d544445a6e32222084fe737817fc1c5eba3004b53234138743"
-blocks = 2
+sha256 = "008328b1f1269f8ab9db93621488929de1222f6dd0426e4a5a1c67dfa35e4fa0"
+blocks = 3
 reviewed = "no"
 
 [[module]]
@@ -198,9 +198,15 @@ blocks = 6
 reviewed = "no"
 
 [[module]]
+path = "kernel/src/mm/image.rs"
+sha256 = "db5e748c38bcb54aa2927355cc6d500a34f2c6a6fd5925f10d382d20b05e62bc"
+blocks = 4
+reviewed = "no"
+
+[[module]]
 path = "kernel/src/mm/paging.rs"
-sha256 = "ef5b2a28ff3df0b747ea19d781f53de1687dd2490597cc190b7a0fa372aa7192"
-blocks = 9
+sha256 = "c9358380101b9a476be8b0c439f8ad3a7144068e66fc79220eafc8d0ea1c2026"
+blocks = 8
 reviewed = "no"
 
 [[module]]
@@ -211,7 +217,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/mm/tests.rs"
-sha256 = "09256e49df33b12c0c8a2f7d93ffa90d4b687dcec15b0671f81e2c8a7a25bee5"
+sha256 = "0f2e509159c4eee56ad7b76887caf935a4f70716f22b05362b49be3d7318b9f1"
 blocks = 2
 reviewed = "no"
 

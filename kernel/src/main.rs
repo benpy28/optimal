@@ -41,6 +41,7 @@ mod limine;
 mod microcode;
 mod mm;
 mod pci;
+mod random;
 mod serial;
 mod sync;
 #[cfg(feature = "ktest")]
@@ -49,13 +50,26 @@ mod time;
 mod timer;
 
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The line CI looks for to decide the kernel booted.
 pub const BOOT_OK: &str = "OPTIMAL: kernel booted";
 
+/// The timestamp counter when the bootloader jumped to the kernel.
+static ENTERED: AtomicU64 = AtomicU64::new(0);
+
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
+    ENTERED.store(arch::cpu::rdtsc(), Ordering::Relaxed);
     serial::init();
+    random::init();
+    // SAFETY: first thing on the boot CPU: only the serial port has been set
+    // up, which stores no address.
+    unsafe { mm::image::relocate(kmain_in_place) }
+}
+
+/// Boot from the kernel's own address on.
+extern "C" fn kmain_in_place() -> ! {
     // Firmware or the bootloader may have left the port in mid-line.
     serial::write_byte(b'\r');
     serial::write_byte(b'\n');
@@ -96,7 +110,7 @@ extern "C" fn kmain_on_own_tables() -> ! {
     mm::paging::finish_switch();
     console::moved(info);
     let reclaimed = mm::frames::reclaim_bootloader_memory(info);
-    mm::heap::init(mm::paging::random_u64());
+    mm::heap::init(random::number());
     console::init(info);
     let l = mm::paging::layout();
     crate::println!(
@@ -109,12 +123,7 @@ extern "C" fn kmain_on_own_tables() -> ! {
         if l.huge_1g { "1 GiB" } else { "2 MiB" },
         reclaimed / 1024
     );
-    match l.entropy {
-        mm::paging::Entropy::Rdrand => crate::println!("kaslr: on (RDRAND)"),
-        mm::paging::Entropy::TimestampOnly => {
-            crate::println!("kaslr: on, WEAK entropy (no RDRAND; timestamp jitter only)")
-        }
-    }
+    random::report();
     // Addresses are only printed in test builds, so normal boot logs don't
     // give KASLR away.
     #[cfg(feature = "ktest")]
@@ -150,6 +159,7 @@ extern "C" fn kmain_on_own_tables() -> ! {
     // is in use, so none has to be moved while it is. The HPET's message
     // also depends on what they do.
     timer::report(timer::init(t));
+    report_ready(t);
     // With a faked CPUID claim the clock runs wrong until the refinement
     // replaces it, so the tests start after it (crate::time::fake).
     #[cfg(feature = "ktest")]
@@ -165,6 +175,10 @@ extern "C" fn kmain_on_own_tables() -> ! {
     }
 
     let cmdline = info.cmdline();
+    #[cfg(feature = "ktest")]
+    if let Some(count) = boot::arg(cmdline, "jitter") {
+        random::dump(count);
+    }
     if let Some(name) = boot::arg(cmdline, "crashtest") {
         crashtest::run(name);
     }
@@ -181,8 +195,11 @@ extern "C" fn kmain_on_own_tables() -> ! {
     if boot::arg(cmdline, "hostile").is_some() {
         iommu::hostile::run();
     }
+    // `boots=1` is for scripts/boots-test.py, which wants many short boots.
     #[cfg(feature = "ktest")]
-    ktest::run_all();
+    if boot::arg(cmdline, "boots").is_none() {
+        ktest::run_all();
+    }
 
     crate::println!("{BOOT_OK}");
     if let Some(seconds) = boot::arg(cmdline, "drift") {
@@ -219,6 +236,23 @@ fn idle() -> ! {
             continue;
         }
         arch::cpu::enable_and_halt();
+    }
+}
+
+/// The `kernel ready` event of design/benchmarks.md: everything boot sets up
+/// is set up, and the first task could start.
+fn report_ready(t: &time::Time) {
+    let ticks = arch::cpu::rdtsc().saturating_sub(ENTERED.load(Ordering::Relaxed));
+    match t.tsc_estimate() {
+        Some(tsc) => {
+            let us = u128::from(ticks) * 1_000_000 / u128::from(tsc.freq.hz_rounded().max(1));
+            crate::println!(
+                "kernel ready: {}.{:03} ms after entry",
+                us / 1000,
+                us % 1000
+            );
+        }
+        None => crate::println!("kernel ready: the timestamp counter's rate is unknown"),
     }
 }
 

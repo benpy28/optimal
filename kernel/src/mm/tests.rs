@@ -275,7 +275,12 @@ ktest!(boot_info_was_captured, {
     assert!(!info.memory_map().is_empty());
     assert!(info.hhdm >= 0xffff_8000_0000_0000);
     assert_eq!(info.kernel_phys % PAGE_SIZE, 0);
-    assert!(info.kernel_virt >= 0xffff_ffff_8000_0000);
+    let (start, end) = crate::mm::image::REGION;
+    assert!((start..end).contains(&info.kernel_virt));
+    let old = crate::mm::image::LOADED_AT.load(core::sync::atomic::Ordering::Relaxed);
+    assert!(old >= 0xffff_ffff_8000_0000);
+    // Limine's mapping of the image is gone.
+    assert!(crate::mm::paging::translate(old).is_none());
     // The kernel image is in the map as kernel memory, never as usable.
     assert!(
         info.memory_map()

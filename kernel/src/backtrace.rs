@@ -5,12 +5,6 @@ use crate::println;
 
 const MAX_FRAMES: usize = 32;
 
-/// The kernel image lives in the top 2 GiB; anything else isn't one of our
-/// frames, so the walk stops instead of reading wild memory.
-fn plausible(addr: u64) -> bool {
-    addr >= 0xffff_ffff_8000_0000 && addr.is_multiple_of(8)
-}
-
 fn plausible_stack(addr: u64) -> bool {
     // Higher-half addresses only (kernel stacks live in the HHDM or the image).
     addr >= 0xffff_8000_0000_0000 && addr.is_multiple_of(8)
@@ -18,7 +12,12 @@ fn plausible_stack(addr: u64) -> bool {
 
 pub fn print_from(rip: u64, mut rbp: u64) {
     println!("backtrace:");
-    println!("  #0  {rip:#018x}");
+    if crate::mm::image::is_code(rip) {
+        let offset = rip - crate::mm::image::start();
+        println!("  #0  {rip:#018x}  image + {offset:#x}");
+    } else {
+        println!("  #0  {rip:#018x}");
+    }
     for i in 1..MAX_FRAMES {
         if !plausible_stack(rbp) {
             break;
@@ -26,10 +25,11 @@ pub fn print_from(rip: u64, mut rbp: u64) {
         // SAFETY: rbp points at a saved [previous rbp, return address] pair
         // pushed by a function prologue; the address was range-checked above.
         let [next, ret] = unsafe { (rbp as *const [u64; 2]).read_volatile() };
-        if ret == 0 || !plausible(ret) {
+        if ret == 0 || !crate::mm::image::is_code(ret) {
             break;
         }
-        println!("  #{i:<2} {ret:#018x}");
+        let offset = ret - crate::mm::image::start();
+        println!("  #{i:<2} {ret:#018x}  image + {offset:#x}");
         if next <= rbp {
             break; // stacks grow down, so callers' frames are at higher addresses
         }

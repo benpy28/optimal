@@ -122,6 +122,7 @@ dependencies = [
  "optimal-iommu",
  "optimal-mm",
  "optimal-pci",
+ "optimal-random",
  "optimal-sync",
  "optimal-time",
  "optimal-ucode",
@@ -137,6 +138,10 @@ version = "0.0.1"
 dependencies = [
  "optimal-acpi",
 ]
+
+[[package]]
+name = "optimal-random"
+version = "0.0.1"
 
 [[package]]
 name = "optimal-sync"

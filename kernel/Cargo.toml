@@ -7,6 +7,8 @@ publish = false
 [dependencies]
 # Frame allocator, zones and page-table logic, tested on the host.
 optimal-mm = { path = "../crates/mm" }
+# Random numbers for early boot and the choice of the kernel's address, tested on the host.
+optimal-random = { path = "../crates/random" }
 # The text screen: font, pixel formats, scrolling log and crash report, tested on the host.
 optimal-console = { path = "../crates/console" }
 # CPU microcode: walking the vendors' files, choosing and checking an update, tested on the host.

@@ -21,9 +21,8 @@
 //!             while the ACPI reader copies a table out (1c)
 //!   481       device registers (MMIO), uncached, from a random 1 GiB-aligned
 //!             spot in the slot, one page after another, never unmapped (1c2)
-//!   482..510  reserved for other kernel mappings
-//!   510       never mapped
-//!   511       kernel image (Limine places it at random in the top 2 GiB)
+//!   482       kernel image, at a random 2 MiB step (`super::image`)
+//!   483..512  never mapped
 
 #![allow(
     clippy::expect_used,
@@ -39,6 +38,8 @@ use optimal_mm::paging::{AddressSpace, Cache, Flags, PageSize, TableMemory, for_
 use crate::arch::{Mmio, cpu};
 use crate::bootinfo::BootInfo;
 use crate::mm::frames;
+use crate::mm::image::symbol_address;
+use crate::random;
 use crate::sync::{IrqSpinLock, Once};
 
 const GIB: u64 = 1 << 30;
@@ -49,21 +50,11 @@ pub const STACK_REGION: (u64, u64) = (KERNEL_HALF + 192 * SLOT, KERNEL_HALF + 22
 pub const WINDOW_REGION: (u64, u64) = (KERNEL_HALF + 224 * SLOT, KERNEL_HALF + 225 * SLOT);
 pub const MMIO_REGION: (u64, u64) = (KERNEL_HALF + 225 * SLOT, KERNEL_HALF + 226 * SLOT);
 
-/// An address in PML4 slot 510, which is never mapped: a hole between
-/// everything else and the kernel image. Crash tests use it.
+/// An address in PML4 slot 510, which is never mapped. Crash tests use it.
 pub const NEVER_MAPPED: u64 = 0xffff_ff00_dead_0000;
 
 /// Boot stack: 64 KiB, with one unmapped guard page below it.
 pub const BOOT_STACK_PAGES: u64 = 16;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Entropy {
-    /// RDRAND: hardware randomness.
-    Rdrand,
-    /// No RDRAND: timestamp-counter jitter only, which an attacker who can
-    /// measure boot timing may be able to guess. Reported as weak.
-    TimestampOnly,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
@@ -82,7 +73,6 @@ pub struct Layout {
         expect(dead_code, reason = "only test builds print it")
     )]
     pub kernel_virt: u64,
-    pub entropy: Entropy,
     pub huge_1g: bool,
     pub nx: bool,
     /// Physical address of the top-level table (CR3).
@@ -135,64 +125,6 @@ impl TableMemory for KernelTables {
     }
 }
 
-/// A source of random numbers for address-space layout.
-struct Random {
-    entropy: Entropy,
-    state: u64,
-}
-
-impl Random {
-    fn new() -> Random {
-        if cpu::rdrand().is_some() {
-            Random {
-                entropy: Entropy::Rdrand,
-                state: 0,
-            }
-        } else {
-            // Mix many timestamp reads: their low bits jitter with cache
-            // and bus timing. Weak, and reported as weak.
-            let mut s = 0u64;
-            for _ in 0..64 {
-                s = mix(s ^ cpu::rdtsc());
-            }
-            Random {
-                entropy: Entropy::TimestampOnly,
-                state: s,
-            }
-        }
-    }
-
-    fn next(&mut self) -> u64 {
-        match self.entropy {
-            Entropy::Rdrand => cpu::rdrand().expect("RDRAND stopped working during boot"),
-            Entropy::TimestampOnly => {
-                self.state = mix(self.state ^ cpu::rdtsc());
-                self.state
-            }
-        }
-    }
-
-    /// Uniform-enough value in 0..n (n is tiny next to 2^64, so the modulo
-    /// bias is below 2^-40).
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
-
-/// A random number for secrets (heap header magic and the like): RDRAND
-/// when the CPU has it, else timestamp jitter (weak, as reported at boot).
-pub fn random_u64() -> u64 {
-    Random::new().next()
-}
-
-/// SplitMix64 finaliser.
-fn mix(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
 unsafe extern "C" {
     // Linker-defined section boundaries: only their addresses matter.
     static __kernel_start: u8;
@@ -202,20 +134,6 @@ unsafe extern "C" {
     static __relro_end: u8;
     static __data_start: u8;
     static __kernel_end: u8;
-}
-
-/// Address of a linker symbol, read with `lea` so the compiler can't
-/// assume two different symbols have different addresses (they can be
-/// equal: a section's end is the next one's start).
-macro_rules! symbol_address {
-    ($sym:ident) => {{
-        let a: u64;
-        // SAFETY: only computes the symbol's address; reads nothing.
-        unsafe {
-            core::arch::asm!("lea {}, [rip + {}]", out(reg) a, sym $sym, options(nomem, nostack, preserves_flags))
-        };
-        a
-    }};
 }
 
 /// The kernel image's sections: (start, end, flags, name), page aligned.
@@ -296,7 +214,6 @@ pub fn for_each_direct_span(info: &BootInfo, mut f: impl FnMut(u64, u64)) {
 pub unsafe fn build_and_switch(info: &BootInfo, next: extern "C" fn() -> !) -> ! {
     let f = cpu::features();
     let nx = cpu::nx_enabled();
-    let mut rng = Random::new();
     let mut mem = KernelTables;
     let space = if nx {
         AddressSpace::new(&mut mem)
@@ -337,7 +254,7 @@ pub unsafe fn build_and_switch(info: &BootInfo, next: extern "C" fn() -> !) -> !
         span < DIRECT_REGION.1 - DIRECT_REGION.0,
         "more physical address space than the direct map region"
     );
-    let direct = DIRECT_REGION.0 + rng.below(slots) * GIB;
+    let direct = DIRECT_REGION.0 + random::below(slots) * GIB;
     let dm = Flags {
         global: true,
         ..Flags::READ_WRITE
@@ -381,7 +298,7 @@ pub unsafe fn build_and_switch(info: &BootInfo, next: extern "C" fn() -> !) -> !
 
     // Boot stack with a guard page, at a random 1 GiB-aligned spot.
     let stack_slots = (STACK_REGION.1 - STACK_REGION.0) / GIB;
-    let guard = STACK_REGION.0 + rng.below(stack_slots) * GIB;
+    let guard = STACK_REGION.0 + random::below(stack_slots) * GIB;
     let stack_phys = frames::alloc(BOOT_STACK_PAGES.trailing_zeros() as usize)
         .expect("out of memory for the boot stack");
     for i in 0..BOOT_STACK_PAGES {
@@ -403,7 +320,6 @@ pub unsafe fn build_and_switch(info: &BootInfo, next: extern "C" fn() -> !) -> !
         boot_stack_guard: guard,
         boot_stack_top: stack_top,
         kernel_virt: info.kernel_virt,
-        entropy: rng.entropy,
         huge_1g: f.huge_1g,
         nx,
         root: space.root,
@@ -532,7 +448,7 @@ pub fn map_mmio(info: &BootInfo, phys: u64, pages: u64) -> Result<Mmio, MmioErro
     if *next == 0 {
         // Leave room for at least 1 GiB of mappings after the start.
         let slots = (MMIO_REGION.1 - MMIO_REGION.0) / GIB - 1;
-        *next = MMIO_REGION.0 + (random_u64() % slots) * GIB;
+        *next = MMIO_REGION.0 + random::below(slots) * GIB;
     }
     let big = PageSize::Size2M.bytes();
     let virt = if phys.next_multiple_of(big) + big <= end {

@@ -286,7 +286,7 @@ pub fn window_page() -> u64 {
         return *v;
     }
     let pages = (paging::WINDOW_REGION.1 - paging::WINDOW_REGION.0) / PAGE;
-    *PAGE_VA.set(paging::WINDOW_REGION.0 + (paging::random_u64() % pages) * PAGE)
+    *PAGE_VA.set(paging::WINDOW_REGION.0 + crate::random::below(pages) * PAGE)
 }
 
 fn sig_str(sig: &[u8; 4]) -> &str {
