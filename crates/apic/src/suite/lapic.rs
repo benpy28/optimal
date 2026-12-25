@@ -316,3 +316,15 @@ proptest! {
         prop_assert!(w.contains(&(TIMER_INITIAL, 0)));
     }
 }
+
+/// To one CPU (SDM Figure 11-12): the vector in bits 7:0, the delivery mode in
+/// 10:8 (NMI 4, INIT 5, start-up 6), assert in bit 14, edge, no shorthand.
+#[test]
+fn ipis_to_one_cpu() {
+    assert_eq!(Ipi::fixed(5, 0xFD).xapic(), Some((0x0500_0000, 0x40FD)));
+    assert_eq!(Ipi::nmi(5).xapic(), Some((0x0500_0000, 0x4400)));
+    assert_eq!(Ipi::init(5).xapic(), Some((0x0500_0000, 0x4500)));
+    assert_eq!(Ipi::start_up(5, 0x9A).xapic(), Some((0x0500_0000, 0x469A)));
+    assert_eq!(Ipi::init(0x1_0002).x2apic(), 0x0001_0002_0000_4500);
+    assert_eq!(Ipi::start_up(0x1_0002, 8).x2apic(), 0x0001_0002_0000_4608);
+}

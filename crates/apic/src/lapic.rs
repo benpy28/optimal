@@ -291,6 +291,39 @@ impl Ipi {
         }
     }
 
+    /// To the CPU with APIC ID `destination`: an interrupt on `vector`.
+    pub const fn fixed(destination: u32, vector: u8) -> Ipi {
+        Ipi {
+            shorthand: Shorthand::None,
+            destination,
+            ..Ipi::to_self(vector)
+        }
+    }
+
+    /// An NMI, which nothing on that CPU can hold off.
+    pub const fn nmi(destination: u32) -> Ipi {
+        Ipi {
+            delivery: IpiDelivery::Nmi,
+            ..Ipi::fixed(destination, 0)
+        }
+    }
+
+    /// INIT: that CPU stops what it does and waits for a start-up IPI.
+    pub const fn init(destination: u32) -> Ipi {
+        Ipi {
+            delivery: IpiDelivery::Init,
+            ..Ipi::fixed(destination, 0)
+        }
+    }
+
+    /// The start-up IPI: that CPU starts in real mode at `vector << 12`.
+    pub const fn start_up(destination: u32, vector: u8) -> Ipi {
+        Ipi {
+            delivery: IpiDelivery::StartUp,
+            ..Ipi::fixed(destination, vector)
+        }
+    }
+
     fn low(self) -> u32 {
         let mode = match self.delivery {
             IpiDelivery::Fixed => 0,
