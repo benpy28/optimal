@@ -10,4 +10,7 @@ ed25519-dalek.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(sha2_backend, values("soft"))', 'cfg(curve25519_dalek_backend, values("serial"))'] }

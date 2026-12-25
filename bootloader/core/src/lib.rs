@@ -4,6 +4,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+// The loader runs before anything has turned SSE and AVX on. Both cryptography
+// crates would look for them on the CPU at run time and use them, unless told
+// not to when they are built, which .cargo/config.toml does.
+#[cfg(all(
+    any(target_os = "uefi", target_os = "none"),
+    not(all(sha2_backend = "soft", curve25519_dalek_backend = "serial"))
+))]
+compile_error!("build with sha2_backend=\"soft\" and curve25519_dalek_backend=\"serial\"");
+
 pub mod acpi;
 pub mod bootstate;
 pub mod config;

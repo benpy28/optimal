@@ -13,7 +13,7 @@ set -euo pipefail
 out="$1"
 cd "$(dirname "$0")/.."
 if [ "${OB_PIE:-0}" = 1 ]; then
-    export CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="--cfg curve25519_dalek_backend=\"serial\" -C relocation-model=pie"
+    export CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS="--cfg curve25519_dalek_backend=\"serial\" --cfg sha2_backend=\"soft\" -C relocation-model=pie"
 fi
 log=$(mktemp)
 if ! cargo build --release -p optimal-boot-conformance --target x86_64-unknown-none --target-dir target/conformance-${OB_PIE:-0} >"$log" 2>&1; then

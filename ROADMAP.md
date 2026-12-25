@@ -125,7 +125,7 @@ The kernel boots, handles its exceptions, manages memory, keeps time, blocks dev
 - **Proofs:** Kani runs on `crates/mm` only, so target 10 and most of target 3a are open; Miri runs on `crates/sync` only; target 3c has no compile-fail tests; there is no axiom ledger.
 - **AML:** no interpreter, so no PCI config filter and no hostile DSDT test. Nothing in Phase 2 needs it.
 - **The core's rules:** the kernel isn't split into the `core-*` crates; 25 of its modules are still excused from the panic lints; the crates in `crates/` other than `core-sync`, and Optimal Boot, don't have the tier-0 lints; nobody but the author has reviewed a module in the unsafe inventory; `cargo-vet` isn't set up; `design/crates.toml` doesn't exist.
-- **Optimal Boot's size:** 32,924 tier-0 lines against a cap of 3,000, of which 27,624 are the cryptography crates `core-crypto` replaces before Phase 4b, and 2,818 shim lines against 1,500.
+- **Optimal Boot's size:** 36,922 tier-0 lines against a cap of 3,000, of which 31,622 are the cryptography crates `core-crypto` replaces before Phase 4b, and 2,818 shim lines against 1,500.
 - **Pins:** the firmware images and QEMU that CI tests with come from Ubuntu's packages, unpinned.
 - **Not run, for want of a machine:** the 1 ppm drift gate (it needs the dedicated KVM host), booting on a real PC, and the outside audit.
 
