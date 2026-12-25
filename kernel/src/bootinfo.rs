@@ -7,6 +7,12 @@
 //! map, the command line and the framebuffer description into statics, and
 //! afterwards only these copies are used.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use optimal_console::screen::{Channel, Mode, Refused, Screen};
 
 use crate::boot;

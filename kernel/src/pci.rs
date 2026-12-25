@@ -13,6 +13,11 @@
 //! register, by [`acs::init`], and a port's slot status, by
 //! [`Pci::clear_slot_changes`].
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -148,12 +153,10 @@ impl Pci {
                     return;
                 };
                 let _g = LEGACY.lock();
-                // SAFETY: as in `legacy_read`; the upper half of the data
-                // port is the slot status register, as above.
-                unsafe {
-                    port::outl(CONFIG_ADDRESS, a);
-                    port::outw(CONFIG_DATA + 2, slot::CHANGED);
-                }
+                select(a);
+                // SAFETY: the upper half of the data port is the slot status
+                // register, as above.
+                unsafe { port::outw(CONFIG_DATA + 2, slot::CHANGED) };
             }
             _ => {}
         }
@@ -202,17 +205,22 @@ static LEGACY: IrqSpinLock<()> = IrqSpinLock::new(());
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
 
+/// Make the data port show a register; [`LEGACY`] is held. Nothing else is at
+/// this port on a machine without mechanism #1.
+fn select(address: u32) {
+    // SAFETY: only selects a register.
+    unsafe { port::outl(CONFIG_ADDRESS, address) }
+}
+
 fn legacy_read(bdf: Bdf, offset: u16) -> u32 {
     let Ok(a) = addr::legacy_address(bdf, offset) else {
         return u32::MAX;
     };
     let _g = LEGACY.lock();
-    // SAFETY: mechanism #1 is present (checked before it is used): 0xCF8
-    // selects a register and 0xCFC reads it, with no side effects.
-    unsafe {
-        port::outl(CONFIG_ADDRESS, a);
-        port::inl(CONFIG_DATA)
-    }
+    select(a);
+    // SAFETY: mechanism #1 is present (checked before it is used): this reads
+    // the selected register, with no side effects.
+    unsafe { port::inl(CONFIG_DATA) }
 }
 
 fn legacy_write_command(bdf: Bdf, value: u32) {
@@ -220,15 +228,13 @@ fn legacy_write_command(bdf: Bdf, value: u32) {
         return;
     };
     let _g = LEGACY.lock();
+    select(a);
     // SAFETY: mechanism #1 is present, as in `legacy_read`. The command
     // register turns a function's I/O and memory decoding, its DMA and its
     // error reporting on and off: it can stop a device, or let one do DMA
     // where firmware last told it to, which is what this kernel starts
     // with; it moves nothing in the memory map.
-    unsafe {
-        port::outl(CONFIG_ADDRESS, a);
-        port::outl(CONFIG_DATA, value);
-    }
+    unsafe { port::outl(CONFIG_DATA, value) };
 }
 
 /// Is configuration mechanism #1 there? The address register keeps what is
@@ -236,16 +242,14 @@ fn legacy_write_command(bdf: Bdf, value: u32) {
 /// The old value is put back.
 fn legacy_present() -> bool {
     let _g = LEGACY.lock();
-    // SAFETY: 0xCF8 is the PCI configuration address register on every PC
-    // that has one, and nothing else is at 0xCF8 on one that does not;
-    // writing it only selects a register.
-    unsafe {
-        let old = port::inl(CONFIG_ADDRESS);
-        port::outl(CONFIG_ADDRESS, 0x8000_0000);
-        let kept = port::inl(CONFIG_ADDRESS) == 0x8000_0000;
-        port::outl(CONFIG_ADDRESS, old);
-        kept
-    }
+    // SAFETY: reading the address register, or a port nothing is at, has no
+    // side effects.
+    let selected = || unsafe { port::inl(CONFIG_ADDRESS) };
+    let old = selected();
+    select(0x8000_0000);
+    let kept = selected() == 0x8000_0000;
+    select(old);
+    kept
 }
 
 struct EcamSpace<'a>(&'a [Window]);

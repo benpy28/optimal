@@ -16,9 +16,8 @@ pub use mmio::{Mmio, read_bytes};
 /// Call once per CPU, first thing, with interrupts disabled.
 pub unsafe fn init_cpu() -> cpu::Hardening {
     // SAFETY: forwarded from the caller's contract.
-    unsafe {
-        gdt::init();
-        idt::init();
-    }
+    unsafe { gdt::init() };
+    // SAFETY: as above.
+    unsafe { idt::init() };
     cpu::enable_hardening()
 }

@@ -4,12 +4,17 @@
 //! which order, is decided by the host-tested optimal-apic crate; see
 //! `crate::irq` for the setup itself.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use optimal_apic::lapic::{self, ICR_PENDING, Ipi};
 use optimal_apic::{ioapic, pic};
 
 use super::Mmio;
 use super::cpu;
-use super::port::{inb, outb};
+use super::port::{Port, outb};
 
 /// The boot CPU's local APIC, in the mode the kernel put it in.
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +145,17 @@ impl IoApicRegs {
     }
 }
 
+// SAFETY (all four): an 8259's ports. It has no access to memory, and which
+// interrupts it lets through is no matter of memory safety: every vector has
+// a handler.
+const MASTER_CMD: Port = unsafe { Port::new(pic::MASTER_CMD) };
+// SAFETY: as above.
+const MASTER_DATA: Port = unsafe { Port::new(pic::MASTER_DATA) };
+// SAFETY: as above.
+const SLAVE_CMD: Port = unsafe { Port::new(pic::SLAVE_CMD) };
+// SAFETY: as above.
+const SLAVE_DATA: Port = unsafe { Port::new(pic::SLAVE_DATA) };
+
 /// Give a slow 8259 time between commands: a write to the POST port 0x80,
 /// which nothing decodes, takes about a microsecond on the ISA bus.
 fn io_wait() {
@@ -150,22 +166,18 @@ fn io_wait() {
 /// Is there an 8259 at the standard ports? Masks everything on both chips
 /// as a side effect (with the master's cascade line open while probing).
 pub fn pic_probe() -> bool {
-    // SAFETY: the 8259 mask registers; masking is always safe, and with no
-    // PIC the writes go nowhere.
-    unsafe {
-        outb(pic::SLAVE_DATA, pic::ALL_MASKED);
-        outb(pic::MASTER_DATA, pic::PROBE);
-        io_wait();
-        let back = inb(pic::MASTER_DATA);
-        outb(pic::MASTER_DATA, pic::ALL_MASKED);
-        back == pic::PROBE
-    }
+    // With no PIC the writes go nowhere.
+    SLAVE_DATA.out8(pic::ALL_MASKED);
+    MASTER_DATA.out8(pic::PROBE);
+    io_wait();
+    let back = MASTER_DATA.in8();
+    MASTER_DATA.out8(pic::ALL_MASKED);
+    back == pic::PROBE
 }
 
 /// The two mask registers, (master, slave).
 pub fn pic_masks() -> (u8, u8) {
-    // SAFETY: reading the mask registers has no side effects.
-    unsafe { (inb(pic::MASTER_DATA), inb(pic::SLAVE_DATA)) }
+    (MASTER_DATA.in8(), SLAVE_DATA.in8())
 }
 
 /// Run a port write sequence from optimal_apic::pic.
@@ -180,22 +192,18 @@ pub fn pic_write(seq: &[(u16, u8)]) {
 
 /// The in-service registers, (master, slave).
 pub fn pic_in_service() -> (u8, u8) {
-    // SAFETY: OCW3 selects the ISR for the next command-port read; it
-    // changes nothing else.
-    unsafe {
-        outb(pic::MASTER_CMD, pic::OCW3_READ_ISR);
-        outb(pic::SLAVE_CMD, pic::OCW3_READ_ISR);
-        (inb(pic::MASTER_CMD), inb(pic::SLAVE_CMD))
-    }
+    // OCW3 selects the ISR for the next command-port read; it changes
+    // nothing else.
+    MASTER_CMD.out8(pic::OCW3_READ_ISR);
+    SLAVE_CMD.out8(pic::OCW3_READ_ISR);
+    (MASTER_CMD.in8(), SLAVE_CMD.in8())
 }
 
 /// Non-specific EOI to the slave (if asked) and the master.
 pub fn pic_eoi(slave: bool) {
-    // SAFETY: OCW2 EOI retires the highest in-service line.
-    unsafe {
-        if slave {
-            outb(pic::SLAVE_CMD, pic::EOI);
-        }
-        outb(pic::MASTER_CMD, pic::EOI);
+    // OCW2 EOI retires the highest in-service line.
+    if slave {
+        SLAVE_CMD.out8(pic::EOI);
     }
+    MASTER_CMD.out8(pic::EOI);
 }

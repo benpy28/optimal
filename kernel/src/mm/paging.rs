@@ -25,6 +25,12 @@
 //!   510       never mapped
 //!   511       kernel image (Limine places it at random in the top 2 GiB)
 
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use optimal_mm::PAGE_SIZE;
@@ -91,39 +97,32 @@ pub fn layout() -> &'static Layout {
     LAYOUT.get().expect("kernel page tables not built yet")
 }
 
+/// The address of one entry of the table at `table`, through the direct map.
+fn entry(table: u64, index: usize) -> u64 {
+    assert!(index < 512);
+    frames::phys_to_virt(table) + 8 * index as u64
+}
+
 /// Page-table memory, reached through whatever direct map is current.
 pub struct KernelTables;
 
 impl TableMemory for KernelTables {
     fn read(&self, table: u64, index: usize) -> u64 {
-        assert!(index < 512);
         // SAFETY: `table` is a page-table frame this kernel allocated, and
         // the direct map covers all RAM.
-        unsafe {
-            (frames::phys_to_virt(table) as *const u64)
-                .add(index)
-                .read_volatile()
-        }
+        unsafe { (entry(table, index) as *const u64).read_volatile() }
     }
 
     fn write(&mut self, table: u64, index: usize, value: u64) {
-        assert!(index < 512);
         // SAFETY: as in read; the frame belongs to the page tables.
-        unsafe {
-            (frames::phys_to_virt(table) as *mut u64)
-                .add(index)
-                .write_volatile(value)
-        }
+        unsafe { (entry(table, index) as *mut u64).write_volatile(value) }
     }
 
     fn swap(&mut self, table: u64, index: usize, value: u64) -> u64 {
-        assert!(index < 512);
         // SAFETY: as in read; an entry is 8 bytes and aligned, and the CPU's
         // own updates of it are atomic too.
-        unsafe {
-            AtomicU64::from_ptr((frames::phys_to_virt(table) as *mut u64).add(index))
-                .swap(value, Ordering::AcqRel)
-        }
+        let entry = unsafe { AtomicU64::from_ptr(entry(table, index) as *mut u64) };
+        entry.swap(value, Ordering::AcqRel)
     }
 
     fn alloc_table(&mut self) -> Option<u64> {

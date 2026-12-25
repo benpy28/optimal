@@ -8,6 +8,11 @@
 //! root complex may still refuse requests between devices, and Source
 //! Validation stops a device from using another's ID.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 

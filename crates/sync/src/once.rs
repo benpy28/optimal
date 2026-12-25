@@ -34,6 +34,7 @@ impl<T> Once<T> {
     }
 
     /// Store the value. Panics if it was already set (or is being set).
+    #[allow(clippy::unwrap_used, reason = "just set")]
     pub fn set(&self, value: T) -> &T {
         assert!(
             self.state
@@ -57,6 +58,6 @@ impl<T> Once<T> {
         }
         // SAFETY: DONE means the value was written, and it is never written
         // again.
-        Some(self.value.with(|p| unsafe { (*p).assume_init_ref() }))
+        Some(self.value.with(|p| unsafe { &*p.cast::<T>() }))
     }
 }

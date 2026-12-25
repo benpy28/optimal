@@ -23,6 +23,12 @@
 //! must leave in place, the FACS (it holds the firmware waking vector), is
 //! never reclaimed, even if firmware wrongly puts it in reclaimable memory.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;

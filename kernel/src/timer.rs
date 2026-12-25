@@ -43,6 +43,11 @@
 //! Periodic mode exists for the tests and for measurement; nothing in the
 //! kernel needs a periodic tick.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

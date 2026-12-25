@@ -21,6 +21,11 @@
 //! prints, because it runs in interrupt context; the ktests print the
 //! result.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 

@@ -23,6 +23,12 @@
 //! Each is named in the boot log, and so is every device that a kept
 //! bridge leaves with a way to memory.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 

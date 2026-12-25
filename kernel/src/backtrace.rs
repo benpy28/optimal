@@ -25,10 +25,7 @@ pub fn print_from(rip: u64, mut rbp: u64) {
         }
         // SAFETY: rbp points at a saved [previous rbp, return address] pair
         // pushed by a function prologue; the address was range-checked above.
-        let (next, ret) = unsafe {
-            let p = rbp as *const u64;
-            (p.read_volatile(), p.add(1).read_volatile())
-        };
+        let [next, ret] = unsafe { (rbp as *const [u64; 2]).read_volatile() };
         if ret == 0 || !plausible(ret) {
             break;
         }

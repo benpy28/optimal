@@ -7,6 +7,19 @@
 
 #![no_std]
 #![no_main]
+// A test that fails is meant to panic, and a test's own accesses are one
+// story each.
+#![cfg_attr(
+    feature = "ktest",
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "test build"
+    )
+)]
 
 extern crate alloc;
 
@@ -59,9 +72,10 @@ extern "C" fn kmain() -> ! {
         on(hardening.umip)
     );
 
-    if !boot::BASE_REVISION.is_supported() {
-        panic!("bootloader does not support the Limine base revision we need");
-    }
+    assert!(
+        boot::BASE_REVISION.is_supported(),
+        "bootloader does not support the Limine base revision we need"
+    );
     if let Some(info) = boot::BOOTLOADER_INFO.get() {
         crate::println!("bootloader: {} {}", info.name(), info.version());
     }

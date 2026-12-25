@@ -15,6 +15,11 @@
 //! too, not used yet, and so has any unit whose message can't name the boot
 //! CPU: those are looked at once a second.
 
+#![allow(
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

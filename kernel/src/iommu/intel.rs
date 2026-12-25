@@ -11,6 +11,11 @@
 //! (that can't change while it is on), and then told to forget everything.
 //! Interrupt remapping it left on gets the kernel's table the same way.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
@@ -177,16 +182,15 @@ impl Queue {
             .map_err(|e| format!("queue head {:#x}", e.0))?
             .ok_or("queue full")?;
         let at = phys_to_virt(self.phys + slot) as *mut u64;
-        for (n, w) in words.into_iter().enumerate() {
-            // SAFETY: `slot` is a whole descriptor inside the queue's page,
-            // which the unit does not read until the tail passes it.
-            unsafe { at.add(n).write_volatile(w) };
-        }
+        // SAFETY: `slot` is a whole descriptor inside the queue's page, which
+        // the unit does not read until the tail passes it.
+        unsafe { at.cast::<[u64; 2]>().write_volatile(words) };
         if self.width == Width::Wide {
-            for n in 2..4 {
-                // SAFETY: as above; a wide descriptor has 4 words.
-                unsafe { at.add(n).write_volatile(0) };
-            }
+            // SAFETY: as above; a wide descriptor has 4 words.
+            unsafe {
+                at.cast::<[u64; 4]>()
+                    .write_volatile([words[0], words[1], 0, 0])
+            };
         }
         flush(at as u64);
         regs.write64(vtd::QUEUE_TAIL, self.ring.tail());

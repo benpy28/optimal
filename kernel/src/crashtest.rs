@@ -2,6 +2,14 @@
 //! line. CI boots each one and checks the crash report names the right fault,
 //! which proves every exception path works before real code depends on it.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use core::arch::asm;
 
 use crate::println;
@@ -33,9 +41,13 @@ pub fn run_early(name: &str) {
     }
 }
 
+#[allow(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "one reason covers every arm: they crash"
+)]
 pub fn run(name: &str) {
     println!("OPTIMAL: crashtest {name}");
-    // SAFETY (all arms): each one deliberately executes a faulting
+    // SAFETY: (all arms) each one deliberately executes a faulting
     // instruction; the exception handler reports it and halts, so control
     // never returns into an invalid state.
     unsafe {

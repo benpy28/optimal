@@ -19,6 +19,12 @@
 //! Anything wrong is reported as a warning and worked around, never
 //! guessed: see optimal_apic::plan for the routing rules.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -294,13 +294,13 @@ pub fn nx_enabled() -> bool {
 /// everything it uses next, at the same virtual addresses.
 pub unsafe fn load_page_tables(root: u64) {
     let cr4 = read_cr4();
-    // SAFETY: forwarded from the caller; toggling PGE flushes global entries.
-    unsafe {
-        asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
-        write_cr4(cr4 & !CR4_PGE);
-        let pge = if features().pge { CR4_PGE } else { 0 };
-        write_cr4((cr4 & !CR4_PGE) | pge);
-    }
+    // SAFETY: forwarded from the caller.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+    // SAFETY: only PGE changes; clearing it flushes global entries too.
+    unsafe { write_cr4(cr4 & !CR4_PGE) };
+    let pge = if features().pge { CR4_PGE } else { 0 };
+    // SAFETY: as above, and the CPU has it if it is set.
+    unsafe { write_cr4((cr4 & !CR4_PGE) | pge) };
 }
 
 /// Flush the TLB entry for one page on this CPU.

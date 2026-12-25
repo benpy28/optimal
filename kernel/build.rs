@@ -1,5 +1,12 @@
 //! Build script: points the linker at linker.ld and generates the 256
 //! interrupt entry stubs, so no stub is written (or mistyped) by hand.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "runs at build time: a panic is a failed build"
+)]
 
 use std::fmt::Write as _;
 

@@ -9,6 +9,12 @@
 //! with every interrupt blocked but for those the kernel gave out
 //! ([`remap`], 1c4b3).
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

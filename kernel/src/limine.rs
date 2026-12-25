@@ -9,6 +9,7 @@
 //! kernel has switched to its own tables.
 
 use core::ffi::{CStr, c_char};
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU64};
 
 const MAGIC: [u64; 2] = [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b];
@@ -97,10 +98,17 @@ fn text(s: Ptr<c_char>) -> &'static CStr {
 /// `count` pointers to `T`s, as the protocol gives lists.
 fn list<T: 'static>(count: u64, first: Ptr<Ptr<T>>) -> impl ExactSizeIterator<Item = &'static T> {
     let count = if first.is_null() { 0 } else { count as usize };
+    let first = if count == 0 {
+        NonNull::dangling()
+    } else {
+        // SAFETY: not null, as just checked.
+        unsafe { NonNull::new_unchecked(first.cast_mut().cast::<&'static T>()) }
+    };
     // SAFETY: the protocol says `first` points to `count` pointers, each to
-    // a `T`, which live as long as the answers. (0 of them: any aligned
-    // address that isn't null will do.)
-    (0..count).map(move |i| unsafe { &**first.add(i) })
+    // a `T`, and all of it lives as long as the answers.
+    unsafe { core::slice::from_raw_parts(first.as_ptr(), count) }
+        .iter()
+        .copied()
 }
 
 #[repr(C)]

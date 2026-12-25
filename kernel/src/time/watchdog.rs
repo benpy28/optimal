@@ -30,6 +30,11 @@
 //! Nothing here allocates or prints in interrupt context; [`report`]
 //! prints from the idle loop and the tests.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, Ordering};
 

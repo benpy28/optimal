@@ -12,6 +12,11 @@
 //! The other CPUs are not running yet. They get theirs as they start
 //! (Phase 2), from the same module, which stays in memory for them.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

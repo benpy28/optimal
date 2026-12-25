@@ -96,27 +96,24 @@ impl Mapped {
 impl Frame for Mapped {
     fn write(&mut self, offset: usize, bytes: &[u8]) {
         assert!(offset <= self.len && bytes.len() <= self.len - offset);
-        let mut to = (self.address + offset as u64) as *mut u8;
+        let to = self.address + offset as u64;
         let (words, rest) = bytes.as_chunks::<8>();
-        // SAFETY: the bytes are inside the framebuffer (checked above), all
-        // of which is mapped writable at `address`; nothing in Rust refers
-        // to it. The volatile writes are to aligned addresses.
-        unsafe {
-            if to.cast::<u64>().is_aligned() {
-                for word in words {
-                    to.cast::<u64>().write_volatile(u64::from_ne_bytes(*word));
-                    to = to.add(8);
-                }
-            } else {
-                for byte in words.as_flattened() {
-                    to.write_volatile(*byte);
-                    to = to.add(1);
-                }
+        if to.is_multiple_of(8) {
+            for (at, word) in (to..).step_by(8).zip(words) {
+                // SAFETY: the bytes are inside the framebuffer (checked
+                // above), all of which is mapped writable at `address`;
+                // nothing in Rust refers to it. The address is aligned.
+                unsafe { (at as *mut u64).write_volatile(u64::from_ne_bytes(*word)) };
             }
-            for byte in rest {
-                to.write_volatile(*byte);
-                to = to.add(1);
+        } else {
+            for (at, byte) in (to..).zip(words.as_flattened()) {
+                // SAFETY: as above.
+                unsafe { (at as *mut u8).write_volatile(*byte) };
             }
+        }
+        for (at, byte) in (to + words.as_flattened().len() as u64..).zip(rest) {
+            // SAFETY: as above.
+            unsafe { (at as *mut u8).write_volatile(*byte) };
         }
     }
 }

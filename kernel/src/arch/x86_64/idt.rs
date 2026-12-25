@@ -163,25 +163,27 @@ pub const VEC_MACHINE_CHECK: u64 = 18;
 /// Must be called after `gdt::init` (the gates use its selectors and IST
 /// slots), with interrupts disabled.
 pub unsafe fn init() {
+    let idt = &raw mut IDT;
     // SAFETY: early boot, single CPU, interrupts off: nothing else touches IDT.
-    unsafe {
-        let idt = &raw mut IDT;
-        for vector in 0..256usize {
-            let stub = stub_address(vector as u8);
-            let ist = match vector as u64 {
-                VEC_DOUBLE_FAULT => gdt::IST_DOUBLE_FAULT,
-                VEC_NMI => gdt::IST_NMI,
-                VEC_MACHINE_CHECK => gdt::IST_MACHINE_CHECK,
-                _ => 0,
-            };
-            (*idt)[vector] = Gate::interrupt(stub, ist);
-        }
-        let ptr = DescriptorTablePointer {
-            limit: (size_of::<[Gate; 256]>() - 1) as u16,
-            base: idt as u64,
+    let idt = unsafe { &mut *idt };
+    for (vector, gate) in idt.iter_mut().enumerate() {
+        let stub = stub_address(vector as u8);
+        let ist = match vector as u64 {
+            VEC_DOUBLE_FAULT => gdt::IST_DOUBLE_FAULT,
+            VEC_NMI => gdt::IST_NMI,
+            VEC_MACHINE_CHECK => gdt::IST_MACHINE_CHECK,
+            _ => 0,
         };
-        asm!("lidt [{}]", in(reg) addr_of!(ptr), options(readonly, nostack, preserves_flags));
+        *gate = Gate::interrupt(stub, ist);
     }
+    let ptr = DescriptorTablePointer {
+        limit: (size_of::<[Gate; 256]>() - 1) as u16,
+        base: idt as *const _ as u64,
+    };
+    // SAFETY: `ptr` describes the table just filled in, which stays.
+    unsafe {
+        asm!("lidt [{}]", in(reg) addr_of!(ptr), options(readonly, nostack, preserves_flags))
+    };
 }
 
 /// Count of breakpoints taken, so tests can prove the handler ran and returned.

@@ -92,8 +92,8 @@ impl Mmio {
 /// are neither registers a read does something to nor memory the kernel
 /// writes.
 pub unsafe fn read_bytes(from: u64, out: &mut [u8]) {
-    for (i, b) in out.iter_mut().enumerate() {
+    for (at, b) in (from..).zip(out) {
         // SAFETY: the caller's contract.
-        *b = unsafe { (from as *const u8).add(i).read_volatile() };
+        *b = unsafe { (at as *const u8).read_volatile() };
     }
 }

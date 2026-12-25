@@ -21,6 +21,11 @@
 //! bound is within [`GOAL_PPB`] or [`BOOT_WINDOW_NS`] has passed. Anything
 //! odd is a warning in the boot log, never a guess.
 
+#![allow(
+    clippy::expect_used,
+    reason = "older than the rule: each is a check that stops the kernel"
+)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -43,7 +48,7 @@ use optimal_time::{pit, pm};
 use crate::arch::Mmio;
 use crate::arch::apic::Lapic;
 use crate::arch::cpu;
-use crate::arch::port::{inb, inl, outb};
+use crate::arch::port::{Port, inl};
 use crate::bootinfo::BootInfo;
 use crate::mm::paging;
 use crate::sync::{IrqSpinLock, Once};
@@ -196,26 +201,30 @@ impl Pm {
 /// Serialises use of PIT channel 2 and port B.
 static PIT_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
+/// One of the PIT's ports, or port B, which opens the gate of its channel 2.
+fn pit(port: u16) -> Port {
+    assert!((pit::CHANNEL0..=pit::COMMAND).contains(&port) || port == pit::PORT_B);
+    // SAFETY: the PIT has no access to memory, and its interrupt has a
+    // handler like every other. Port B's other writable bits are the
+    // speaker's and those of two error checks, which nothing relies on.
+    unsafe { Port::new(port) }
+}
+
 /// Channel 2 counting from 0xFFFF in mode 0 with the speaker off. Returns
 /// port B as it was, for [`pit_stop`].
 pub fn pit_start() -> u8 {
     let _g = PIT_LOCK.lock();
-    // SAFETY: port B and the PIT's command and channel 2 ports; this only
-    // changes channel 2 (whose output only reaches the speaker, kept off).
-    unsafe {
-        let b = inb(pit::PORT_B);
-        outb(pit::PORT_B, pit::gate_open(b));
-        for (port, v) in pit::START {
-            outb(port, v);
-        }
-        b
+    let b = pit(pit::PORT_B).in8();
+    pit(pit::PORT_B).out8(pit::gate_open(b));
+    for (port, v) in pit::START {
+        pit(port).out8(v);
     }
+    b
 }
 
 pub fn pit_stop(port_b: u8) {
     let _g = PIT_LOCK.lock();
-    // SAFETY: restores port B's writable bits as they were.
-    unsafe { outb(pit::PORT_B, pit::restore(port_b)) };
+    pit(pit::PORT_B).out8(pit::restore(port_b));
 }
 
 /// Arm PIT channel 0 for a one-shot of `count` periods (1 to 65,536;
@@ -223,13 +232,10 @@ pub fn pit_stop(port_b: u8) {
 /// out.
 pub fn pit0_arm(count: u32) {
     let _g = PIT_LOCK.lock();
-    // SAFETY: the PIT's command and channel 0 ports. Channel 0's output is
-    // ISA IRQ 0, which only crate::timer unmasks, and only while it owns
-    // the channel.
-    unsafe {
-        for (port, v) in pit::arm0(count) {
-            outb(port, v);
-        }
+    // Channel 0's output is ISA IRQ 0, which only crate::timer unmasks, and
+    // only while it owns the channel.
+    for (port, v) in pit::arm0(count) {
+        pit(port).out8(v);
     }
 }
 
@@ -238,33 +244,27 @@ pub fn pit0_arm(count: u32) {
 /// wave).
 pub fn pit0_disarm() {
     let _g = PIT_LOCK.lock();
-    // SAFETY: as in pit0_arm; the mode write alone changes only channel 0.
-    unsafe { outb(pit::COMMAND, pit::MODE0_CH0) };
+    pit(pit::COMMAND).out8(pit::MODE0_CH0);
 }
 
 /// Has channel 0's armed count run out (its OUT pin, from a read-back
 /// status: optimal_time::pit::out)?
 pub fn pit0_out() -> bool {
     let _g = PIT_LOCK.lock();
-    // SAFETY: the read-back command latches channel 0's status, which
-    // the next channel 0 read returns; it changes neither the count nor
-    // OUT.
-    unsafe {
-        outb(pit::COMMAND, pit::READBACK_STATUS0);
-        pit::out(inb(pit::CHANNEL0))
-    }
+    // The read-back command latches channel 0's status, which the next
+    // channel 0 read returns; it changes neither the count nor OUT.
+    pit(pit::COMMAND).out8(pit::READBACK_STATUS0);
+    pit::out(pit(pit::CHANNEL0).in8())
 }
 
 /// Channel 2's count as an up-counter (16 bits).
 pub fn pit_read() -> u64 {
     let _g = PIT_LOCK.lock();
-    // SAFETY: the latch command then the two bytes of channel 2's count.
-    unsafe {
-        outb(pit::COMMAND, pit::LATCH);
-        let lo = inb(pit::CHANNEL2);
-        let hi = inb(pit::CHANNEL2);
-        pit::up(lo, hi)
-    }
+    // The latch command, then the two bytes of channel 2's count.
+    pit(pit::COMMAND).out8(pit::LATCH);
+    let lo = pit(pit::CHANNEL2).in8();
+    let hi = pit(pit::CHANNEL2).in8();
+    pit::up(lo, hi)
 }
 
 /// A counter a measurement can read.

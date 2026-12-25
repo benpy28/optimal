@@ -2,6 +2,7 @@
 //! free of firmware calls so they can be unit tested and fuzzed on the host.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 pub mod acpi;
 pub mod bootstate;
