@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Rust (stable, from browser/rust-toolchain.toml)
+      - name: Install Rust (pinned in browser/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: Format
         run: cargo fmt --all --check

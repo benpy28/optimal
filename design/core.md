@@ -59,9 +59,19 @@ reaches the TPM only through the service's broker API.
 Everything else (scheduler policy, file systems, network stack, drivers)
 lives in crates whose root says `#![forbid(unsafe_code)]`.
 
-CI enforces, on every change, from Phase 1a (when the kernel is split into
-these crates; the Phase 0 kernel is one crate with only build, lint and boot
-tests):
+**As built.** The kernel isn't split into these crates yet: it is one crate,
+beside `core-sync` (`crates/sync`) and the safe crates in `crates/`. Until the
+split, the line runs between modules: a module of `kernel/src` with `unsafe`
+in it is tier 0, counted and inventoried whole, and one without is not. That
+is weaker than a crate boundary, because nothing but the inventory in review
+stops a safe module from gaining an `unsafe` block. Device registers are
+reached through `Mmio`, which checks each access against the size of its
+window, and the ports of the PIC, PIT and COM1 through `Port`; making either
+is `unsafe` and says why the address is safe to use.
+[ROADMAP.md](../ROADMAP.md), "What Phase 1 still lacks", lists what is
+missing from the rules below.
+
+CI enforces, on every change:
 
 - A script checks every non-tier-0 crate root has `#![forbid(unsafe_code)]`
   and fails the build otherwise.
@@ -78,7 +88,7 @@ tests):
   `unsafe impl Send` and `unsafe impl Sync` with its justification. Any change
   without an updated entry fails CI.
 - **Dependencies with `unsafe` are tier 0.** A dependency containing any
-  `unsafe` code (including the `limine` crate and any crypto, compression
+  `unsafe` code (including any crypto, compression
   or hashing crate) is either counted as tier 0 (inventoried, inside the
   size cap, covered by proof target 3a, and by 3b and the shim cap for any
   module that touches hardware) or not used. Most such needs are
@@ -122,12 +132,11 @@ tests):
   are listed in `design/crates.toml`.
 - **Toolchain.** `kernel/rust-toolchain.toml` and
   `bootloader/rust-toolchain.toml` must pin the same exact stable version
-  (for example `1.100.0`), never the floating `stable` channel; both files
-  still say `stable`, and the exact pin lands in Phase 1a with a CI check
-  that rejects a channel name in any `rust-toolchain.toml` in the
-  repository. The Limine release the build
-  fetches is pinned by SHA-256 of its files, checked before use, from the
-  same phase. Bumping either is its own change with the full test, proof and
+  (for example `1.100.0`), never the floating `stable` channel; CI rejects a
+  channel name in any `rust-toolchain.toml` in the repository, and two files
+  that differ. The Limine release the build
+  fetches is pinned by commit and by SHA-256 of its files, checked before use
+  (`scripts/fetch-limine.sh`). Bumping either is its own change with the full test, proof and
   benchmark suites green. rustc and LLVM are named axioms in
   [verification.md](verification.md).
 - **Dependencies.** `cargo-deny` (licences, security advisories, banned

@@ -1,0 +1,39 @@
+# Dependency policy of the kernel, Optimal Boot and the crates they share
+# (scripts/check-dependencies.sh): permissive licences only, no GPL, LGPL or
+# AGPL, no version with a known vulnerability, and only crates.io as a source.
+# The file system has the same policy in fs/deny.toml.
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+# Our own crates have no licence yet (the repo is all rights reserved until
+# one is chosen), so only what they depend on is checked.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# Our own crates name each other by path, without a version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[advisories]
+yanked = "deny"
