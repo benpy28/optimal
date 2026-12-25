@@ -21,6 +21,7 @@ scripts/fetch-microcode.sh "$VENDOR_UCODE"
 # make_iso <kernel ELF> <output ISO> [kernel command line [microcode blob...]]
 # Each blob becomes a module with the string "microcode", its hash pinned in
 # limine.conf (the kernel refuses more than one).
+# TIMEOUT, if set, is how many seconds the menu waits.
 # RESOLUTION, if set, is the screen mode to ask Limine for (as in 1024x768x24).
 make_iso() {
     local kernel="$1" out="$2" cmdline="${3:-}"
@@ -35,6 +36,9 @@ make_iso() {
     local hash
     hash="$(b2sum "$root/boot/optimal-kernel" | cut -d' ' -f1)"
     sed "s|^\(    kernel_path:.*\)$|\1#${hash}\n    cmdline: ${cmdline}|" boot/limine.conf > "$root/boot/limine/limine.conf"
+    if [ -n "${TIMEOUT:-}" ]; then
+        sed -i "s/^timeout: .*/timeout: $TIMEOUT/" "$root/boot/limine/limine.conf"
+    fi
     if [ -n "${RESOLUTION:-}" ]; then
         printf '\n    resolution: %s\n' "$RESOLUTION" >> "$root/boot/limine/limine.conf"
     fi
@@ -147,6 +151,13 @@ make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-hotplug.iso" "hotpl
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-faultstorm.iso" "faultstorm=1"
 # A device that attacks memory (kernel/src/iommu/hostile.rs).
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-hostile.iso" "hostile=1"
+# For many boots in a row (scripts/boots-test.py): the shipped kernel, and
+# the test kernel, which says where it is, without its tests.
+TIMEOUT=0 make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-boots.iso" "" "$VENDOR_UCODE/microcode.bin"
+TIMEOUT=0 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-boots.iso" "boots=1"
+# The timing samples the kernel's random numbers start from, written on the
+# serial port for scripts/entropy-test.py.
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-jitter.iso" "jitter=1000000"
 # The normal kernel, writing its clock on the serial port once a second for
 # scripts/drift-test.py: 10 minutes for a measurement, 1 to see it work.
 make_iso "$BUILD/optimal-kernel" "$BUILD/optimal-drift.iso" "drift=600"

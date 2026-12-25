@@ -60,6 +60,11 @@ for fw in "${firmwares[@]}"; do
             if grep -qF "${CRASHTESTS[$test]}" "$log" 2>/dev/null && ! grep -q "did NOT fault" "$log"; then
                 ok=yes
             fi
+            # A report traces the calls back to where boot began: the test,
+            # run(), and the boot code that called it.
+            if [ "$test" = divide ] && ! grep -qE "^  #2 +0x[0-9a-f]{16}  image \+ 0x[0-9a-f]+$" "$log"; then
+                ok=no
+            fi
             check "$name" "$log" "$ok"
         done
     done
