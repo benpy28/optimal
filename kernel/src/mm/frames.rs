@@ -20,7 +20,7 @@ use optimal_mm::frames::{Buddy, FrameMeta, FreeError};
 use optimal_mm::zones::{self, Range, Zone};
 
 use crate::bootinfo::{BootInfo, Kind, MAX_MAP_ENTRIES, Microcode};
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, order};
 
 /// Most zones supported. QEMU and ordinary PCs need one to three.
 pub const MAX_ZONES: usize = 64;
@@ -64,11 +64,14 @@ struct Allocator {
     count: usize,
 }
 
-static FRAMES: IrqSpinLock<Allocator> = IrqSpinLock::new(Allocator {
-    zones: [Zone::EMPTY; MAX_ZONES],
-    buddies: [const { None }; MAX_ZONES],
-    count: 0,
-});
+static FRAMES: IrqSpinLock<Allocator> = IrqSpinLock::new(
+    order::FRAMES,
+    Allocator {
+        zones: [Zone::EMPTY; MAX_ZONES],
+        buddies: [const { None }; MAX_ZONES],
+        count: 0,
+    },
+);
 
 pub struct Summary {
     pub zones: usize,

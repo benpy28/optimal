@@ -30,8 +30,9 @@
     reason = "older than the rule: each is a check that stops the kernel"
 )]
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::vec::Vec;
 
+use optimal_cpu::tables::IST_STACKS;
 use optimal_mm::PAGE_SIZE;
 use optimal_mm::paging::{AddressSpace, Cache, Flags, PageSize, TableMemory, for_each_page};
 
@@ -40,7 +41,11 @@ use crate::bootinfo::BootInfo;
 use crate::mm::frames;
 use crate::mm::image::symbol_address;
 use crate::random;
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{IrqSpinLock, Once, order};
+
+mod tables;
+
+pub use tables::KernelTables;
 
 const GIB: u64 = 1 << 30;
 const SLOT: u64 = 512 * GIB;
@@ -63,10 +68,6 @@ pub struct Layout {
     /// Lowest address of the boot stack's guard page.
     pub boot_stack_guard: u64,
     /// One past the top of the boot stack.
-    #[cfg_attr(
-        not(feature = "ktest"),
-        expect(dead_code, reason = "only test builds print it")
-    )]
     pub boot_stack_top: u64,
     #[cfg_attr(
         not(feature = "ktest"),
@@ -80,49 +81,12 @@ pub struct Layout {
 }
 
 static LAYOUT: Once<Layout> = Once::new();
-static KERNEL_SPACE: IrqSpinLock<Option<AddressSpace>> = IrqSpinLock::new(None);
+static KERNEL_SPACE: IrqSpinLock<Option<AddressSpace>> =
+    IrqSpinLock::new(order::KERNEL_SPACE, None);
 
 /// The layout chosen at boot. Panics before `build_and_switch`.
 pub fn layout() -> &'static Layout {
     LAYOUT.get().expect("kernel page tables not built yet")
-}
-
-/// The address of one entry of the table at `table`, through the direct map.
-fn entry(table: u64, index: usize) -> u64 {
-    assert!(index < 512);
-    frames::phys_to_virt(table) + 8 * index as u64
-}
-
-/// Page-table memory, reached through whatever direct map is current.
-pub struct KernelTables;
-
-impl TableMemory for KernelTables {
-    fn read(&self, table: u64, index: usize) -> u64 {
-        // SAFETY: `table` is a page-table frame this kernel allocated, and
-        // the direct map covers all RAM.
-        unsafe { (entry(table, index) as *const u64).read_volatile() }
-    }
-
-    fn write(&mut self, table: u64, index: usize, value: u64) {
-        // SAFETY: as in read; the frame belongs to the page tables.
-        unsafe { (entry(table, index) as *mut u64).write_volatile(value) }
-    }
-
-    fn swap(&mut self, table: u64, index: usize, value: u64) -> u64 {
-        // SAFETY: as in read; an entry is 8 bytes and aligned, and the CPU's
-        // own updates of it are atomic too.
-        let entry = unsafe { AtomicU64::from_ptr(entry(table, index) as *mut u64) };
-        entry.swap(value, Ordering::AcqRel)
-    }
-
-    fn alloc_table(&mut self) -> Option<u64> {
-        let f = frames::alloc(0)?;
-        // SAFETY: a fresh frame we own, mapped by the direct map.
-        unsafe {
-            core::ptr::write_bytes(frames::phys_to_virt(f) as *mut u8, 0, PAGE_SIZE as usize)
-        };
-        Some(f)
-    }
 }
 
 unsafe extern "C" {
@@ -222,12 +186,7 @@ pub unsafe fn build_and_switch(info: &BootInfo, next: extern "C" fn() -> !) -> !
     }
     .expect("out of memory for the top-level page table");
 
-    // The cache types the entries use (optimal_mm::paging::PAT_VALUE).
-    if f.pat {
-        // SAFETY: PAT is supported, and this layout is the one Limine's own
-        // tables already assume, so nothing mapped now changes meaning.
-        unsafe { cpu::write_msr(cpu::MSR_PAT, optimal_mm::paging::PAT_VALUE) };
-    }
+    set_cache_types();
 
     // Kernel image.
     let sections = kernel_sections();
@@ -326,24 +285,10 @@ pub unsafe fn build_and_switch(info: &BootInfo, next: extern "C" fn() -> !) -> !
     });
     *KERNEL_SPACE.lock() = Some(space);
 
-    // SAFETY: the new tables map this code (kernel image, same addresses),
-    // the new stack and `next`; the old stack is abandoned in the same
-    // instruction sequence, so nothing uses it once CR3 changes. Global
-    // entries left from Limine's tables are flushed by `next` via
-    // `finish_switch`.
-    unsafe {
-        core::arch::asm!(
-            "mov cr3, {root}",
-            "mov rsp, {top}",
-            "xor ebp, ebp",
-            "call {next}",
-            "ud2",
-            root = in(reg) space.root,
-            top = in(reg) stack_top,
-            next = in(reg) next,
-            options(noreturn),
-        )
-    }
+    // SAFETY: the new tables map the kernel image at the addresses it has, the
+    // new stack, and so `next`. Global entries left from Limine's tables are
+    // flushed by `next` via `finish_switch`.
+    unsafe { tables::switch(space.root, stack_top, next) }
 }
 
 /// First thing on the new tables: flush stale global entries, then move
@@ -386,12 +331,13 @@ fn map_kernel(
     )
 }
 
-/// Unmap one 4 KiB kernel page and flush it from this CPU's TLB.
+/// Unmap one 4 KiB kernel page and flush it from every CPU's TLB: when this
+/// returns nobody uses it any more.
 pub fn unmap_kernel_page(virt: u64) -> Result<u64, optimal_mm::paging::MapError> {
     let guard = KERNEL_SPACE.lock();
     let space = guard.as_ref().expect("kernel page tables not built yet");
     let r = space.unmap(&mut KernelTables, virt, PageSize::Size4K);
-    cpu::flush_page(virt);
+    crate::cpus::shootdown::flush(virt, 1);
     // Nothing keeps track yet of whether a kernel page was written.
     r.map(|old| old.phys)
 }
@@ -415,7 +361,7 @@ pub enum MmioError {
 
 /// Next free MMIO virtual address (0 until the first mapping picks a
 /// random start).
-static MMIO_NEXT: IrqSpinLock<u64> = IrqSpinLock::new(0);
+static MMIO_NEXT: IrqSpinLock<u64> = IrqSpinLock::new(order::MMIO_SPACE, 0);
 
 /// Map `pages` pages of device registers starting at page-aligned `phys`,
 /// uncached, read-write, no-execute and global. Mappings are never removed: device registers stay mapped for
@@ -493,9 +439,177 @@ pub fn translate(virt: u64) -> Option<optimal_mm::paging::Translation> {
     guard.as_ref()?.translate(&KernelTables, virt)
 }
 
-/// Is `addr` inside the boot stack's guard page? (For the fault report.)
-pub fn in_stack_guard(addr: u64) -> bool {
-    LAYOUT
-        .get()
-        .is_some_and(|l| l.boot_stack_guard <= addr && addr < l.boot_stack_guard + PAGE_SIZE)
+/// A CPU's stacks, each with an unmapped guard page below it.
+#[derive(Clone, Copy, Debug)]
+pub struct Stacks {
+    /// What it runs on, then one for each slot of the interrupt stack table.
+    /// The lowest address of the guard page, or 0 if it has none.
+    guards: [u64; 1 + IST_STACKS],
+    /// One past the top.
+    tops: [u64; 1 + IST_STACKS],
+    name: &'static str,
+}
+
+/// Pages in each stack of a CPU other than the boot CPU.
+const CPU_STACK_PAGES: u64 = 4;
+
+impl Stacks {
+    /// The boot CPU's: the boot stack, and `ist` in the kernel's image.
+    pub fn boot(ist: [u64; IST_STACKS]) -> Stacks {
+        let l = layout();
+        let [one, two, three] = ist;
+        Stacks {
+            guards: [l.boot_stack_guard, 0, 0, 0],
+            tops: [l.boot_stack_top, one, two, three],
+            name: "boot",
+        }
+    }
+
+    /// Stacks for another CPU, next to each other at a random 1 GiB-aligned
+    /// spot, so that where one CPU's are says nothing about another's.
+    /// `None` when out of memory.
+    pub fn new() -> Option<Stacks> {
+        const STEP: u64 = (1 + CPU_STACK_PAGES) * PAGE_SIZE;
+        let count = 1 + IST_STACKS as u64;
+        let mut frames = Vec::new();
+        for _ in 0..count {
+            match frames::alloc(CPU_STACK_PAGES.trailing_zeros() as usize) {
+                Some(f) => frames.push(f),
+                None => {
+                    frames.into_iter().for_each(free_stack);
+                    return None;
+                }
+            }
+        }
+        // Another stack may be there already: then nothing of these is
+        // mapped yet, as they all begin at such a spot.
+        let base = (0..64).find_map(|_| {
+            let base =
+                STACK_REGION.0 + random::below((STACK_REGION.1 - STACK_REGION.0) / GIB) * GIB;
+            let first = *frames.first()?;
+            map_kernel_page(base + PAGE_SIZE, first, Flags::READ_WRITE)
+                .is_ok()
+                .then_some(base)
+        });
+        let Some(base) = base else {
+            frames.into_iter().for_each(free_stack);
+            return None;
+        };
+        for (n, &f) in (0..).zip(&frames) {
+            for page in 0..CPU_STACK_PAGES {
+                let at = base + n * STEP + (1 + page) * PAGE_SIZE;
+                if (n, page) != (0, 0)
+                    && map_kernel_page(at, f + page * PAGE_SIZE, Flags::READ_WRITE).is_err()
+                {
+                    // Out of memory for a page table: what is mapped stays
+                    // so, and the memory with it. The kernel has bigger
+                    // trouble than 64 KiB.
+                    return None;
+                }
+            }
+        }
+        Some(Stacks {
+            guards: core::array::from_fn(|n| base + n as u64 * STEP),
+            tops: core::array::from_fn(|n| base + (n as u64 + 1) * STEP),
+            name: "CPU's",
+        })
+    }
+
+    /// One past the top of the stack it runs on.
+    pub fn top(&self) -> u64 {
+        let [top, ..] = self.tops;
+        top
+    }
+
+    pub fn ist(&self) -> [u64; IST_STACKS] {
+        let [_, ist @ ..] = self.tops;
+        ist
+    }
+
+    pub fn guard_page_of(&self, address: u64) -> Option<&'static str> {
+        self.guards
+            .iter()
+            .any(|&g| g != 0 && (g..g + PAGE_SIZE).contains(&address))
+            .then_some(self.name)
+    }
+}
+
+fn free_stack(phys: u64) {
+    let freed = frames::free(phys, CPU_STACK_PAGES.trailing_zeros() as usize);
+    debug_assert!(freed.is_ok());
+}
+
+/// The tables a CPU starts on: the kernel's half, and the one page at `page`
+/// mapped at its own address, to be read and executed. The top level goes in
+/// the page `root`, below 4 GiB, where a CPU can still reach it. Returns the
+/// other tables, for [`free_start_up_tables`]; `None` when out of memory.
+pub fn start_up_tables(root: u64, page: u64) -> Option<Vec<u64>> {
+    struct Tables {
+        root: Option<u64>,
+        others: Vec<u64>,
+    }
+    impl TableMemory for Tables {
+        fn read(&self, table: u64, index: usize) -> u64 {
+            KernelTables.read(table, index)
+        }
+        fn write(&mut self, table: u64, index: usize, value: u64) {
+            KernelTables.write(table, index, value)
+        }
+        fn swap(&mut self, table: u64, index: usize, value: u64) -> u64 {
+            KernelTables.swap(table, index, value)
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            if let Some(root) = self.root.take() {
+                (0..512).for_each(|i| KernelTables.write(root, i, 0));
+                return Some(root);
+            }
+            let table = KernelTables.alloc_table()?;
+            self.others.push(table);
+            Some(table)
+        }
+    }
+    let mut mem = Tables {
+        root: Some(root),
+        others: Vec::new(),
+    };
+    let space = if layout().nx {
+        AddressSpace::new(&mut mem)
+    } else {
+        AddressSpace::new_without_nx(&mut mem)
+    }?;
+    // Low addresses are the user's half. The kernel may run such a page only
+    // while SMEP is off, which it is until the CPU has left these tables.
+    let flags = Flags {
+        user: true,
+        ..Flags::READ_EXECUTE
+    };
+    let mapped = space.map(&mut mem, page, page, PageSize::Size4K, flags);
+    if mapped.is_err() {
+        free_start_up_tables(mem.others);
+        return None;
+    }
+    for i in 256..512 {
+        mem.write(root, i, KernelTables.read(layout().root, i));
+    }
+    Some(mem.others)
+}
+
+/// No CPU may be on them any more.
+pub fn free_start_up_tables(tables: Vec<u64>) {
+    for table in tables {
+        let freed = frames::free(table, 0);
+        debug_assert!(freed.is_ok());
+    }
+}
+
+/// The cache types the kernel's page tables count on, if the CPU can set them
+/// (optimal_mm::paging::PAT_VALUE).
+pub fn set_cache_types() {
+    if cpu::features().pat {
+        // SAFETY: PAT is supported. On the boot CPU nothing mapped changes
+        // meaning, as this layout is the one Limine's tables assume; another
+        // CPU has used nothing but ordinary memory so far, which both have as
+        // write-back.
+        unsafe { cpu::write_msr(cpu::MSR_PAT, optimal_mm::paging::PAT_VALUE) };
+    }
 }

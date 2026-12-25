@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Boots build/optimal.iso in QEMU across a matrix of virtual PCs and passes only
 # if every boot prints the kernel's boot line without panicking, and found
-# the image's microcode module in order (the `microcode:` line).
+# the image's microcode module in order (the `microcode:` line), and has every
+# CPU core running (the `cpus:` line).
 #
 # Matrix: firmware (BIOS, UEFI) x chipset (old i440fx "pc", modern "q35")
 #         x RAM (128 MiB .. 8 GiB) x CPU cores (1 .. 16).
@@ -34,7 +35,7 @@ for run in $(seq 1 "$REPEAT"); do
                     name="${fw}-${machine}-${mem}-smp${smp}-run${run}"
                     log="$LOGDIR/$name.log"
                     run_qemu "$ISO" "$log" "$fw" "$machine" "$mem" "$smp" "$TIMEOUT"
-                    if grep -q "$MARKER" "$log" 2>/dev/null && grep -qE "^microcode: .*; 0 warnings$" "$log" && ! grep -qE "KERNEL PANIC|EXCEPTION" "$log"; then
+                    if grep -q "$MARKER" "$log" 2>/dev/null && grep -qE "^microcode: .*; 0 warnings$" "$log" && grep -qE "^cpus: $smp of $smp online.*; 0 warnings$" "$log" && ! grep -qE "KERNEL PANIC|EXCEPTION" "$log"; then
                         pass=$((pass + 1))
                         rm -f "$log" # keep only failing logs
                     else

@@ -121,3 +121,6 @@ One line each: what was chosen, why, and what was rejected.
 - The rollback floor is max(built-in minimum, counter minus base) with no ESP term; rejected: the ESP term, which could floor out every bootable slot.
 - F2 uses one system NV ratchet index with per-user keys derived from it; rejected: a per-user NV pool, which capped users at 8.
 - The EBS gap counts as clean only when translation stays on through `ExitBootServices`, and the firmware display keeps BME only for a framebuffer in system RAM; rejected: trusting PMRs to cover the gap, which can't stop patched firmware code copying the pool out.
+- The kernel starts the other CPUs itself, with INIT and start-up interrupts, one at a time and before it chooses a clock; rejected: the bootloader's service (waking from sleep needs our own code anyway) and all at once (a core's threads would run during its microcode load).
+- A CPU that fails to start or lacks something the boot CPU has is left out with a warning; rejected: stopping the boot, and turning the protection off everywhere.
+- Lock levels are one global list, checked in test builds only and with no two locks of one level held together; rejected: learning the order at run time, which only finds what a run happens to do in both orders.

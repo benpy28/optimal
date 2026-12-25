@@ -257,7 +257,7 @@ jobs:
 
       - name: Lint the loom models
         run: |
-          for crate in sync time mm; do
+          for crate in sync time mm cpu; do
             (cd "../$crate" && RUSTFLAGS="--cfg loom" cargo clippy --release --test loom -- -D warnings)
           done
 
@@ -424,6 +424,47 @@ jobs:
           name: ucode-mutants
           path: crates/ucode/mutants.out/
           retention-days: 14
+
+  cpu-tests:
+    # optimal-cpu: descriptor tables against hand-worked values, which CPUs are
+    # started and where, the comparison of two CPUs' counters, memory types,
+    # and TLB shootdown (its loom models run in sync-tests); then mutation
+    # tests: every mutant must make a test fail or hang. Equivalent mutants
+    # are excluded, each with its reason, in crates/cpu/.cargo/mutants.toml.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: crates/cpu
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Lint and kernel-target build
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add x86_64-unknown-none
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release --target x86_64-unknown-none
+
+      - name: Unit and property tests (many more random cases than locally)
+        env:
+          PROPTEST_CASES: "50000"
+        run: cargo test --release
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      - name: Mutation tests (any surviving mutant fails the job)
+        env:
+          PROPTEST_CASES: "300"
+        run: |
+          code=0
+          cargo mutants -j 4 --timeout 60 || code=$?
+          echo "cargo-mutants exit code $code"
+          cat mutants.out/missed.txt
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+          [ ! -s mutants.out/missed.txt ]
 
   random-tests:
     # optimal-random: BLAKE2b against the RFC and hashlib, the SP 800-90B

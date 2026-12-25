@@ -14,7 +14,8 @@
 //! Below a hotplug port only what was there at boot gets that far
 //! ([`ports`]).
 //!
-//! Before Phase 2 there are no threads, so claims do not race.
+//! There are no threads yet, and only the boot CPU claims devices, so claims do
+//! not race.
 
 #![allow(
     clippy::expect_used,
@@ -36,15 +37,15 @@ use optimal_pci::scan::Function;
 use super::ports;
 use crate::iommu::domains::{self, Place};
 use crate::mm::frames::{self, phys_to_virt};
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, order};
 
 /// The region for devices no unit covers: 4 MiB, taken when the first one is
 /// claimed, for good.
 const REGION_ORDER: usize = 10;
-static REGION: IrqSpinLock<Option<Space>> = IrqSpinLock::new(None);
+static REGION: IrqSpinLock<Option<Space>> = IrqSpinLock::new(order::DMA_REGION, None);
 
 /// Devices claimed now, by segment.
-static CLAIMED: IrqSpinLock<Vec<(u16, Bdf)>> = IrqSpinLock::new(Vec::new());
+static CLAIMED: IrqSpinLock<Vec<(u16, Bdf)>> = IrqSpinLock::new(order::DMA_CLAIMED, Vec::new());
 
 /// A device a driver runs.
 pub struct Device {

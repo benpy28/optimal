@@ -13,7 +13,7 @@
 //! from it.
 
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use optimal_console::Frame;
 use optimal_console::early::Early;
@@ -22,10 +22,11 @@ use optimal_console::paint::{Colours, Painter};
 use optimal_console::report::Report;
 use optimal_console::screen::{Rgb, Screen};
 
+use crate::arch::{cpu, percpu};
 use crate::bootinfo::BootInfo;
 use crate::mm::frames;
 use crate::serial::Serial;
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{IrqSpinLock, Once, order};
 
 #[cfg(feature = "ktest")]
 mod tests;
@@ -54,7 +55,7 @@ enum State {
     Off,
 }
 
-static STATE: IrqSpinLock<State> = IrqSpinLock::new(State::Early(Early::new()));
+static STATE: IrqSpinLock<State> = IrqSpinLock::new(order::CONSOLE, State::Early(Early::new()));
 
 /// How much text [`init`] found kept.
 #[cfg(feature = "ktest")]
@@ -209,8 +210,45 @@ pub fn crash() {
     CRASHED.store(true, Ordering::Relaxed);
 }
 
+/// The CPU that is printing, or [`NOBODY`].
+static PRINTING: AtomicU32 = AtomicU32::new(NOBODY);
+const NOBODY: u32 = u32::MAX;
+/// How many times a CPU has finished printing.
+static PRINTED: AtomicU32 = AtomicU32::new(0);
+/// How long, in time-stamp counter ticks, a CPU waits for any other to finish
+/// its line: 1 s at 4 GHz. A line of 100 characters takes 10 ms, but the host
+/// of a virtual CPU may stop it in the middle of one.
+const LINE_PATIENCE: u64 = 4_000_000_000;
+
+/// What `print!` does. Lines of different CPUs don't get mixed up, except when
+/// one takes far too long: this is no lock, so that printing can't deadlock,
+/// also not in a handler that interrupted printing, nor with any lock held.
+pub fn print(args: fmt::Arguments) {
+    let me = percpu::this().index;
+    let begin = || PRINTING.compare_exchange(NOBODY, me, Ordering::Acquire, Ordering::Relaxed);
+    let mut turn = begin();
+    let mut from = cpu::rdtsc();
+    let mut printed = PRINTED.load(Ordering::Relaxed);
+    while turn.is_err_and(|who| who != me)
+        && !CRASHED.load(Ordering::Relaxed)
+        && cpu::rdtsc().wrapping_sub(from) < LINE_PATIENCE
+    {
+        crate::cpus::patience();
+        let now = PRINTED.load(Ordering::Relaxed);
+        if now != printed {
+            (printed, from) = (now, cpu::rdtsc());
+        }
+        turn = begin();
+    }
+    let _ = Console.write_fmt(args);
+    if turn.is_ok() {
+        PRINTED.fetch_add(1, Ordering::Relaxed);
+        PRINTING.store(NOBODY, Ordering::Release);
+    }
+}
+
 /// What `print!` writes to.
-pub struct Console;
+struct Console;
 
 impl Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -266,8 +304,5 @@ macro_rules! println {
 
 #[macro_export]
 macro_rules! print {
-    ($($arg:tt)*) => {{
-        use core::fmt::Write as _;
-        let _ = write!($crate::console::Console, $($arg)*);
-    }};
+    ($($arg:tt)*) => { $crate::console::print(format_args!($($arg)*)) };
 }

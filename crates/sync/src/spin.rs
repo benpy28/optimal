@@ -5,13 +5,14 @@ use core::ops::{Deref, DerefMut};
 
 use crate::atomic::{AtomicBool, Ordering};
 use crate::cell::{MutPtr, UnsafeCell};
-use crate::{Interrupts, const_unless_loom};
+use crate::{Interrupts, Level, const_unless_loom};
 
 /// Interrupts are off while it is held, so a handler on this CPU never
 /// waits for a lock that what it interrupted holds. Unlocking puts them back
 /// as they were, so locks nest.
 pub struct IrqSpinLock<T, I> {
     locked: AtomicBool,
+    level: Level,
     value: UnsafeCell<T>,
     interrupts: PhantomData<fn() -> I>,
 }
@@ -24,9 +25,10 @@ unsafe impl<T: Send, I> Send for IrqSpinLock<T, I> {}
 
 impl<T, I> IrqSpinLock<T, I> {
     const_unless_loom! {
-        pub const fn new(value: T) -> Self {
+        pub const fn new(level: Level, value: T) -> Self {
             IrqSpinLock {
                 locked: AtomicBool::new(false),
+                level,
                 value: UnsafeCell::new(value),
                 interrupts: PhantomData,
             }
@@ -37,6 +39,7 @@ impl<T, I> IrqSpinLock<T, I> {
 impl<T, I: Interrupts> IrqSpinLock<T, I> {
     pub fn lock(&self) -> IrqSpinGuard<'_, T, I> {
         let were_on = I::disable();
+        I::taking(self.level);
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -50,6 +53,7 @@ impl<T, I: Interrupts> IrqSpinLock<T, I> {
             value: self.value.get_mut(),
             _held: Held {
                 locked: &self.locked,
+                level: self.level,
                 were_on,
                 interrupts: PhantomData,
             },
@@ -67,6 +71,7 @@ pub struct IrqSpinGuard<'a, T, I: Interrupts> {
 
 struct Held<'a, I: Interrupts> {
     locked: &'a AtomicBool,
+    level: Level,
     were_on: bool,
     interrupts: PhantomData<fn() -> I>,
 }
@@ -74,6 +79,7 @@ struct Held<'a, I: Interrupts> {
 impl<I: Interrupts> Drop for Held<'_, I> {
     fn drop(&mut self) {
         self.locked.store(false, Ordering::Release);
+        I::released(self.level);
         if self.were_on {
             I::enable();
         }

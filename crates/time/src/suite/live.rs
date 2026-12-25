@@ -3,7 +3,7 @@
 
 use core::cell::Cell;
 
-use optimal_sync::Interrupts;
+use optimal_sync::{Interrupts, Level};
 
 use crate::freq::Freq;
 use crate::live::{Live, Now};
@@ -27,7 +27,7 @@ fn mhz(n: u64) -> Freq {
 
 /// 500 MHz, 2 ns a tick, 0 at the reading 100.
 fn live() -> Live<NoInterrupts> {
-    Live::new(Timeline::new(mhz(500), 100), mhz(500))
+    Live::new(Level::new(0), Timeline::new(mhz(500), 100), mhz(500))
 }
 
 #[test]

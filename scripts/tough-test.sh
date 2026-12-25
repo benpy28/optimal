@@ -13,7 +13,8 @@
 #
 # A "boot" scenario passes only if the full kernel test suite passes with zero
 # failures, the kernel's ACPI line is there and reports no warnings,
-# interrupts came on with no warnings, and the clocks came up with no
+# interrupts came on with no warnings, every CPU the firmware lists is
+# running, and the clocks came up with no
 # warnings; a "boot:<regex>[ && <regex>...]"
 # scenario instead needs every regex to match a line of the log (the
 # machine's expected ACPI summary and warnings), and the same `interrupts:`
@@ -150,7 +151,7 @@ scenario() {
             grep -aE -A4 "KTEST FAIL|KERNEL PANIC" "$log" 2>/dev/null
             # What the clock and timer chose, and the tests before it.
             echo "[clock and timer lines, and the last tests]"
-            grep -aE "^(time|timer|refine|watchdog|tscfake):" "$log" 2>/dev/null
+            grep -aE "^(cpus|time|timer|refine|watchdog|tscfake):" "$log" 2>/dev/null
             grep -aE "^(KTEST|ktest:)" "$log" 2>/dev/null | tail -n 12
             grep -E "KVM internal error|Suberror|emulation failure|extra data" "$log" 2>/dev/null
             tail -n 40 "$log" 2>/dev/null
@@ -181,6 +182,9 @@ boot_ok() {
     if [[ "$rest" != *"microcode:"* ]]; then
         rest="$rest && ^microcode: .*; 0 warnings\$"
     fi
+    if [[ "$rest" != *"cpus:"* ]]; then
+        rest="$rest && ^cpus: ([0-9]+) of \\1 online.*; 0 warnings\$"
+    fi
     if [[ "$rest" != *"interrupts:"* ]]; then
         rest="$rest && ^interrupts: on; 0 warnings\$"
     fi
@@ -210,7 +214,7 @@ boot_ok() {
         if ! grep -qE -- "$re" "$log"; then
             echo "EXPECTED a line matching: $re"
             grep "^microcode" "$log"
-            grep -E "^(acpi|apic|ioapic|pic|interrupts|irqdirt|iommudirt|time|timer|refine|watchdog|tscfake|pci|iommu|dma|OPTIMAL-QUIRK)" "$log"
+            grep -E "^(acpi|cpus|apic|ioapic|pic|interrupts|irqdirt|iommudirt|time|timer|refine|watchdog|tscfake|pci|iommu|dma|OPTIMAL-QUIRK)" "$log"
             return 1
         fi
         [ "$re" = "$rest" ] && return 0
@@ -339,6 +343,8 @@ scenario "fw-no-hpet-tcg-smp4" "boot:^acpi: .*, HPET none, .*; 0 warnings$ && $P
 # Without ACPI there is no HPET or PM timer either: the PIT's channel 2 is
 # the reference. With a TSC that is not invariant there is then no good
 # clock, which is the time warning.
+# The second CPU's TSC was put in step; what follows says from where.
+STEP_1='^cpus: 2 of 2 online; time-stamp counters in step within [0-9]+ ns; 1 warnings$ && ^cpus: warning: CPU 1 \(APIC ID 0x1\): its time-stamp counter was between -?[0-9]+ and -?[0-9]+ ticks ahead of'
 NOACPI='^acpi: none \(no RSDP from the bootloader\)$ && ^apic: warning: no MADT: no I/O APIC routes, LINT pins masked$ && ^interrupts: on; 1 warnings$'
 NOINV='^time: reference pit; tsc [0-9.]+ MHz .*, not invariant, .*; clock tsc \(not invariant\); 1 warnings$ && ^time: warning: the only clock is a TSC that is not invariant; time may drift with CPU power states$'
 # ROADMAP 1c refines the TSC against the HPET or the PM timer only, so
@@ -393,17 +399,30 @@ if [ "$KVM" = yes ] && grep -qw constant_tsc /proc/cpuinfo && grep -qw nonstop_t
     scenario "time-deadline-erratum-fixed-kvm" "boot:^time: .*, invariant, TSC-deadline; clock tsc; 0 warnings$ && ^timer: lapic .* against the tsc .*; events tsc-deadline; .*; 0 warnings$" "$ISO" bios q35 512M 2 30 kvm -- "${HSW[0]}" "${HSW[1]},ucode-rev=0x2200000000"
     # IA32_TSC_ADJUST on the boot CPU (optimal_time::adjust): 0 is left
     # alone; firmware's -2^40 and 2^31 are set to 0 with a warning, before
-    # the TSC is measured, and the TSC is still the clock; 2^31 - 1 is kept.
+    # the TSC is measured, and the TSC is still the clock; 2^31 - 1 is kept,
+    # and the other CPU, whose firmware left 0, is put in step with it.
     ADJ_OK="^time: .*; clock tsc; 0 warnings$ && ^timer: .*; events tsc-deadline; .*; 0 warnings$"
     ADJ_RESET="^time: .*; clock tsc; 1 warnings$ && ^timer: .*; events tsc-deadline; .*; 0 warnings$ && ^refine: .*; 0 warnings$"
     scenario "time-tsc-adjust-zero-kvm" "boot:^tsc-adjust: boot CPU 0$ && $ADJ_OK" "$ISO" bios q35 512M 2 30 kvm -- -cpu host,+invtsc
     scenario "time-tsc-adjust-negative-kvm" "boot:^tscfake: applied: adjust-1099511627776$ && ^tsc-adjust: boot CPU -1099511627776 from firmware, set to 0$ && ^time: warning: firmware left IA32_TSC_ADJUST at -1099511627776 on the boot CPU, outside 0 to 2147483647; set to 0$ && $ADJ_RESET" build/optimal-ktest-tsc-adjust-neg.iso bios q35 512M 2 40 kvm -- -cpu host,+invtsc
     scenario "time-tsc-adjust-past-kvm" "boot:^tsc-adjust: boot CPU 2147483648 from firmware, set to 0$ && ^time: warning: firmware left IA32_TSC_ADJUST at 2147483648 on the boot CPU, .*; set to 0$ && $ADJ_RESET" build/optimal-ktest-tsc-adjust-past.iso bios q35 512M 2 40 kvm -- -cpu host,+invtsc
-    scenario "time-tsc-adjust-kept-kvm" "boot:^tsc-adjust: boot CPU 2147483647 from firmware, kept$ && $ADJ_OK" build/optimal-ktest-tsc-adjust-kept.iso bios q35 512M 2 40 kvm -- -cpu host,+invtsc
+    scenario "time-tsc-adjust-kept-kvm" "boot:^tsc-adjust: boot CPU 2147483647 from firmware, kept$ && $ADJ_OK && $STEP_1 .*; put in step \(IA32_TSC_ADJUST 0 to 2147483647\)$" build/optimal-ktest-tsc-adjust-kept.iso bios q35 512M 2 40 kvm -- -cpu host,+invtsc
 else
     echo "SKIP: time-invtsc (the host has no invariant TSC for KVM to offer)"
     skipped=$((skipped + 1))
 fi
+# The other CPU's TSC far from the boot CPU's (cpuskew=,
+# kernel/src/cpus/fake.rs): put right with IA32_TSC_ADJUST, or, where that
+# changes nothing, not the clock.
+scenario "cpus-tsc-behind-tcg" "boot:$STEP_1 .*; put in step \(IA32_TSC_ADJUST -123456789 to 0\)$ && ^time: .*, invariant, .*; clock tsc; 0 warnings$" build/optimal-ktest-cpuskew.iso bios q35 512M 2 40 tcg -- -cpu max
+scenario "cpus-tsc-stuck-ahead-tcg" "boot:^cpus: 2 of 2 online; time-stamp counters NOT in step; 1 warnings$ && ^cpus: warning: CPU 1 \(APIC ID 0x1\): its time-stamp counter is between [0-9]+ and [0-9]+ ticks ahead of the boot CPU's and stays so; the kernel does not keep time with it$ && ^time: .*, not in step on all CPUs, not invariant, .*; clock hpet; 1 warnings$ && ^time: warning: the CPUs' TSCs are not in step, so the TSC is not used as steady$" build/optimal-ktest-cpuskew-stuck.iso bios q35 512M 2 40 tcg -- -cpu max
+# One CPU of four that never answers, that answers after it was given up, and
+# that hangs while it sets itself up (cpufault=). The rest carry on.
+cpu_left() { echo "boot:^cpus: 3 of 4 online.*; 1 warnings$ && ^cpus: warning: CPU $1 \(APIC ID 0x$1\) left out: $2$"; }
+scenario "cpus-one-silent" "$(cpu_left 1 "it did not answer")" build/optimal-ktest-cpufault-silent.iso bios q35 512M 4 40 kvm
+scenario "cpus-one-late" "$(cpu_left 2 "it answered but did not reach the kernel")" build/optimal-ktest-cpufault-late.iso bios q35 512M 4 40 kvm
+scenario "cpus-one-late-tcg" "$(cpu_left 2 "it answered but did not reach the kernel")" build/optimal-ktest-cpufault-late.iso bios q35 512M 4 50 tcg
+scenario "cpus-one-stuck" "$(cpu_left 3 "it did not finish setting itself up")" build/optimal-ktest-cpufault-stuck.iso bios q35 512M 4 50 kvm
 # The 10 s refinement under TCG, where QEMU never sets the invariant-TSC
 # bit although its TSC is the host's: tscfake=invariant
 # (kernel/src/time/fake.rs) makes the TSC the clock, so the refinement

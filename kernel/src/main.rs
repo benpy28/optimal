@@ -30,6 +30,8 @@ mod boot;
 mod bootinfo;
 mod clock;
 mod console;
+mod cpus;
+mod crash;
 mod crashtest;
 mod dma;
 mod drift;
@@ -76,7 +78,7 @@ extern "C" fn kmain_in_place() -> ! {
     crate::println!("Optimal kernel {}", env!("CARGO_PKG_VERSION"));
 
     // SAFETY: first thing on the boot CPU, interrupts are still disabled.
-    let hardening = unsafe { arch::init_cpu() };
+    let hardening = unsafe { arch::init_boot_cpu() };
     crate::println!(
         "cpu: tables loaded; NX {} WP {} SMEP {} SMAP {} UMIP {}",
         on(hardening.nx),
@@ -109,6 +111,9 @@ extern "C" fn kmain_on_own_tables() -> ! {
     let info = bootinfo::get();
     mm::paging::finish_switch();
     console::moved(info);
+    arch::percpu::boot()
+        .stacks
+        .set(mm::paging::Stacks::boot(arch::boot_ist()));
     let reclaimed = mm::frames::reclaim_bootloader_memory(info);
     mm::heap::init(random::number());
     console::init(info);
@@ -142,8 +147,10 @@ extern "C" fn kmain_on_own_tables() -> ! {
         irq::dirt::apply(info, words);
     }
     irq::report(irq::init(info));
+    cpus::reset_others();
     let t = time::init(info);
     time::report(t);
+    cpus::report(|ticks| t.tsc_estimate().map_or(0, |e| e.freq.ticks_to_ns(ticks)));
     clock::init(t);
     let found = pci::init(info);
     pci::report(found);
@@ -289,12 +296,13 @@ fn report_memory(info: &bootinfo::BootInfo) {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    console::crash();
+    crash::begin();
     #[cfg(feature = "ktest")]
     if let Some(test) = ktest::current_name() {
         crate::println!("KTEST FAIL {test}");
     }
     crate::println!("OPTIMAL: KERNEL PANIC: {info}");
+    crash::which_cpu();
     backtrace::print_here();
     arch::cpu::halt_forever();
 }

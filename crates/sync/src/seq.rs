@@ -1,9 +1,9 @@
 //! A sequence lock: a few numbers that change together, rarely, and are
 //! read often and without waiting for a lock.
 
-use crate::Interrupts;
 use crate::atomic::{AtomicU64, Ordering, fence};
 use crate::spin::{IrqSpinGuard, IrqSpinLock};
+use crate::{Interrupts, Level};
 
 /// `N` words behind a count that is odd while they change. A reader that saw
 /// it odd, or changed, reads again. The words are atomics, so an overlapping
@@ -30,11 +30,12 @@ impl<const N: usize> Words<N> {
 }
 
 impl<const N: usize, I: Interrupts> Seq<N, I> {
-    pub fn new(words: [u64; N]) -> Self {
+    /// `level` is that of the lock for changing them.
+    pub fn new(level: Level, words: [u64; N]) -> Self {
         Seq {
             count: AtomicU64::new(0),
             words: Words(words.map(AtomicU64::new)),
-            writer: IrqSpinLock::new(()),
+            writer: IrqSpinLock::new(level, ()),
         }
     }
 

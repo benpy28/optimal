@@ -45,7 +45,7 @@ use super::fake;
 use super::{CPUID_SLACK_PPB, Counter, Mhz, Ppb, Time, TscFreq, source_name};
 use crate::arch::cpu;
 use crate::clock;
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, order};
 use crate::timer::Rates;
 
 /// Samples at each end; the tightest is used.
@@ -137,8 +137,8 @@ struct Run {
 // SAFETY (for IrqSpinLock's Send bound): Counter holds shared references
 // to the HPET and PM timer descriptions, which live in a Once forever
 // and are only read.
-static RUN: IrqSpinLock<Option<Run>> = IrqSpinLock::new(None);
-static STATUS: IrqSpinLock<Status> = IrqSpinLock::new(Status::NotStarted);
+static RUN: IrqSpinLock<Option<Run>> = IrqSpinLock::new(order::REFINE, None);
+static STATUS: IrqSpinLock<Status> = IrqSpinLock::new(order::REFINE_STATUS, Status::NotStarted);
 static REPORTED: AtomicBool = AtomicBool::new(false);
 
 impl Run {

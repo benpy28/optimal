@@ -16,7 +16,8 @@ use super::Mmio;
 use super::cpu;
 use super::port::{Port, outb};
 
-/// The boot CPU's local APIC, in the mode the kernel put it in.
+/// This CPU's local APIC, in the mode the kernel put them all in. (In xAPIC
+/// mode every CPU finds its own at the same address.)
 #[derive(Clone, Copy, Debug)]
 pub enum Lapic {
     /// x2APIC: registers are MSRs.
@@ -78,15 +79,13 @@ impl Lapic {
         self.read(lapic::ESR)
     }
 
-    /// Send an IPI. False if the destination does not fit xAPIC or the
-    /// xAPIC never reported the IPI sent.
-    #[cfg_attr(
-        not(feature = "ktest"),
-        expect(dead_code, reason = "first user outside tests is SMP bring-up")
-    )]
+    /// Send an IPI, after which the other CPU sees everything stored before.
+    /// False if the destination does not fit xAPIC or the xAPIC never
+    /// reported the IPI sent.
     pub fn send(self, ipi: Ipi) -> bool {
         match self {
             Lapic::X2 => {
+                cpu::before_ipi();
                 // SAFETY: the x2APIC ICR MSR, with an encoded ICR value.
                 unsafe { cpu::write_msr(0x830, ipi.x2apic()) };
                 true
@@ -95,8 +94,14 @@ impl Lapic {
                 let Some((high, low)) = ipi.xapic() else {
                     return false;
                 };
+                // Two writes, which a handler that also sends one must not
+                // come between.
+                let on = cpu::interrupts_disable();
                 self.write(lapic::ICR_HIGH, high);
                 self.write(lapic::ICR_LOW, low);
+                if on {
+                    cpu::interrupts_enable();
+                }
                 // Delivery takes a few hundred cycles; a million polls is
                 // far beyond any real or emulated APIC.
                 (0..1_000_000).any(|_| {

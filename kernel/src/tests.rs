@@ -3,14 +3,16 @@
 use core::arch::asm;
 use core::sync::atomic::Ordering;
 
-use crate::arch::{cpu, gdt, idt};
+use optimal_cpu::tables;
+
+use crate::arch::{cpu, idt};
 use crate::ktest;
 
 ktest!(code_segment_is_kernel_code, {
     let cs: u16;
     // SAFETY: reading CS has no side effects.
     unsafe { asm!("mov {:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags)) };
-    assert_eq!(cs, gdt::KERNEL_CODE);
+    assert_eq!(cs, tables::KERNEL_CODE);
 });
 
 ktest!(data_segments_are_kernel_data, {
@@ -20,15 +22,15 @@ ktest!(data_segments_are_kernel_data, {
         asm!("mov {:x}, ds", out(reg) ds, options(nomem, nostack, preserves_flags));
         asm!("mov {:x}, ss", out(reg) ss, options(nomem, nostack, preserves_flags));
     }
-    assert_eq!(ds, gdt::KERNEL_DATA);
-    assert_eq!(ss, gdt::KERNEL_DATA);
+    assert_eq!(ds, tables::KERNEL_DATA);
+    assert_eq!(ss, tables::KERNEL_DATA);
 });
 
 ktest!(task_register_points_at_tss, {
     let tr: u16;
     // SAFETY: STR only reads the task register.
     unsafe { asm!("str {:x}", out(reg) tr, options(nomem, nostack, preserves_flags)) };
-    assert_eq!(tr, gdt::TSS);
+    assert_eq!(tr, tables::TSS);
 });
 
 ktest!(idt_covers_all_256_vectors, {
@@ -100,9 +102,9 @@ ktest!(cmdline_parsing, {
 
 ktest!(exception_names_cover_every_vector, {
     for v in 0..256u64 {
-        assert!(!idt::exception_name(v).is_empty());
+        assert!(!crate::crash::exception_name(v).is_empty());
     }
-    assert_eq!(idt::exception_name(14), "#PF page fault");
+    assert_eq!(crate::crash::exception_name(14), "#PF page fault");
 });
 
 ktest!(isr_stubs_are_laid_out_as_expected, {

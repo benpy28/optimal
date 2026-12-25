@@ -10,6 +10,7 @@ use optimal_time::select::{Clock, Events, Reference};
 use optimal_time::watchdog as wd;
 
 use super::{Skip, Status, WAIT_NS, WARN_PPB, report, status};
+use crate::arch::cpu;
 use crate::clock;
 use crate::ktest;
 use crate::time::{self, fake, watchdog};
@@ -157,12 +158,20 @@ ktest!(a_rebase_is_continuous_and_monotonic, {
         let fast = nudge(f, 1_000_000);
         let mut worst = 0;
         let mut jump = 0;
+        // How much further the clock went than the TSC did meanwhile. The TSC
+        // is read outside the two clock reads, so a host that stops this CPU
+        // in between stops nothing here. The clock may be 1000 ppm fast.
+        let beyond = |clock_ns: u64, from: u64| {
+            let passed = f.ticks_to_ns(cpu::rdtsc_ordered() - from);
+            clock_ns.saturating_sub(passed + passed / 500)
+        };
         for _ in 0..100 {
+            let from = cpu::rdtsc_ordered();
             let n0 = clock::now_ns();
             assert!(clock::rebase(fast));
             let n1 = clock::now_ns();
             assert!(n1 >= n0, "rebase moved the clock back from {n0} to {n1}");
-            jump = jump.max(n1 - n0);
+            jump = jump.max(beyond(n1 - n0, from));
             assert_eq!(clock::freq(), Some(fast));
             let mut last = n1;
             for _ in 0..1000 {
@@ -170,22 +179,23 @@ ktest!(a_rebase_is_continuous_and_monotonic, {
                 assert!(n >= last);
                 last = n;
             }
+            let from = cpu::rdtsc_ordered();
+            let last = clock::now_ns();
             assert!(clock::rebase(f));
             let n2 = clock::now_ns();
             assert!(
                 n2 >= last,
                 "rebase back moved the clock from {last} to {n2}"
             );
-            worst = worst.max(n2 - last);
+            worst = worst.max(beyond(n2 - last, from));
             assert_eq!(clock::freq(), Some(f));
         }
         (jump, worst)
     });
-    // Two clock reads around a rebase are microseconds apart, even
-    // emulated: a rebase never jumps the clock.
-    assert!(jump < 1_000_000 && worst < 1_000_000, "{jump} / {worst} ns");
+    // The rounding of a rebase, and no more.
+    assert!(jump < 100 && worst < 100, "{jump} / {worst} ns");
     crate::println!(
-        "ktest: 200 rebases, at most {} ns between reads",
+        "ktest: 200 rebases, the clock at most {} ns further than the TSC",
         jump.max(worst)
     );
 });

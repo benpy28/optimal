@@ -3,7 +3,7 @@
 //! to another counter (the clocksource watchdog). Both come from the timer's
 //! interrupt handler, so they can fall between any two steps of a reader.
 
-use optimal_sync::{Interrupts, Seq, Words};
+use optimal_sync::{Interrupts, Level, Seq, Words};
 
 use crate::freq::{Freq, Scale};
 use crate::timeline::Timeline;
@@ -53,12 +53,16 @@ fn timeline(w: &Words<7>) -> Timeline {
 }
 
 impl<I: Interrupts> Live<I> {
-    pub fn new(timeline: Timeline, freq: Freq) -> Live<I> {
-        Live(Seq::new(pack(Now {
-            fallback: false,
-            timeline,
-            freq,
-        })))
+    /// `level` is that of the lock for changing it.
+    pub fn new(level: Level, timeline: Timeline, freq: Freq) -> Live<I> {
+        Live(Seq::new(
+            level,
+            pack(Now {
+                fallback: false,
+                timeline,
+                freq,
+            }),
+        ))
     }
 
     pub fn now(&self) -> Now {

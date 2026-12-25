@@ -169,6 +169,30 @@ pub struct Features {
     pub pge: bool,
 }
 
+impl Features {
+    /// The names of what `boot` has and this doesn't, of what the kernel uses
+    /// on every CPU once the boot CPU has it.
+    pub fn missing_from(&self, boot: &Features) -> alloc::vec::Vec<&'static str> {
+        [
+            ("NX", self.nx, boot.nx),
+            ("SMEP", self.smep, boot.smep),
+            ("SMAP", self.smap, boot.smap),
+            ("UMIP", self.umip, boot.umip),
+            ("1 GiB pages", self.huge_1g, boot.huge_1g),
+            ("PAT", self.pat, boot.pat),
+            ("global pages", self.pge, boot.pge),
+        ]
+        .into_iter()
+        .filter_map(|(name, own, boot)| (boot && !own).then_some(name))
+        .collect()
+    }
+}
+
+/// Is this a virtual CPU that says so?
+pub fn hypervisor() -> bool {
+    cpuid(1, 0).ecx & (1 << 31) != 0
+}
+
 pub fn features() -> Features {
     let max_ext = __cpuid_count(0x8000_0000, 0).eax;
     let ext1 = if max_ext >= 0x8000_0001 {
@@ -303,6 +327,12 @@ pub unsafe fn load_page_tables(root: u64) {
     unsafe { write_cr4((cr4 & !CR4_PGE) | pge) };
 }
 
+/// Flush every TLB entry on this CPU, global ones included.
+pub fn flush_all() {
+    // SAFETY: the tables in use, again.
+    unsafe { load_page_tables(read_cr3()) };
+}
+
 /// Flush the TLB entry for one page on this CPU.
 pub fn flush_page(virt: u64) {
     // SAFETY: invlpg only drops a cached translation.
@@ -334,6 +364,45 @@ pub fn rdrand() -> Option<u64> {
 pub fn mfence() {
     // SAFETY: a fence has no effect beyond ordering.
     unsafe { asm!("mfence", options(nostack, preserves_flags)) };
+}
+
+/// Give all memory the types in `mtrrs` (SDM Vol. 3A 12.11.7.2: caching off,
+/// caches and TLB flushed, MTRRs off, new values, flushed again, all back on).
+///
+/// # Safety
+/// The CPU has these registers, interrupts are off, and the values are those
+/// of another CPU of the machine.
+pub unsafe fn write_mtrrs(mtrrs: &optimal_cpu::mtrr::Mtrrs) {
+    use optimal_cpu::mtrr::DEF_TYPE;
+    const CACHE_OFF: u64 = 1 << 30;
+    let flush = || {
+        // SAFETY: written back first, so nothing is lost.
+        unsafe { asm!("wbinvd", options(nostack, preserves_flags)) };
+        flush_all();
+    };
+    let cr0 = read_cr0();
+    // SAFETY: only caching changes.
+    unsafe { write_cr0(cr0 | CACHE_OFF) };
+    flush();
+    // SAFETY: the caller's. All memory is uncached until they are on again.
+    unsafe { write_msr(DEF_TYPE, 0) };
+    for &(msr, value) in &mtrrs.rest {
+        // SAFETY: the caller's.
+        unsafe { write_msr(msr, value) };
+    }
+    flush();
+    // SAFETY: the caller's.
+    unsafe { write_msr(DEF_TYPE, mtrrs.def_type) };
+    // SAFETY: as it was.
+    unsafe { write_cr0(cr0) };
+}
+
+/// Every earlier store can be seen by a CPU that is sent an interrupt after
+/// this, also through an x2APIC, whose MSR writes don't wait for stores (SDM
+/// Vol. 3A 11.12.3).
+pub fn before_ipi() {
+    // SAFETY: fences have no effect beyond ordering.
+    unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
 }
 
 /// CMPXCHG16B, which every x86-64 CPU since 2006 has.

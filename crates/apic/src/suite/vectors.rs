@@ -34,6 +34,8 @@ fn vector_map_is_consistent() {
         LAPIC_THERMAL,
         LAPIC_PERF,
         LAPIC_CMCI,
+        WAKE,
+        SHOOTDOWN,
         LAPIC_ERROR,
         SPURIOUS,
     ];

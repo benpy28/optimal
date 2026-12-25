@@ -7,6 +7,7 @@ use core::cell::Cell;
 
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicU64, Ordering};
+use optimal_sync::Level;
 use optimal_sync::model::{OneCpu, explore, interrupt, reached};
 use optimal_time::freq::Freq;
 use optimal_time::live::Live;
@@ -32,7 +33,7 @@ fn machine() -> Arc<Machine> {
     let ghz = Freq::new(1_000_000_000, 1).unwrap();
     Arc::new(Machine {
         tsc: Tsc(AtomicU64::new(5000)),
-        live: Live::new(Timeline::new(ghz, 5000), ghz),
+        live: Live::new(Level::new(0), Timeline::new(ghz, 5000), ghz),
     })
 }
 

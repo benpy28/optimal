@@ -36,7 +36,7 @@ use optimal_acpi::madt::Madt;
 use optimal_apic::base::{self, Mode, Reason};
 use optimal_apic::eoi::{self, Outcome};
 use optimal_apic::lapic::{self, Delivery, Lvt};
-use optimal_apic::plan::{Inputs, IoApicStatus, NotRouted, Plan, Warning};
+use optimal_apic::plan::{Inputs, IoApicStatus, NotRouted, Plan, Warning, lints};
 use optimal_apic::{ioapic, pic, vectors};
 
 pub mod level;
@@ -48,7 +48,7 @@ use crate::arch::cpu;
 use crate::arch::idt::InterruptFrame;
 use crate::bootinfo::BootInfo;
 use crate::mm::paging::{self, MmioError};
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{IrqSpinLock, Once, order};
 
 /// What firmware left, as found before the kernel touched anything.
 #[derive(Clone, Debug, Default)]
@@ -67,6 +67,8 @@ pub struct Found {
 pub struct Controllers {
     pub lapic: Lapic,
     pub mode: Mode,
+    /// The boot CPU's IA32_APIC_BASE.
+    pub base: u64,
     pub reason: Reason,
     pub lapic_id: u32,
     pub version: lapic::Version,
@@ -99,13 +101,22 @@ pub struct Report {
 
 static STATE: Once<Report> = Once::new();
 /// Serialises IOREGSEL/IOWIN pairs on every I/O APIC.
-static IOAPIC_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+static IOAPIC_LOCK: IrqSpinLock<()> = IrqSpinLock::new(order::IOAPIC, ());
 
 /// The result of [`init`]. Panics before it.
 pub fn controllers() -> Option<&'static Controllers> {
     match &STATE.get()?.setup {
         Setup::On(c) => Some(c),
         Setup::Off { .. } => None,
+    }
+}
+
+/// The firmware's list of interrupt controllers and CPUs, if there is a
+/// usable one.
+pub fn madt() -> Option<&'static Madt> {
+    match crate::acpi::get() {
+        Ok(a) => a.madt.as_ref(),
+        Err(_) => None,
     }
 }
 
@@ -179,6 +190,18 @@ pub fn dispatch(frame: &mut InterruptFrame) {
                 l.eoi();
             }
         }
+        vectors::SHOOTDOWN => {
+            crate::cpus::shootdown::answer();
+            if let Some(l) = lapic {
+                l.eoi();
+            }
+        }
+        // That it came is all: the idle loop looks for the work.
+        vectors::WAKE => {
+            if let Some(l) = lapic {
+                l.eoi();
+            }
+        }
         vectors::LAPIC_ERROR => {
             if let Some(l) = lapic {
                 LAST_ESR.store(l.esr(), Ordering::SeqCst);
@@ -236,6 +259,61 @@ fn eoi_if_in_service(lapic: Option<Lapic>, vector: u8) {
             l.eoi();
         }
     }
+}
+
+/// Set up the local APIC of the CPU this runs on, not the boot CPU, like the
+/// boot CPU's, with the LINT pins the MADT gives it. It must turn out to have
+/// `apic_id`. Interrupts are off and stay off.
+pub fn join(c: &Controllers, apic_id: u32) -> Result<(), String> {
+    let raw = cpu::read_msr(base::MSR);
+    // All CPUs reach their own APIC at the same address. (In x2APIC mode the
+    // address means nothing.)
+    let address = |v: u64| v & !(base::BSP | base::EN | base::EXTD);
+    let own = raw & (base::BSP | base::EN | base::EXTD);
+    let raw = if matches!(c.mode, Mode::XApic) && address(raw) != address(c.base) {
+        // SAFETY: the same mode, at the boot CPU's address.
+        unsafe { cpu::write_msr(base::MSR, own | address(c.base)) };
+        own | address(c.base)
+    } else {
+        raw
+    };
+    let t = base::transition(raw, c.mode).ok_or("no such APIC mode")?;
+    for &w in t.writes() {
+        // SAFETY: each write is one legal IA32_APIC_BASE transition
+        // (optimal_apic::base), keeping every other bit as read.
+        unsafe { cpu::write_msr(base::MSR, w) };
+    }
+    let now = cpu::read_msr(base::MSR);
+    if Mode::of(now) != c.mode {
+        return Err(format!(
+            "its local APIC did not switch to {} (IA32_APIC_BASE {now:#x})",
+            c.mode.name()
+        ));
+    }
+    let id = c.lapic.id();
+    if id != apic_id {
+        return Err(format!("its local APIC says its ID is {id:#x}"));
+    }
+    let none = empty_madt();
+    let madt = madt().unwrap_or(&none);
+    let uid = madt.cpus.iter().find(|m| m.enabled && m.apic_id == id);
+    // What is wrong with the MADT was said when the boot CPU was set up.
+    let [lint0, lint1] = lints(madt, uid.map(|m| m.uid), &mut Vec::new());
+    let version = lapic::Version::decode(c.lapic.read(lapic::VERSION));
+    for (reg, v) in lapic::setup(version, lint0, lint1) {
+        c.lapic.write(reg, v);
+    }
+    for _ in 0..256 {
+        if c.lapic.read_array(lapic::ISR) == [0; 8] {
+            break;
+        }
+        c.lapic.eoi();
+    }
+    if c.eoi == eoi::Mode::Directed {
+        let svr = lapic::svr(vectors::SPURIOUS, true) | lapic::SVR_SUPPRESS_EOI_BROADCAST;
+        c.lapic.write(lapic::SVR, svr);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -410,10 +488,7 @@ pub fn init(info: &BootInfo) -> &'static Report {
 fn setup(info: &BootInfo) -> Report {
     let mut found = Found::default();
     let mut warnings = Vec::new();
-    let madt: Option<&Madt> = match crate::acpi::get() {
-        Ok(a) => a.madt.as_ref(),
-        Err(_) => None,
-    };
+    let madt = madt();
     let opt_out = match crate::acpi::get() {
         Ok(a) => match a.table(b"DMAR").map(|t| Dmar::parse(&t.bytes)) {
             Some(Ok(d)) => d.x2apic_opt_out,
@@ -728,6 +803,7 @@ fn setup(info: &BootInfo) -> Report {
         setup: Setup::On(alloc::boxed::Box::new(Controllers {
             lapic,
             mode,
+            base: now,
             reason,
             lapic_id,
             version,

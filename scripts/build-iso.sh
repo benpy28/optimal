@@ -120,6 +120,13 @@ make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-back.iso" "tscf
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-adjust-neg.iso" "tscfake=adjust-1099511627776"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-adjust-past.iso" "tscfake=adjust+2147483648"
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-tsc-adjust-kept.iso" "tscfake=adjust+2147483647"
+# The other CPUs' TSCs far from the boot CPU's, one that can be put right and
+# one that can't, and CPUs that fail to start (kernel/src/cpus/fake.rs).
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-cpuskew.iso" "tscfake=invariant cpuskew=-123456789"
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-cpuskew-stuck.iso" "tscfake=invariant cpuskew=70000000000,stuck"
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-cpufault-silent.iso" "cpufault=1,silent"
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-cpufault-late.iso" "cpufault=2,late"
+make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-cpufault-stuck.iso" "cpufault=3,stuck"
 # Timer events without the LAPIC timer (kernel/src/timer.rs, notimer=):
 # from the HPET, and with the HPET ruled out too, from the PIT.
 make_iso "$BUILD/optimal-kernel-ktest" "$BUILD/optimal-ktest-notimer-lapic.iso" "notimer=lapic"

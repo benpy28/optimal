@@ -12,32 +12,33 @@
 
 [[module]]
 path = "kernel/src/acpi.rs"
-sha256 = "33dbc4fadb2b1feab67c0498cf8fad3c63b16c5e96aab0dfe47a57d3df87a8d6"
+sha256 = "d85e2c5cec85ba638fe3f2baceabbdc7739f228f093f9f69be7c8e8c794c3103"
 blocks = 2
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/arch/x86_64/apic.rs"
-sha256 = "2459ba4e27feae030bef78864732e8145504dd9eb914fd235d1701d9e98bb65a"
+sha256 = "1bd0a13e591d8c90d6392fdde90bea22398c78ae8bc368700934eb09e6e1c01c"
 blocks = 13
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/arch/x86_64/cpu.rs"
-sha256 = "beff2a94047bd354ac0d152d5f4a47dbe33b3b424a625a24bd91b35a70595e0e"
-blocks = 28
+sha256 = "9668cd5e64058d905bf9ad3127bbcd8b0aa9891d029341c32d8822bac31abca1"
+blocks = 36
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/arch/x86_64/gdt.rs"
-sha256 = "7019a5f74ddef0acb7ae019217418cae677444f8c7822e4777d912ea95873987"
+sha256 = "34d4bed93a1441bb1a510dfb5ae33e15a71b59f4dcbdde061acd7dcf2727a042"
 blocks = 5
+send_sync = ["Sync for Tables"]
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/arch/x86_64/idt.rs"
-sha256 = "104f3d07a4b02f182bb8403cbc5225718ac898646167df3f7c4c787fd6341896"
-blocks = 2
+sha256 = "d60b81c0c8978c8899eb0bc2a7fc8c6c3bae6089ec7b85107a17dd51993649ce"
+blocks = 3
 reviewed = "no"
 
 [[module]]
@@ -48,14 +49,26 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/arch/x86_64/mod.rs"
-sha256 = "c219a35ec54c02447cadc457d99960874a0b5d94e3e82b5c1bb48e83e8c448e9"
-blocks = 2
+sha256 = "17a3b352e9d527580a40d469771f065668b793600d3201fee1228fd5d04ce27e"
+blocks = 7
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/arch/x86_64/percpu.rs"
+sha256 = "523d0e76deea03a6451a44793409466193a384db1ed6a3845183de45f54354dd"
+blocks = 3
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/arch/x86_64/port.rs"
 sha256 = "e57587dfe78b6a96ccd83e81d3effa19e148b78bae23702403f22b5975c9ef71"
 blocks = 7
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/arch/x86_64/start_up.rs"
+sha256 = "e86226340adf4e6bcb0747329803ae11bda0d61a7c224a02148bcd2ed5226917"
+blocks = 6
 reviewed = "no"
 
 [[module]]
@@ -78,20 +91,38 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/console.rs"
-sha256 = "7096f0b1d45416ee0e7f52e73fd9cc6165db0209d4bf21fd6b90c97ff6f6cfdf"
+sha256 = "15e64f0d3ef146e0838ade227d74a16d5760f7a77187d888c7da1d93e59bdf4e"
 blocks = 4
 send_sync = ["Sync for Exclusive"]
 reviewed = "no"
 
 [[module]]
+path = "kernel/src/cpus/setup.rs"
+sha256 = "11640990e30109bdd7978aaf0c4c7843f6a59c75db83d3347122391783508a3f"
+blocks = 4
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/cpus/tests.rs"
+sha256 = "e49fd0c65d93fb08a010daa0f15a21c011484f6b6200d4dcfb2635a16844d175"
+blocks = 6
+reviewed = "no"
+
+[[module]]
+path = "kernel/src/cpus.rs"
+sha256 = "aa116ede59c802f0414893690bc48ce527e60a352a45711cd7af68ab60fdbe17"
+blocks = 1
+reviewed = "no"
+
+[[module]]
 path = "kernel/src/crashtest.rs"
-sha256 = "a043fb721baa505174334f98910878a1bb3a20bfda52234cbd4df1bd82876f71"
+sha256 = "91b68bf14897a7bb656e55bf1264ccb47c9620a8900bde1138afe05ccdeeec72"
 blocks = 1
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/dma/buffer.rs"
-sha256 = "75cc1acd1d7e33f06875504b6bc880519c8cc8be5712ffeca3723b7ab073beab"
+sha256 = "b4d79794be99e9da967c6480596b58bb4e6373fad56c021cd01e29b2771fa1cd"
 blocks = 3
 reviewed = "no"
 
@@ -127,13 +158,13 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/iommu.rs"
-sha256 = "b3e3f7ce80fbfdd0cdbfd34e045cc0a40e0ba8922c2ea8d7678d852693f6fc3c"
+sha256 = "c686c8a9818aec2331c687bbd1df24eef31e36f7c6abeb286ae9fa4ea2bc858e"
 blocks = 2
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/irq/level.rs"
-sha256 = "b9e442aa1aa24ff6e037f192b42235f07e1e4020f17c3e2d4cc03a67fb15e985"
+sha256 = "61c52c9478f013554b2ec1584eb04c01d73aed469d7c0b42ae792cde6556f64c"
 blocks = 1
 reviewed = "no"
 
@@ -145,8 +176,8 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/irq.rs"
-sha256 = "944ccc9910ecc406fcbd8f4efe4620fd73aa5e0d05a0a3f9a1353e9079301325"
-blocks = 3
+sha256 = "fec8fd0ef958a11d163910f745065b5b3e2aed2a779ce1aee622969eff6471e2"
+blocks = 5
 reviewed = "no"
 
 [[module]]
@@ -163,7 +194,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/main.rs"
-sha256 = "ed88061ff204d3eff93218fb0fc35f4fddaa675921f415211b4ba45ace0e5184"
+sha256 = "39294077009bcf112efd248569dbfeedc601d96f89ab1e8e182332bb7db9dd15"
 blocks = 3
 reviewed = "no"
 
@@ -175,19 +206,19 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/microcode.rs"
-sha256 = "56f9efe569d22613c1a91535d128303ee762d1d7668eac8d237db132d98cc1a8"
+sha256 = "527ab27139de85149db5a3c92f6d7f8908adabe45a7117f43db34c18f618c421"
 blocks = 4
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/mm/frames.rs"
-sha256 = "5df18f5ab94d791c92ad2256aba637a2cdbad4dbecf54731dcbc1f6dec649cb3"
+sha256 = "f9bb38ae18f9792d6bfd94a816d4ffa8b4186a5b32c3aa24907276851eff7ad6"
 blocks = 3
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/mm/heap.rs"
-sha256 = "62d41f3c77407964eaba983fab6cb7fba98fa714bdbc5a4230804bcd5c946795"
+sha256 = "d94aeff44b02e56c09d71d82266cf68fee84de7fa33952e90074fd66fe458f3d"
 blocks = 13
 reviewed = "no"
 
@@ -204,14 +235,20 @@ blocks = 4
 reviewed = "no"
 
 [[module]]
+path = "kernel/src/mm/paging/tables.rs"
+sha256 = "ecc22681e3047f878f0687fafb6e14689ae854584ba59a842a2bcdccb1e843b6"
+blocks = 5
+reviewed = "no"
+
+[[module]]
 path = "kernel/src/mm/paging.rs"
-sha256 = "c9358380101b9a476be8b0c439f8ad3a7144068e66fc79220eafc8d0ea1c2026"
-blocks = 8
+sha256 = "8a9ec9de0560fa6a189d0e036f5dab8c473ea1d5a9c280512c79aeb4c1fdabdb"
+blocks = 4
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/mm/paging_tests.rs"
-sha256 = "ce5b8083819412609668becc1b37aaf9218343764598baed5074f13efd0d6ec4"
+sha256 = "908895464019e44e5ea63cc4b06cccb4089cd96fb3d6ac6d6b0d10ae1b767fca"
 blocks = 1
 reviewed = "no"
 
@@ -229,7 +266,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/pci.rs"
-sha256 = "d5ab6d19cd6b029c3ef08c52f8aa4c6957e945111b61ea611ad245daceab1fe3"
+sha256 = "35e76806c2531eb7cf76c27e521784258f9539480f748322293b12db31f680ad"
 blocks = 8
 reviewed = "no"
 
@@ -241,7 +278,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/tests.rs"
-sha256 = "145713160ee269edbb8fbe2f77449189d4996401d92a75e15366e4169d0c6911"
+sha256 = "d736e1d77e2be867f2a4026492c15afda4681abd60fd03cb7afae577edbeda7f"
 blocks = 8
 reviewed = "no"
 
@@ -253,13 +290,13 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/time.rs"
-sha256 = "1ed395491603cbf59545c2c4e7596e2e812eed859894934762628653efd1eef0"
+sha256 = "f1d644cabf13eb3bec6cd1123bffd8f449108ac3e4fd2789e297da6d9f9b9831"
 blocks = 6
 reviewed = "no"
 
 [[module]]
 path = "kernel/src/timer.rs"
-sha256 = "4fa66ae453fe2bf24fb0939a7918777e500f840e67afb5410de7d6f25ba912e8"
+sha256 = "b5e4266657d3b13ac9bfb092db997775d02303e0f15044c397e2d4ad047caae2"
 blocks = 5
 reviewed = "no"
 
@@ -278,7 +315,7 @@ reviewed = "no"
 
 [[module]]
 path = "crates/sync/src/spin.rs"
-sha256 = "66dc5f308b42cd9aded55d03d77d3d8f957b394768839274e33b5d81b76387de"
+sha256 = "7372a2ef08a7f29495c6ab0791efd94e84324a8354867750ccf97731eea545d5"
 blocks = 2
 send_sync = ["Sync for IrqSpinLock", "Send for IrqSpinLock"]
 reviewed = "no"

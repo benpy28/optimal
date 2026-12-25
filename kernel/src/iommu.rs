@@ -35,7 +35,7 @@ use crate::arch::Mmio;
 use crate::bootinfo::{BootInfo, Kind as MemoryKind};
 use crate::dma::{Dma, Keep};
 use crate::mm::paging;
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{IrqSpinLock, Once, order};
 
 mod amd;
 pub mod domains;
@@ -678,16 +678,19 @@ pub fn block(info: &BootInfo, dma: &Dma) -> &'static Blocking {
         };
         done.append(&mut mine);
         units.push(match on {
-            Ok(live) => Some(IrqSpinLock::new(Blocked {
-                live,
-                faults: 0,
-                overflows: 0,
-                meter: Meter::default(),
-                floods: 0,
-                flooded: false,
-                #[cfg(feature = "ktest")]
-                last: None,
-            })),
+            Ok(live) => Some(IrqSpinLock::new(
+                order::IOMMU_UNIT,
+                Blocked {
+                    live,
+                    faults: 0,
+                    overflows: 0,
+                    meter: Meter::default(),
+                    floods: 0,
+                    flooded: false,
+                    #[cfg(feature = "ktest")]
+                    last: None,
+                },
+            )),
             Err(e) => {
                 warnings.push(format!("unit {n} not turned on: {e}"));
                 None

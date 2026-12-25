@@ -220,6 +220,43 @@ pub fn unrouted(destination: u8) -> Redirection {
     }
 }
 
+/// The LINT0 and LINT1 entries of the CPU with ACPI processor UID `uid`, if
+/// the MADT lists it: NMI where the MADT says so for it or for all CPUs, else
+/// masked.
+pub fn lints(madt: &Madt, uid: Option<u32>, warnings: &mut Vec<Warning>) -> [Lvt; 2] {
+    let mut lint = [Lvt::masked(vectors::UNROUTED); 2];
+    let mut chosen: [Option<Polarity>; 2] = [None; 2];
+    for n in madt
+        .lapic_nmis
+        .iter()
+        .filter(|n| n.uid.is_none() || (uid.is_some() && n.uid == uid))
+    {
+        let l = usize::from(n.lint & 1);
+        if let Some(first) = chosen[l] {
+            if polarity_low(first) != polarity_low(n.polarity) {
+                warnings.push(Warning::LintConflict { lint: l as u8 });
+            }
+            continue;
+        }
+        chosen[l] = Some(n.polarity);
+        match polarity_low(n.polarity) {
+            // NMI through a LINT pin is always edge sensitive and its
+            // vector is ignored (SDM 11.5.1), so trigger is not used.
+            Some(active_low) => {
+                lint[l] = Lvt {
+                    vector: 0,
+                    delivery: lapic::Delivery::Nmi,
+                    active_low,
+                    level: false,
+                    masked: false,
+                }
+            }
+            None => warnings.push(Warning::LintReservedFlags { lint: l as u8 }),
+        }
+    }
+    lint
+}
+
 impl Plan {
     pub fn build(inp: Inputs<'_>) -> Plan {
         let madt = inp.madt;
@@ -386,37 +423,7 @@ impl Plan {
             }),
             Some(_) => {}
         }
-        let uid = bsp.map(|c| c.uid);
-        let mut lint = [Lvt::masked(vectors::UNROUTED); 2];
-        let mut chosen: [Option<Polarity>; 2] = [None; 2];
-        for n in madt
-            .lapic_nmis
-            .iter()
-            .filter(|n| n.uid.is_none() || (uid.is_some() && n.uid == uid))
-        {
-            let l = usize::from(n.lint & 1);
-            if let Some(first) = chosen[l] {
-                if polarity_low(first) != polarity_low(n.polarity) {
-                    warnings.push(Warning::LintConflict { lint: l as u8 });
-                }
-                continue;
-            }
-            chosen[l] = Some(n.polarity);
-            match polarity_low(n.polarity) {
-                // NMI through a LINT pin is always edge sensitive and its
-                // vector is ignored (SDM 11.5.1), so trigger is not used.
-                Some(active_low) => {
-                    lint[l] = Lvt {
-                        vector: 0,
-                        delivery: lapic::Delivery::Nmi,
-                        active_low,
-                        level: false,
-                        masked: false,
-                    }
-                }
-                None => warnings.push(Warning::LintReservedFlags { lint: l as u8 }),
-            }
-        }
+        let lint = lints(madt, bsp.map(|c| c.uid), &mut warnings);
 
         Plan {
             ioapics,

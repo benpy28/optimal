@@ -14,10 +14,13 @@ use core::arch::asm;
 
 use crate::println;
 
+mod cpus;
+use cpus::{elsewhere, everywhere};
+
 /// A higher-half address nothing is ever mapped at.
 const UNMAPPED: u64 = crate::mm::paging::NEVER_MAPPED;
 
-/// Recurse with a 1 KiB frame until the boot stack runs into its guard page.
+/// Recurse with a 1 KiB frame until the stack runs into its guard page.
 #[inline(never)]
 fn recurse(depth: u64) -> u64 {
     let mut pad = [0u8; 1024];
@@ -41,12 +44,25 @@ pub fn run_early(name: &str) {
     }
 }
 
+pub fn run(name: &str) {
+    println!("OPTIMAL: crashtest {name}");
+    match name {
+        "other_cpu_panic" => elsewhere(|| panic!("deliberate panic on another CPU")),
+        "other_cpu_page_fault" => elsewhere(|| fault("page_fault_read")),
+        "other_cpu_double_fault" => elsewhere(|| fault("double_fault")),
+        "other_cpu_stack_overflow" => elsewhere(|| fault("stack_overflow")),
+        "every_cpu_panic" => everywhere(),
+        "breakpoint_then_halt" => return fault(name),
+        name => fault(name),
+    }
+    println!("OPTIMAL: crashtest {name} did NOT fault");
+}
+
 #[allow(
     clippy::multiple_unsafe_ops_per_block,
     reason = "one reason covers every arm: they crash"
 )]
-pub fn run(name: &str) {
-    println!("OPTIMAL: crashtest {name}");
+fn fault(name: &str) {
     // SAFETY: (all arms) each one deliberately executes a faulting
     // instruction; the exception handler reports it and halts, so control
     // never returns into an invalid state.
@@ -60,7 +76,6 @@ pub fn run(name: &str) {
                 asm!("int3");
                 let n = crate::arch::idt::BREAKPOINTS.load(core::sync::atomic::Ordering::SeqCst);
                 println!("OPTIMAL: breakpoint returned, count {n}");
-                return;
             }
             // Memory faults use raw instructions rather than Rust pointer
             // reads, so the compiler can't treat them as undefined behaviour
@@ -150,5 +165,4 @@ pub fn run(name: &str) {
             other => println!("OPTIMAL: unknown crashtest {other}"),
         }
     }
-    println!("OPTIMAL: crashtest {name} did NOT fault");
 }

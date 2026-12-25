@@ -58,6 +58,11 @@ pub mod vectors {
     pub const LAPIC_THERMAL: u8 = 0xF1;
     pub const LAPIC_PERF: u8 = 0xF2;
     pub const LAPIC_CMCI: u8 = 0xF3;
+    /// To another CPU: there is work for it.
+    pub const WAKE: u8 = 0xFC;
+    /// To another CPU: flush pages from the TLB (optimal_cpu::shootdown).
+    /// Above everything but errors, as someone waits for the answer.
+    pub const SHOOTDOWN: u8 = 0xFD;
     /// Local APIC error interrupt.
     pub const LAPIC_ERROR: u8 = 0xFE;
     /// Spurious interrupt vector. The low four bits are all ones because

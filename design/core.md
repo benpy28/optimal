@@ -235,6 +235,41 @@ in `core-crypto`, proof target 14 from Phase 3.
 | Panics | see the panic policy below |
 | Allocation failure | the kernel's allocation APIs are fallible (`try_new`, `try_reserve`); the infallible ones are unavailable outside the core, so a component can't abort the kernel by running out of memory |
 
+## The other CPUs, as built
+
+- The kernel starts them itself, with INIT and start-up interrupts, from the
+  CPUs the MADT lists. It doesn't use the bootloader's service for that,
+  because waking from sleep needs the same code. The INIT goes out as soon as
+  the local APIC works; the CPUs are then started one at a time, before a
+  clock is chosen. One at a time, because no thread of a core may run anything
+  else while another loads the core's microcode.
+- A new CPU goes from real mode to long mode on one page below 640 KiB, which
+  only the start-up page tables map, read-only and executable. Those tables
+  share the kernel's half and are freed, and the page erased, once the last CPU
+  is up.
+- Each CPU has its own GDT, TSS, and four 16 KiB stacks (normal, double fault,
+  NMI, machine check), each with a guard page, at a random 1 GiB step of its own.
+  GS points to its per-CPU data. The preemption tokens of the table above come
+  with the scheduler; until then nothing is preempted or moved.
+- Before it counts, a CPU gets its microcode, must have every feature the boot
+  CPU has that the page tables and protections use, and gets the boot CPU's
+  memory types (MTRRs) if its own differ. A CPU that doesn't answer in 1 s,
+  isn't ready in 10 s, or lacks a feature is left out with a warning, and the
+  kernel runs on the others.
+- The TSC is the clock only if every CPU's is in step with the boot CPU's: the
+  two pass a turn back and forth, each reading its counter after the other's
+  reading, so a counter that is behind shows as a negative step. One
+  that is out of step is put right with IA32_TSC_ADJUST and compared again.
+  If that fails, the clock is the HPET or the ACPI timer.
+- A page unmapped from the kernel's half is flushed on every CPU,
+  by an interrupt, before the call returns. A CPU that waits for a lock, or for
+  another CPU, with interrupts off answers such requests while it waits.
+- The first CPU to crash stops the others with an NMI, waits for them a second
+  at most, and writes the one report, which names it.
+- Every lock has a level (`kernel/src/sync.rs`), and a CPU takes only locks of a
+  level above all it holds. The kernel's test builds check that at every lock,
+  and that interrupts stay off until the last is released.
+
 ## Panic policy
 
 Rust's panic strategy is one per binary, and unwinding in a `no_std` kernel

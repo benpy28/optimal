@@ -32,7 +32,7 @@ use optimal_pci::addr::Bdf;
 
 use super::memory::Pages;
 use super::{Allowed, BLOCKING, Live, get, requesters};
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, order};
 
 /// A group's domain.
 struct Shared {
@@ -47,7 +47,7 @@ struct Shared {
 }
 
 /// Locked before any unit.
-static DOMAINS: IrqSpinLock<Vec<Shared>> = IrqSpinLock::new(Vec::new());
+static DOMAINS: IrqSpinLock<Vec<Shared>> = IrqSpinLock::new(order::IOMMU_DOMAINS, Vec::new());
 
 /// Which one a device is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

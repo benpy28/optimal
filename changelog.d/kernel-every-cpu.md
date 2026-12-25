@@ -1,0 +1,5 @@
+- Kernel: every CPU core the firmware lists is started, by the kernel's own start-up code. Each has its own tables, guarded stacks and per-CPU data, gets its microcode and the boot CPU's memory types, and is left out with a warning if it doesn't answer, hangs or lacks a feature.
+- Kernel: the time-stamp counters of all CPUs are compared, and put in step where the CPU allows it. If one stays out, the clock is the HPET or the ACPI timer.
+- Kernel: unmapping a page flushes it on every CPU; a crash on any CPU stops the others and gives one report, which names the CPU; lines printed by several CPUs don't mix.
+- Kernel: every lock has a level, and test builds stop when one is taken out of order.
+- Tests: 28 host tests and two loom models for the new crate `optimal-cpu`, kernel tests on every CPU, five crash tests on other CPUs, and CPUs that never answer, answer late, hang, or have counters far out of step.

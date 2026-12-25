@@ -133,7 +133,7 @@ form.
   single-CPU interrupt re-entry models (the LAPIC timer and the clocksource
   watchdog handlers preempting the code they share data with) and the
   target 1 walker thread, whose model has the cover state "the walker
-  changed an A/D bit"; multi-CPU models start in Phase 2. As built (1c):
+  changed an A/D bit"; multi-CPU models start in Phase 2 (so far: the comparison of two CPUs' counters, and the TLB shootdown request, in `crates/cpu`). As built (1c):
   the kernel's `IrqSpinLock`, `Once` and sequence lock are in `crates/sync`,
   and the clock that the timer's handler changes under its readers
   (refinement and fallback) is in `crates/time/src/live.rs`, both shipped and

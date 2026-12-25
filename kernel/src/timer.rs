@@ -68,7 +68,7 @@ use optimal_time::watchdog as wd;
 use crate::arch::apic::Lapic;
 use crate::arch::cpu;
 use crate::clock;
-use crate::sync::{IrqSpinLock, Once};
+use crate::sync::{IrqSpinLock, Once, order};
 use crate::time::watchdog::Poll;
 use crate::time::{self, Counter, Time};
 
@@ -288,17 +288,20 @@ struct Armed {
     pit: bool,
 }
 
-static ARMED: IrqSpinLock<Armed> = IrqSpinLock::new(Armed {
-    deadline: None,
-    housekeeping: None,
-    refine: None,
-    watchdog: None,
-    hw: None,
-    periodic: false,
-    rates: Rates::NONE,
-    hpet: None,
-    pit: false,
-});
+static ARMED: IrqSpinLock<Armed> = IrqSpinLock::new(
+    order::TIMER,
+    Armed {
+        deadline: None,
+        housekeeping: None,
+        refine: None,
+        watchdog: None,
+        hw: None,
+        periodic: false,
+        rates: Rates::NONE,
+        hpet: None,
+        pit: false,
+    },
+);
 
 /// The expiry hook, a `fn(u64)` as usize; 0 for none.
 static HOOK: AtomicUsize = AtomicUsize::new(0);

@@ -6,7 +6,9 @@ use optimal_mm::paging::{ADDR_MASK, Cache, Flags, PageSize};
 use crate::arch::cpu;
 use crate::bootinfo::{self, Kind};
 use crate::ktest;
-use crate::mm::paging::{self, DIRECT_REGION, STACK_REGION, kernel_sections, layout, translate};
+use crate::mm::paging::{
+    self, DIRECT_REGION, STACK_REGION, Stacks, kernel_sections, layout, translate,
+};
 
 const GIB: u64 = 1 << 30;
 
@@ -131,8 +133,9 @@ ktest!(boot_stack_has_an_unmapped_guard_page, {
     assert_eq!(l.boot_stack_guard % GIB, 0);
     assert!(STACK_REGION.0 <= l.boot_stack_guard && l.boot_stack_top < STACK_REGION.1);
     assert!(translate(l.boot_stack_guard).is_none());
-    assert!(paging::in_stack_guard(l.boot_stack_guard + 8));
-    assert!(!paging::in_stack_guard(l.boot_stack_guard + PAGE_SIZE));
+    let stacks = Stacks::boot([0; 3]);
+    assert_eq!(stacks.guard_page_of(l.boot_stack_guard + 8), Some("boot"));
+    assert_eq!(stacks.guard_page_of(l.boot_stack_guard + PAGE_SIZE), None);
     let bottom = l.boot_stack_guard + PAGE_SIZE;
     for v in (bottom..l.boot_stack_top).step_by(PAGE_SIZE as usize) {
         let t = translate(v).expect("boot stack page unmapped");
@@ -206,9 +209,9 @@ ktest!(limine_direct_map_is_gone, {
 });
 
 ktest!(locks_restore_the_interrupt_state, {
-    use crate::sync::IrqSpinLock;
-    static L1: IrqSpinLock<u32> = IrqSpinLock::new(0);
-    static L2: IrqSpinLock<u32> = IrqSpinLock::new(0);
+    use crate::sync::{IrqSpinLock, order};
+    static L1: IrqSpinLock<u32> = IrqSpinLock::new(order::TEST, 0);
+    static L2: IrqSpinLock<u32> = IrqSpinLock::new(order::TEST_INNER, 0);
     let before = cpu::interrupts_enabled();
     {
         let mut a = L1.lock();

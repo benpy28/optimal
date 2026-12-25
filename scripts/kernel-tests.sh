@@ -40,6 +40,8 @@ for fw in "${firmwares[@]}"; do
         # clean too.
         if grep -qE "OPTIMAL: ktest [0-9]+ passed, 0 failed" "$log" && ! grep -qE "KTEST FAIL|KERNEL PANIC|EXCEPTION" "$log" &&
             grep -qE "^microcode: .*; 0 warnings$" "$log" &&
+            grep -qE "^cpus: $smp of $smp online(; time-stamp counters in step within [0-9]+ ns)?; 0 warnings$" "$log" &&
+            [ "$(grep -cE "^ktest: CPU [0-9]+ prints line [0-4] of 5, all of it$" "$log")" -eq $((smp * 5)) ] &&
             grep -qE "^interrupts: on; 0 warnings$" "$log" && grep -qE "^time: reference hpet .*; 0 warnings$" "$log" &&
             grep -qE "^timer: lapic [0-9.]+ MHz .*; events (tsc-deadline|lapic one-shot); .*; 0 warnings$" "$log" &&
             grep -qE "^refine: .*; 0 warnings$" "$log" && grep -qE "^watchdog: .*; 0 warnings$" "$log" &&
@@ -48,7 +50,7 @@ for fw in "${firmwares[@]}"; do
         fi
         check "$name" "$log" "$ok"
         grep "^microcode:" "$log" 2>/dev/null | sed 's/^/    /'
-        grep -E "^(timer?|refine|watchdog|eoi|level|pci|iommu|dma):" "$log" 2>/dev/null | sed 's/^/    /'
+        grep -E "^(cpus|timer?|refine|watchdog|eoi|level|pci|iommu|dma):" "$log" 2>/dev/null | sed 's/^/    /'
         grep "KTEST PASS" "$log" 2>/dev/null | sed 's/^/    /'
 
         # Crash tests: the report must name the right fault and the kernel must halt.
@@ -57,14 +59,7 @@ for fw in "${firmwares[@]}"; do
             log="$LOGDIR/$name.log"
             run_qemu "build/crash-$test.iso" "$log" "$fw" q35 512M "$smp" "$TIMEOUT"
             ok=no
-            if grep -qF "${CRASHTESTS[$test]}" "$log" 2>/dev/null && ! grep -q "did NOT fault" "$log"; then
-                ok=yes
-            fi
-            # A report traces the calls back to where boot began: the test,
-            # run(), and the boot code that called it.
-            if [ "$test" = divide ] && ! grep -qE "^  #2 +0x[0-9a-f]{16}  image \+ 0x[0-9a-f]+$" "$log"; then
-                ok=no
-            fi
+            if crash_ok "$test" "$log" "$smp"; then ok=yes; fi
             check "$name" "$log" "$ok"
         done
     done

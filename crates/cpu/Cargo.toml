@@ -1,0 +1,29 @@
+[package]
+name = "optimal-cpu"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "What the Optimal kernel decides about the machine's CPUs: descriptor tables, which CPUs to start and with what, whether their time-stamp counters are in step, and TLB shootdown. Safe Rust with no hardware access, written from the Intel SDM and the AMD APM, and tested on the host."
+
+[dependencies]
+# The MADT's list of CPUs.
+optimal-acpi = { path = "../acpi" }
+# Only the loom models use it. (It isn't a dev-dependency because cargo-mutants,
+# which tests a copy of the crate, finds paths only here.)
+optimal-sync = { path = "../sync" }
+
+[dev-dependencies]
+# Property-based testing (MIT OR Apache-2.0).
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+# Explores the interleavings of threads (MIT). Only in builds with
+# `--cfg loom`, never in the kernel.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[lints.cargo]
+# optimal-sync, above.
+unused_dependencies = "allow"

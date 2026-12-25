@@ -4,3 +4,7 @@
 # models. Whether it still finds bugs is what the seeded ones in proofs.toml
 # check.
 exclude_globs = ["src/model.rs"]
+
+# Equivalent: `taking` has just refused a level that is held already, so the
+# bit it sets is always clear.
+exclude_re = ["replace \\| with \\^ in Held::taking"]

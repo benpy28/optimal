@@ -50,7 +50,7 @@ use super::{Controllers, HANDLERS, IOAPIC_LOCK, change_pin, controllers};
 use crate::arch::apic::{IoApicRegs, Lapic};
 use crate::arch::idt::InterruptFrame;
 use crate::iommu;
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, order};
 
 /// Extra reads after an EOI register write or a toggle before the next
 /// method is tried. An I/O APIC on the far side of a chipset bus may show
@@ -133,7 +133,7 @@ const HELD: u8 = 1;
 const STUCK: u8 = 2;
 
 /// Serialises claims and releases.
-static CLAIM: IrqSpinLock<()> = IrqSpinLock::new(());
+static CLAIM: IrqSpinLock<()> = IrqSpinLock::new(order::LEVEL_CLAIM, ());
 
 /// Remote IRRs found set and cleared, by method, and pins left stuck,
 /// since boot (setup's own sweep included).
