@@ -121,7 +121,7 @@ written own/effective (for example "P/T" or "T/T")
 The kernel boots, handles its exceptions, manages memory, keeps time, blocks devices with the IOMMU and draws its own console, but the list above isn't finished. Work on Phase 2 starts before all of it is, and Phase 1 isn't called done until this list is empty. `scripts/core-rules.py` holds the two ratchets named here, which may only shrink.
 - **Shipped image:** its Limine isn't signed, because there is no release key, so on a PC it boots only with Secure Boot off. The signed chain is tested with throwaway keys.
 - **KASLR and boot time:** no entropy estimate comes from a real PC. The 300 ms bound is measured in CI on shared machines, which only shows that it is within reach; the gate asks for the dedicated KVM host.
-- **Hostile device:** DMA across the firmware hand-off, and the boot DMA window report.
+- **Boot DMA window:** the kernel names it, but where the firmware left an IOMMU on it doesn't check what that lets through.
 - **Proofs:** Kani runs on `crates/mm` only, so target 10 and most of target 3a are open; Miri runs on `crates/sync` only; target 3c has no compile-fail tests; there is no axiom ledger.
 - **AML:** no interpreter, so no PCI config filter and no hostile DSDT test. Nothing in Phase 2 needs it.
 - **The core's rules:** the kernel isn't split into the `core-*` crates; 25 of its modules are still excused from the panic lints; the crates in `crates/` other than `core-sync`, and Optimal Boot, don't have the tier-0 lints; nobody but the author has reviewed a module in the unsafe inventory; `cargo-vet` isn't set up; `design/crates.toml` doesn't exist.

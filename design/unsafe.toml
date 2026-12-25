@@ -109,7 +109,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/iommu/hostile.rs"
-sha256 = "f634794ead3f4a3b7553a4eda477b4268e6845b68ba187a36d76b30e46d4f439"
+sha256 = "dc0bb70f118e6c8f1a7bde30aceabed12989d92a8cc02653b2df6a67869d53e5"
 blocks = 4
 reviewed = "no"
 
@@ -127,7 +127,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/iommu.rs"
-sha256 = "f1f12feaf3173ce09f3b36c71811f3a44f33bce8663e60ae40b3709e64d3ee7a"
+sha256 = "b3e3f7ce80fbfdd0cdbfd34e045cc0a40e0ba8922c2ea8d7678d852693f6fc3c"
 blocks = 2
 reviewed = "no"
 
@@ -163,7 +163,7 @@ reviewed = "no"
 
 [[module]]
 path = "kernel/src/main.rs"
-sha256 = "008328b1f1269f8ab9db93621488929de1222f6dd0426e4a5a1c67dfa35e4fa0"
+sha256 = "ed88061ff204d3eff93218fb0fc35f4fddaa675921f415211b4ba45ace0e5184"
 blocks = 3
 reviewed = "no"
 
@@ -473,7 +473,7 @@ reviewed = "no"
 
 [[module]]
 path = "bootloader/quirk/src/main.rs"
-sha256 = "ee62f3f049d72dd52d2d8558911c4b093cca919f622eecad7b41df7906a09faf"
-blocks = 38
+sha256 = "9166c3e81027e6f3e56820acd3a67c4a662646f19201076d3c466c8cfb42de45"
+blocks = 44
 send_sync = ["Sync for Shared"]
 reviewed = "no"

@@ -849,6 +849,22 @@ scenario "hostile-amd" "boot:$HOSTILE_AMD && ^iommu 0: .*; stopped 0000:00:08\.0
 QEMU_HOSTILE='"bus":"rp"'
 scenario "hostile-intel-root-port" "boot:$HOSTILE_UNIT; .* stopped 0000:01:00\.0\$" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO" "${PORT[@]}"
 scenario "hostile-amd-root-port" "boot:$HOSTILE_AMD" "$HOSTILE" bios "$Q35_SPLIT" 512M 2 60 kvm -- -device amd-iommu,intremap=on,dma-remap=on "${PORT[@]}"
+# The same device already at work when the kernel gets there: the quirk
+# injector starts it in the firmware, and it writes to one page about 2000
+# times a second, through ExitBootServices and the kernel's start, until its
+# writes stop landing. The kernel names the time it was open.
+if has_uefi && [ -f "$QUIRK_EFI" ]; then
+    HANDOFF="$QDIR/hostile-handoff.img"
+    CMDLINE="hostile=handoff" quirk_img hostile-handoff hostile-dma
+    LANDED="$(quirk_lines hostile-dma) && ^iommu: blocking DMA with 1 of 1 units; 0 devices .*; 0 warnings\$ && ^dma: .*, 0 exposed; 0 warnings\$ && ^hostile: [1-9][0-9]* writes landed before the kernel stopped it, none of [1-9][0-9]* since\$ && ^boot DMA window: open until [0-9]+ ms after the kernel's entry; the firmware left 1 of 1 units off\$"
+    QEMU_HOSTILE='"addr":"8"'
+    scenario "hostile-handoff-intel" "boot:$LANDED" "$HANDOFF" uefi "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO"
+    scenario "hostile-handoff-intel-scalable" "boot:$LANDED" "$HANDOFF" uefi "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO,x-scalable-mode=on,aw-bits=48"
+    scenario "hostile-handoff-amd" "boot:$LANDED" "$HANDOFF" uefi "$Q35_SPLIT" 512M 2 60 kvm -- -device amd-iommu,intremap=on,dma-remap=on
+    scenario "hostile-handoff-no-iommu" "boot:$(quirk_lines hostile-dma) && ^hostile: with no IOMMU, its bus mastering is all that stops it\$ && ^boot DMA window: open; with no IOMMU" "$HANDOFF" uefi q35 512M 2 60 kvm
+    QEMU_HOSTILE='"bus":"rp"'
+    scenario "hostile-handoff-root-port" "boot:$LANDED" "$HANDOFF" uefi "$Q35_SPLIT" 512M 2 60 kvm -- -device "$VTD_VFIO" "${PORT[@]}"
+fi
 QEMU_HOSTILE=""
 # Units that firmware left on (iommudirt=, kernel/src/iommu/dirt.rs): the
 # device writes RAM through the firmware's tables, and after the kernel took

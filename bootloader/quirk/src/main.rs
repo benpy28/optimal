@@ -35,6 +35,13 @@
 //! the real SetVariable is put back (the OS may call it at runtime, after
 //! our image's memory is gone).
 //!
+//! `hostile-dma` leaves a device at work: the first PCI function that is
+//! scripts/hostile-device.py gets a page of reserved memory, bus mastering on
+//! it and the bridge above it, and the order to write to that page for ever.
+//! It starts before the next loader does, so it goes on through
+//! ExitBootServices and into the kernel. The word counts as applied only if
+//! writes were still landing after ExitBootServices.
+//!
 //! `hang` stops the CPU at the end of the ExitBootServices hook, so a
 //! loader update that hangs there can be tested.
 //!
@@ -58,6 +65,8 @@ use optimal_boot_core::devpath;
 
 /// EfiACPIReclaimMemory (UEFI 2.10, Table 7.10).
 const ACPI_RECLAIM_MEMORY: u32 = 9;
+/// EfiReservedMemoryType: no loader or kernel may use it.
+const RESERVED_MEMORY: u32 = 0;
 
 /// One kind of firmware sloppiness. The words are what QUIRKS.TXT holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,9 +126,12 @@ enum Quirk {
     /// The machine hangs right after ExitBootServices, as under a broken
     /// loader or kernel.
     Hang,
+    /// scripts/hostile-device.py writing to a page of reserved memory from
+    /// before the next loader on, with nothing told to stop it.
+    HostileDma,
 }
 
-const ALL: [(Quirk, &str); 19] = [
+const ALL: [(Quirk, &str); 20] = [
     (Quirk::Pic, "pic"),
     (Quirk::Ioapic, "ioapic"),
     (Quirk::Lapic, "lapic"),
@@ -139,6 +151,7 @@ const ALL: [(Quirk, &str); 19] = [
     (Quirk::AcpiMcfgSplit, "acpi-mcfg-split"),
     (Quirk::SetvarFail, "setvar-fail"),
     (Quirk::Hang, "hang"),
+    (Quirk::HostileDma, "hostile-dma"),
 ];
 
 /// Optimal Boot's vendor GUID (`loader/src/slots.rs`).
@@ -213,6 +226,56 @@ fn inb(port: u16) -> u8 {
 fn outb(port: u16, v: u8) {
     // SAFETY: as inb; writes go only to COM1 and the PIC mask registers.
     unsafe { asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack)) };
+}
+
+/// One PCI configuration register, by the legacy ports (segment 0).
+fn pci_select(id: u32, at: u32) {
+    // SAFETY: selects a register; nothing else runs that uses the ports.
+    unsafe {
+        asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") 1 << 31 | id << 8 | at, options(nomem, nostack))
+    };
+}
+
+fn pci_read(id: u32, at: u32) -> u32 {
+    pci_select(id, at);
+    let v: u32;
+    // SAFETY: reading configuration space has no effect on memory.
+    unsafe { asm!("in eax, dx", in("dx") 0xcfcu16, out("eax") v, options(nomem, nostack)) };
+    v
+}
+
+fn pci_write(id: u32, at: u32, v: u32) {
+    pci_select(id, at);
+    // SAFETY: only command registers are written, to turn on decoding and bus
+    // mastering, and the one device this starts writes to a page of ours.
+    unsafe { asm!("out dx, eax", in("dx") 0xcfcu16, in("eax") v, options(nomem, nostack)) };
+}
+
+/// Starts the hostile device on `page` and returns where its registers are.
+fn start_hostile(page: u64) -> Option<u64> {
+    let ids = || (0..32u32 << 8).filter(|id| pci_read(*id, 0) != u32::MAX);
+    let device = ids().find(|id| pci_read(*id, 0) == 0x0b57_1234)?;
+    for id in ids() {
+        // The bridges on the way to it: header type 1, and its bus below.
+        let buses = pci_read(id, 0x18);
+        let on_the_way = pci_read(id, 0x0c) >> 16 & 0x7f == 1
+            && (buses >> 8 & 0xff..=buses >> 16 & 0xff).contains(&(device >> 8));
+        if on_the_way || id == device {
+            pci_write(id, 4, pci_read(id, 4) & 0xffff | 0x6);
+        }
+    }
+    let regs = u64::from(pci_read(device, 0x10) & !0xf);
+    if regs == 0 {
+        return None;
+    }
+    // SAFETY: its BAR 0, which the firmware placed; the registers are
+    // described in scripts/hostile-device.py.
+    unsafe {
+        w32(regs + 0x08, page as u32);
+        w32(regs + 0x0c, (page >> 32) as u32);
+        w32(regs + 0x18, 3);
+    }
+    Some(regs)
 }
 
 /// COM1, used after ExitBootServices (the firmware console is gone then).
@@ -395,6 +458,8 @@ struct State {
     real_rt_crc: u32,
     /// SetVariable calls refused so far.
     setvar_refused: u32,
+    /// The page the hostile device writes to.
+    hostile_page: u64,
 }
 
 type Status = efi::Status;
@@ -448,6 +513,7 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
     real_setvar: None,
     real_rt_crc: 0,
     setvar_refused: 0,
+    hostile_page: 0,
 }));
 
 fn state() -> &'static mut State {
@@ -634,6 +700,22 @@ fn apply(st: &State) {
         }
     }
 
+    let mut landed = (0, 0);
+    if has(Quirk::HostileDma) {
+        // SAFETY: the page the device writes to, ours; and its registers.
+        let count = || unsafe { r64(st.hostile_page) };
+        landed.0 = count();
+        // It writes about 2000 times a second: look for up to a few seconds.
+        for _ in 0..10_000_000 {
+            landed.1 = count();
+            if landed.1 > landed.0 + 10 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        ok[Quirk::HostileDma as usize] = landed.1 > landed.0;
+    }
+
     let acpi = acpi_edit::apply(&st.acpi_plan, st.acpi_want);
     for (q, done) in [
         (Quirk::AcpiMadtJunk, acpi.madt_junk),
@@ -665,7 +747,9 @@ fn apply(st: &State) {
         }
     }
     let hardware = ALL.iter().any(|(q, n)| {
-        has(*q) && !n.starts_with("acpi-") && !matches!(q, Quirk::SetvarFail | Quirk::Hang)
+        has(*q)
+            && !n.starts_with("acpi-")
+            && !matches!(q, Quirk::SetvarFail | Quirk::Hang | Quirk::HostileDma)
     });
     let _ = write!(out, "\r\n");
     if has(Quirk::SetvarFail) {
@@ -673,6 +757,13 @@ fn apply(st: &State) {
             out,
             "OPTIMAL-QUIRK: detail: {} SetVariable calls refused\r\n",
             st.setvar_refused
+        );
+    }
+    if has(Quirk::HostileDma) {
+        let _ = write!(
+            out,
+            "OPTIMAL-QUIRK: detail: the device had written {} times at ExitBootServices and {} just after\r\n",
+            landed.0, landed.1
         );
     }
     if hardware {
@@ -929,6 +1020,24 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> St
     // SAFETY: three pages just allocated for us, identity mapped.
     unsafe { ptr::write_bytes(pages as *mut u8, 0, 3 * 4096) };
     s.tables = pages;
+
+    if has(Quirk::HostileDma) {
+        let mut page = 0u64;
+        if (bs.allocate_pages)(efi::ALLOCATE_ANY_PAGES, RESERVED_MEMORY, 1, &mut page)
+            != efi::SUCCESS
+        {
+            fatal!(con, "cannot allocate the hostile device's page");
+        }
+        // SAFETY: the page just allocated for us, identity mapped.
+        unsafe { ptr::write_bytes(page as *mut u8, 0, 4096) };
+        s.hostile_page = page;
+        if start_hostile(page).is_none() {
+            fatal!(
+                con,
+                "quirk hostile-dma asked for, but the device is not here"
+            );
+        }
+    }
 
     // The next loader's device path: our volume's path + \EFI\BOOT\NEXT.EFI.
     let Some(dp) = protocol::<efi::DevicePath>(bs, dev, &efi::DEVICE_PATH_GUID) else {

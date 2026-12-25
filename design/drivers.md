@@ -764,6 +764,16 @@ address; a tier-3 driver sees only IOVAs in its own domain.
   a device that ignores its own BME, forge another device's requester ID,
   send PASID prefixes or enforce ACS Source Validation, so those tests are
   in the 4a hardware gate.
+- **Across the hand-off, as built.** The quirk `hostile-dma`
+  (`bootloader/quirk`) starts that device in the firmware, before Limine, on
+  a page of reserved memory, where it writes a rising number about 2,000
+  times a second and isn't told to stop. The kernel's test finds that number
+  standing still while the device keeps trying, first with its bus mastering
+  off and then with only the IOMMU in its way. The page is reserved, not
+  boot-services memory, so that the writes of the open window break nothing;
+  the device only writes, and only there. OVMF leaves the IOMMU off, and the
+  kernel logs how long the boot DMA window was open. A unit the firmware
+  left on is only named: what it lets through isn't checked.
 - **Hostile device, as built (1c).** `scripts/hostile-device.py` is written
   from QEMU's vfio-user document and not on libvfio-user, whose DMA calls
   take only addresses QEMU mapped. It runs on Ubuntu 26.04's build of QEMU

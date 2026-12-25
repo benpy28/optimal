@@ -159,7 +159,7 @@ extern "C" fn kmain_on_own_tables() -> ! {
     // is in use, so none has to be moved while it is. The HPET's message
     // also depends on what they do.
     timer::report(timer::init(t));
-    report_ready(t);
+    report_ready();
     // With a faked CPUID claim the clock runs wrong until the refinement
     // replaces it, so the tests start after it (crate::time::fake).
     #[cfg(feature = "ktest")]
@@ -192,8 +192,8 @@ extern "C" fn kmain_on_own_tables() -> ! {
         iommu::edu::storm();
     }
     #[cfg(feature = "ktest")]
-    if boot::arg(cmdline, "hostile").is_some() {
-        iommu::hostile::run();
+    if let Some(what) = boot::arg(cmdline, "hostile") {
+        iommu::hostile::run(what);
     }
     // `boots=1` is for scripts/boots-test.py, which wants many short boots.
     #[cfg(feature = "ktest")]
@@ -239,13 +239,19 @@ fn idle() -> ! {
     }
 }
 
+/// Microseconds since the bootloader jumped to the kernel, once the timestamp
+/// counter's rate is known.
+fn since_entry_us() -> Option<u128> {
+    let ticks = arch::cpu::rdtsc().saturating_sub(ENTERED.load(Ordering::Relaxed));
+    let hz = time::get()?.tsc_estimate()?.freq.hz_rounded().max(1);
+    Some(u128::from(ticks) * 1_000_000 / u128::from(hz))
+}
+
 /// The `kernel ready` event of design/benchmarks.md: everything boot sets up
 /// is set up, and the first task could start.
-fn report_ready(t: &time::Time) {
-    let ticks = arch::cpu::rdtsc().saturating_sub(ENTERED.load(Ordering::Relaxed));
-    match t.tsc_estimate() {
-        Some(tsc) => {
-            let us = u128::from(ticks) * 1_000_000 / u128::from(tsc.freq.hz_rounded().max(1));
+fn report_ready() {
+    match since_entry_us() {
+        Some(us) => {
             crate::println!(
                 "kernel ready: {}.{:03} ms after entry",
                 us / 1000,
