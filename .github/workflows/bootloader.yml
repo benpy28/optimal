@@ -118,8 +118,8 @@ jobs:
           if-no-files-found: ignore
 
   # The BIOS stage under SeaBIOS (QEMU's default firmware): GPT and MBR
-  # disks, FAT12/16/32, IDE, AHCI, virtio, NVMe, USB and SCSI, small and
-  # large memory, 8 CPUs and no display, each handing over to the
+  # disks, FAT12/16/32, IDE, AHCI, virtio, NVMe, USB and SCSI, CDs, small and
+  # large memory, 4 KiB sectors, 8 CPUs and no display, each handing over to the
   # conformance kernel, which must pass; the same kernel under Limine's BIOS
   # stage as the reference; and every damage and tampering case, which must
   # stop with its own named error. Then each deliberate break of the BIOS

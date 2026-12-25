@@ -13,5 +13,6 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=--no-pie");
     println!("cargo:rerun-if-changed={dir}/link.ld");
     println!("cargo:rerun-if-changed={dir}/src/stage1.s");
+    println!("cargo:rerun-if-changed={dir}/src/stagecd.s");
     println!("cargo:rerun-if-changed={dir}/src/stage2.s");
 }

@@ -3,7 +3,9 @@
 //! buffer below 1 MiB and are copied to wherever the caller wants them.
 
 use crate::bios::{self, BOUNCE, BOUNCE_LEN, Regs};
-use optimal_boot_core::disk::{BlockDevice, valid_sector_size};
+use crate::println;
+use optimal_boot_core::disk::{BlockDevice, EddSize, edd_size};
+use optimal_boot_core::eltorito::CD_SECTOR;
 
 pub struct BiosDisk {
     drive: u8,
@@ -17,20 +19,28 @@ pub struct BiosDisk {
 #[derive(Debug)]
 pub enum DiskError {
     NoExtensions,
-    BadSectorSize(u16),
+    BadSectorSize(u32),
 }
 
 impl core::fmt::Display for DiskError {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         match self {
             DiskError::NoExtensions => write!(f, "the BIOS has no INT 13h extensions for it"),
-            DiskError::BadSectorSize(s) => write!(f, "the BIOS reports {s}-byte sectors"),
+            DiskError::BadSectorSize(s) => {
+                write!(f, "the installer recorded {s}-byte sectors (reinstall)")
+            }
         }
     }
 }
 
 impl BiosDisk {
-    pub fn open(drive: u8) -> Result<BiosDisk, DiskError> {
+    /// `recorded` is the sector size the installer wrote in stage 2's
+    /// header. Stage 1 loaded this code with it, so it is what INT 13h
+    /// counts in, whatever the drive parameters call says.
+    ///
+    /// A CD is not asked for the extensions: a BIOS that boots CDs must have
+    /// AH=42h for them, and it has just worked, but AH=41h may still say no.
+    pub fn open(drive: u8, recorded: u32) -> Result<BiosDisk, DiskError> {
         let r = bios::int(
             0x13,
             Regs {
@@ -40,7 +50,8 @@ impl BiosDisk {
                 ..Default::default()
             },
         );
-        if r.carry() || r.ebx & 0xffff != 0xaa55 || r.ecx & 1 == 0 {
+        let extensions = !r.carry() && r.ebx & 0xffff == 0xaa55 && r.ecx & 1 != 0;
+        if !extensions && recorded as usize != CD_SECTOR {
             return Err(DiskError::NoExtensions);
         }
         // Drive parameters: a 0x1A-byte (EDD 1.1) result is enough for the
@@ -62,29 +73,30 @@ impl BiosDisk {
                 ..Default::default()
             },
         );
-        let (mut ss, mut total) = (512u16, None);
+        let mut reported = None;
         if !r.carry() {
             // SAFETY: the BIOS filled the buffer.
             unsafe {
                 let s = core::ptr::read_unaligned((buf + 0x18) as *const u16);
                 let t = core::ptr::read_unaligned((buf + 0x10) as *const u64);
-                if s != 0 {
-                    ss = s;
-                }
-                // Some BIOSes report 0 or all-ones for "unknown".
-                if t != 0 && t != u64::MAX {
-                    total = Some(t);
-                }
+                reported = Some((s, t));
             }
         }
-        if !valid_sector_size(ss as usize) {
-            return Err(DiskError::BadSectorSize(ss));
+        let EddSize {
+            sector_size,
+            sectors,
+            disagrees,
+        } = edd_size(recorded, reported).ok_or(DiskError::BadSectorSize(recorded))?;
+        if let Some(s) = disagrees {
+            println!(
+                "WARNING: the BIOS reports {s}-byte sectors but reads {sector_size}-byte ones; using {sector_size}"
+            );
         }
         Ok(BiosDisk {
             drive,
-            sector_size: ss as usize,
-            sectors: total,
-            per_read: (BOUNCE_LEN / ss as usize).min(127),
+            sector_size,
+            sectors,
+            per_read: (BOUNCE_LEN / sector_size).min(127),
         })
     }
 

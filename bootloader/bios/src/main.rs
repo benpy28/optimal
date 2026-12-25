@@ -2,7 +2,7 @@
 //! B4 in design/boot.md).
 //!
 //! Stage 1 (stage1.s, the MBR) loads stage 2 from the sectors the installer
-//! recorded. Stage 2 (stage2.s) switches to long mode and calls
+//! recorded; on a CD, stagecd.s does the same from the boot image. Stage 2 (stage2.s) switches to long mode and calls
 //! `stage2_main`, which from then on works like the UEFI loader: find the
 //! boot volume, verify the signed config, verify every file against its
 //! hash, then hand over through the code it shares with the UEFI loader
@@ -28,6 +28,7 @@ mod vbe;
 use core::panic::PanicInfo;
 
 core::arch::global_asm!(include_str!("stage1.s"), options(att_syntax));
+core::arch::global_asm!(include_str!("stagecd.s"), options(att_syntax));
 core::arch::global_asm!(include_str!("stage2.s"), options(att_syntax));
 
 include!(concat!(env!("OUT_DIR"), "/keys.rs"));

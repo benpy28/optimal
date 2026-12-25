@@ -12,7 +12,7 @@
 # the 20-byte path).
 set -uo pipefail
 cd "$(dirname "$0")/.."
-B=bios/src/boot.rs M=bios/src/mem.rs D=bios/src/disk.rs N=bios/src/menu.rs H=bios/src/handoff.rs
+B=bios/src/boot.rs M=bios/src/mem.rs D=bios/src/disk.rs N=bios/src/menu.rs H=bios/src/handoff.rs S=bios/src/stage1.s C=bios/src/stagecd.s
 # name | file | text to find | replacement | case that must fail
 MUTANTS=(
   "no-self-crc|$B|if c.finish() != h.crc {|if false {|damaged-stage2"
@@ -23,6 +23,10 @@ MUTANTS=(
   "alloc-low-memory|$M|const LOW_LIMIT: u64 = 0x10_0000;|const LOW_LIMIT: u64 = 0;|gpt"
   "no-map-above-4g|$M|m.map(&mut src, start, start, end - start, rwx)|Ok::<(), optimal_boot_core::paging::MapError>(())|big"
   "bounce-offset|$D|core::slice::from_raw_parts(BOUNCE as *const u8, bytes)|core::slice::from_raw_parts((BOUNCE + 512) as *const u8, bytes)|gpt"
+  "stage1-512-stride|$S|mulw    s1_paras |shl     \$5, %ax |4kn"
+  "bounce-overrun|$D|(BOUNCE_LEN / sector_size).min(127)|127|4kn"
+  "cd-stride|$C|shl     \$7, %ax |shl     \$6, %ax |cd"
+  "cd-not-optical|$B|optical: true,|optical: false,|cd"
   "no-menu|$N|if cfg.timeout == 0 \\|\\| n == 0 {|if true {|menu"
   "no-svn-floor|$B|if !svn::admits(floor, cfg.svn) {|if false {|svn-below"
   # The handoff: what the BIOS side gives the shared code.
@@ -37,8 +41,8 @@ MUTANTS=(
 )
 want=("$@")
 backup=$(mktemp -d)
-for f in $B $M $D $N $H; do cp "$f" "$backup/$(basename "$f")"; done
-restore() { for f in $B $M $D $N $H; do cp "$backup/$(basename "$f")" "$f"; done; }
+for f in $B $M $D $N $H $S $C; do cp "$f" "$backup/$(basename "$f")"; done
+restore() { for f in $B $M $D $N $H $S $C; do cp "$backup/$(basename "$f")" "$f"; done; }
 trap 'restore; rm -rf "$backup"' EXIT
 killed=0; survived=(); stale=()
 for m in "${MUTANTS[@]}"; do
