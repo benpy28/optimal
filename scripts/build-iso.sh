@@ -8,13 +8,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/crashtests.sh
 
-LIMINE_TAG="v9.6.7-binary"   # Limine bootloader, BSD-2-Clause
 BUILD=build
 TARGET=kernel/target/x86_64-unknown-none/release/optimal-kernel
 
-if [ ! -d "$BUILD/limine" ]; then
-    git clone --depth 1 --branch "$LIMINE_TAG" https://github.com/limine-bootloader/limine.git "$BUILD/limine"
-fi
+scripts/fetch-limine.sh 9.6.7 "$BUILD/limine"
 make -C "$BUILD/limine" >/dev/null
 
 # The CPU vendors' microcode, which the shipped image carries.

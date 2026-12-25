@@ -22,7 +22,7 @@ jobs:
   build-and-boot:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Enable KVM so QEMU runs at full speed
         run: |
@@ -66,7 +66,7 @@ jobs:
           REPEAT: "3"
         run: ./scripts/boot-test.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: optimal-iso
@@ -85,7 +85,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Enable KVM so QEMU runs at full speed
         run: |
@@ -131,7 +131,7 @@ jobs:
       - name: Tough conditions
         run: ./scripts/tough-test.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: tough-conditions-logs
@@ -149,7 +149,7 @@ jobs:
       run:
         working-directory: crates/mm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Lint
         run: |
@@ -181,7 +181,7 @@ jobs:
       run:
         working-directory: crates/sync
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Lint and kernel-target build
         run: |
@@ -232,7 +232,7 @@ jobs:
       run:
         working-directory: crates/mm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants --version 27.1.0
@@ -259,7 +259,7 @@ jobs:
 
       - name: Upload mutation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mm-mutants
           path: crates/mm/mutants.out/
@@ -276,7 +276,7 @@ jobs:
       run:
         working-directory: crates/acpi
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Lint and kernel-target build
         run: |
@@ -310,7 +310,7 @@ jobs:
 
       - name: Upload mutation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: acpi-mutants
           path: crates/acpi/mutants.out/
@@ -330,7 +330,7 @@ jobs:
       run:
         working-directory: crates/ucode
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Lint and kernel-target build
         run: |
@@ -365,7 +365,7 @@ jobs:
 
       - name: Upload mutation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ucode-mutants
           path: crates/ucode/mutants.out/
@@ -384,7 +384,7 @@ jobs:
       run:
         working-directory: crates/apic
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Lint and kernel-target build
         run: |
@@ -416,7 +416,7 @@ jobs:
 
       - name: Upload mutation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: apic-mutants
           path: crates/apic/mutants.out/
@@ -433,7 +433,7 @@ jobs:
       run:
         working-directory: crates/console
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Lint and kernel-target build
         run: |
@@ -465,7 +465,7 @@ jobs:
 
       - name: Upload mutation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: console-mutants
           path: crates/console/mutants.out/
@@ -487,7 +487,7 @@ jobs:
       run:
         working-directory: crates/pci
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Lint and kernel-target build
         run: |
@@ -519,7 +519,7 @@ jobs:
 
       - name: Upload mutation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pci-mutants
           path: crates/pci/mutants.out/
@@ -539,7 +539,7 @@ jobs:
       run:
         working-directory: crates/iommu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Lint and kernel-target build
         run: |
@@ -571,7 +571,7 @@ jobs:
 
       - name: Upload mutation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: iommu-mutants
           path: crates/iommu/mutants.out/
@@ -590,7 +590,7 @@ jobs:
       run:
         working-directory: crates/time
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Lint and kernel-target build
         run: |
@@ -622,7 +622,7 @@ jobs:
 
       - name: Upload mutation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: time-mutants
           path: crates/time/mutants.out/
