@@ -239,7 +239,7 @@ Mitigations depend on the microcode revision, so microcode loads first:
   one after another, then AMD's containers one after another; in that order,
   because inside a container an Intel update can't be told from a patch.
 - The kernel applies it on the boot CPU before choosing any mitigation, on
-  every other CPU before it runs anything (Phase 2), and again after resume
+  every other CPU as it starts, before it takes part in anything, and again after resume
   from sleep (Phase 10).
 - It picks the newest update for the CPU's exact signature (and, on Intel,
   platform) that is newer than what runs, and reads the revision back. An
