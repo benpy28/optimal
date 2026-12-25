@@ -32,7 +32,9 @@ make_iso() {
     # with them (nine tenths of it) a UEFI PC with 128 MiB ran out. They stay
     # in build/ for debugging.
     objcopy --strip-debug "$kernel" "$root/boot/optimal-kernel"
-    sed "s|^\(    kernel_path:.*\)$|\1\n    cmdline: ${cmdline}|" boot/limine.conf > "$root/boot/limine/limine.conf"
+    local hash
+    hash="$(b2sum "$root/boot/optimal-kernel" | cut -d' ' -f1)"
+    sed "s|^\(    kernel_path:.*\)$|\1#${hash}\n    cmdline: ${cmdline}|" boot/limine.conf > "$root/boot/limine/limine.conf"
     if [ -n "${RESOLUTION:-}" ]; then
         printf '\n    resolution: %s\n' "$RESOLUTION" >> "$root/boot/limine/limine.conf"
     fi
@@ -50,6 +52,11 @@ make_iso() {
     done
     cp "$BUILD"/limine/limine-bios.sys "$BUILD"/limine/limine-bios-cd.bin "$BUILD"/limine/limine-uefi-cd.bin "$root/boot/limine/"
     cp "$BUILD"/limine/BOOTX64.EFI "$BUILD"/limine/BOOTIA32.EFI "$root/EFI/BOOT/"
+    # Limine then refuses any other limine.conf, and limine.conf has the hash
+    # of everything it loads.
+    scripts/check-image.py --enroll "$root/boot/limine/limine.conf" \
+        "$root"/boot/limine/limine-bios.sys "$root"/boot/limine/limine-uefi-cd.bin \
+        "$root"/EFI/BOOT/BOOTX64.EFI "$root"/EFI/BOOT/BOOTIA32.EFI
     xorriso -as mkisofs -R -r -J \
         -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
         -hfsplus -apm-block-size 2048 \
@@ -67,6 +74,15 @@ cp "$TARGET" "$BUILD/optimal-kernel-ktest"
 cp "$TARGET" "$BUILD/optimal-kernel"
 
 make_iso "$BUILD/optimal-kernel" "$BUILD/optimal.iso" "" "$VENDOR_UCODE/microcode.bin"
+# The image that ships fails the build unless that chain is whole.
+scripts/check-image.py --prove "$BUILD/optimal.iso"
+# And changed after it was built, which Limine has to refuse on BIOS too:
+# another line in limine.conf, and another string in the kernel.
+LC_ALL=C sed 's/^timeout: 3$/timeout: 2/' "$BUILD/optimal.iso" > "$BUILD/optimal-edited-config.iso"
+LC_ALL=C sed 's/Optimal kernel/Optimal kernal/' "$BUILD/optimal.iso" > "$BUILD/optimal-edited-kernel.iso"
+for edited in config kernel; do
+    [ "$(cmp -l "$BUILD/optimal.iso" "$BUILD/optimal-edited-$edited.iso" | wc -l)" = 1 ]
+done
 # Other pixel formats and screen sizes for scripts/screen-test.sh, crash
 # reports among them.
 for mode in 1024x768x16 1024x768x24 640x480x32 3840x2160x32; do

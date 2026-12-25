@@ -21,7 +21,7 @@ clean_log() {
 # screenshot as <log>.ppm (uploaded with the failure logs).
 hang_report() {
     python3 - "$1" "$2" <<'PY'
-import socket, sys, time
+import re, socket, sys, time
 sock, log = sys.argv[1], sys.argv[2]
 s = socket.socket(socket.AF_UNIX)
 s.connect(sock)
@@ -46,6 +46,15 @@ for c in ("info status", "info registers", "screendump " + log + ".ppm"):
     lines = [l for l in out.split("\n") if l.strip() and "\x1b" not in l and not l.startswith("(qemu)")]
     print("$ " + c)
     print("\n".join(lines[:40]))
+# The screen in VGA text mode, which is all Limine has on BIOS before its
+# limine.conf is read ("serial: yes" is in there).
+out = cmd("xp /2000hx 0xb8000")
+cells = re.findall(r"0x([0-9a-f]{4})\b", out)
+text = "".join(chr(int(c, 16) & 0xFF) if 0x20 <= int(c, 16) & 0xFF < 0x7F else " " for c in cells)
+print("text screen:")
+for row in range(0, len(text), 80):
+    if text[row:row + 80].strip():
+        print("  " + text[row:row + 80].rstrip())
 PY
 }
 
@@ -89,6 +98,7 @@ OVMF_SECBOOT=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd
 #   bios              SeaBIOS, QEMU's default
 #   uefi              OVMF from the distro
 #   uefi-sb           OVMF with Secure Boot on and our test keys (build/sb/VARS.fd)
+#   uefi-sb-dbx       the same with sb-old.iso's Limine revoked (VARS-dbx.fd)
 #   ovmf=<code.fd>    a specific OVMF build (older and newer firmware), with
 #                     the OVMF_VARS.fd beside it if there is one
 # Boots the ISO with serial output in <log>, and stops QEMU as soon as the
@@ -109,10 +119,10 @@ run_qemu() {
                 fw_args+=(-drive "if=pflash,format=raw,unit=1,file=$log.vars")
             fi
             ;;
-        uefi-sb)
+        uefi-sb | uefi-sb-dbx)
             # Secure Boot needs SMM so the OS can't rewrite the key store.
             machine="$machine,smm=on"
-            cp build/sb/VARS.fd "$log.vars"
+            cp "build/sb/VARS${fw#uefi-sb}.fd" "$log.vars"
             fw_args=(-global driver=cfi.pflash01,property=secure,value=on
                 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_SECBOOT"
                 -drive "if=pflash,format=raw,unit=1,file=$log.vars")

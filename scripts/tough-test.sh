@@ -688,6 +688,17 @@ if has_uefi && [ -f "$QUIRK_EFI" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# The shipped image changed after it was built (scripts/build-iso.sh). BIOS
+# checks nothing before Limine, but Limine still refuses what isn't its own.
+# ---------------------------------------------------------------------------
+# Its limine.conf is what turns the serial port on, so on BIOS the refusal of
+# another one is read off the screen, once the time is up.
+scenario "image-edited-config-bios" "refuse:CHECKSUM MISMATCH FOR CONFIG FILE" build/optimal-edited-config.iso bios q35 512M 2 10 kvm
+scenario "image-edited-kernel-bios" "refuse:hash for URI" build/optimal-edited-kernel.iso bios q35 512M 2 30 kvm
+has_uefi && scenario "image-edited-config-uefi" "refuse:CHECKSUM MISMATCH FOR CONFIG FILE" build/optimal-edited-config.iso uefi q35 512M 2 30 kvm
+has_uefi && scenario "image-edited-kernel-uefi" "refuse:hash for URI" build/optimal-edited-kernel.iso uefi q35 512M 2 30 kvm
+
+# ---------------------------------------------------------------------------
 # Secure Boot (images from scripts/secureboot.sh).
 # ---------------------------------------------------------------------------
 if has_uefi && [ -f build/sb/VARS.fd ]; then
@@ -696,6 +707,11 @@ if has_uefi && [ -f build/sb/VARS.fd ]; then
     scenario "sb-wrong-signing-key" "refuse:Access Denied" build/sb/sb-wrong-key.iso uefi-sb q35 512M 2 30 kvm
     scenario "sb-tampered-kernel" "refuse:hash for URI" build/sb/sb-tampered-kernel.iso uefi-sb q35 512M 2 30 kvm
     scenario "sb-tampered-config" "refuse:CHECKSUM MISMATCH FOR CONFIG FILE" build/sb/sb-tampered-config.iso uefi-sb q35 512M 2 30 kvm
+    # An old signed image is good until its hash is in dbx, and that entry
+    # touches no other image.
+    scenario "sb-old-image" boot build/sb/sb-old.iso uefi-sb q35 512M 2 30 kvm
+    scenario "sb-old-image-in-dbx" "refuse:Access Denied" build/sb/sb-old.iso uefi-sb-dbx q35 512M 2 30 kvm
+    scenario "sb-signed-chain-with-dbx" boot build/sb/sb-signed.iso uefi-sb-dbx q35 512M 2 30 kvm
 fi
 
 # ---------------------------------------------------------------------------
