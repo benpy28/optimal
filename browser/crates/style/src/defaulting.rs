@@ -45,36 +45,41 @@
 //!   `revert-rule-cycle.tentative.html` asks for `unset` there; the spec
 //!   text doesn't say so, see conformance/README.md).
 //! - **Inheritance copies the parent's specified values** ([`Value`],
-//!   naming the element a declaration is on, by a key the caller gives),
-//!   because computed values don't exist yet; value computation will
-//!   replace these with computed values.
+//!   naming the element a declaration is on, by a key the caller gives):
+//!   [`crate::values::computed`] inherits computed values. A custom
+//!   property's value here is its computed value.
 //! - **Custom properties are shared with the parent** ([`Rc`]) while an
 //!   element declares none, so a tree that inherits many of them costs
 //!   one pointer per element. An element that declares some copies its
-//!   parent's list once, merged with its own (linear in both). Rejected
-//!   for now: a persistent map, which would also make that copy
-//!   logarithmic; the list will hold computed values in the next step,
-//!   and the representation is settled then.
+//!   parent's list once, merged with its own (linear in both; a value is a
+//!   slice of the sheet or a shared text, so its text isn't copied).
+//!   Rejected for now: a persistent map, which would also make that copy
+//!   logarithmic.
 //! - **Rolled-back rules are a hash set**, so a chain of `revert-rule`
 //!   across many rules stays linear.
-//! - **Arbitrary substitution functions are not resolved yet**, so a
-//!   `var()` that would substitute a CSS-wide keyword isn't treated as
-//!   one (css-values-5 #substitution: it is, after substitution).
+//! - **Substitution happens during the walk.** A value that holds an
+//!   arbitrary substitution function has it replaced
+//!   ([`crate::substitution`]) when the walk comes to it, and if that gives
+//!   a CSS-wide keyword, the walk goes on as if the keyword had been
+//!   written (css-values-5 #resolve-property). A value that is invalid once
+//!   replaced is the guaranteed-invalid value for a custom property and
+//!   `unset` for any other (#invalid-substitution): nothing below it in the
+//!   cascade is looked at.
 
 use optimal_selectors::Element;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::cascade::{Entry, Level, Priority, Session, Source};
 use crate::collect::StyleAttribute;
-use crate::property::{Keyword, LONGHANDS, longhand};
+use crate::property::{Keyword, LONGHANDS, longhand, matches_grammar};
+use crate::substitution::{CustomValue, Declared, Resolver, Substituted};
 use optimal_selectors::Specificity;
 
-/// Where a property's specified value comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Where a longhand's specified value comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
-    /// The property's initial value (for a custom property, the
-    /// guaranteed-invalid value; [`Style::custom`] leaves those out).
+    /// The property's initial value.
     Initial,
     /// A declaration's value (never a CSS-wide keyword).
     Declared {
@@ -85,6 +90,13 @@ pub enum Value {
         /// [`Source::Attribute`] is in that element's style attribute.
         element: u32,
     },
+    /// A declaration's value after substitution (never a CSS-wide keyword).
+    Substituted {
+        /// The value.
+        value: Rc<Substituted>,
+        /// The key of the element it applies to, as above.
+        element: u32,
+    },
 }
 
 /// An element's specified values.
@@ -92,9 +104,9 @@ pub enum Value {
 pub struct Style<'n> {
     /// Each longhand's, by [`crate::property::LonghandId`].
     pub longhands: Box<[Value]>,
-    /// The custom properties that have a value, sorted by name. Each is a
-    /// [`Value::Declared`].
-    pub custom: Rc<[(&'n str, Value)]>,
+    /// The computed values of the custom properties that have one (that
+    /// isn't the guaranteed-invalid value), sorted by name.
+    pub custom: Rc<[(&'n str, CustomValue<'n>)]>,
 }
 
 impl<'n> Style<'n> {
@@ -108,17 +120,17 @@ impl<'n> Style<'n> {
     }
 
     /// A longhand's value by name, `None` if it isn't in the table.
-    pub fn get(&self, name: &str) -> Option<Value> {
-        longhand(name).map(|l| self.longhands[l as usize])
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        longhand(name).map(|l| &self.longhands[l as usize])
     }
 
-    /// A custom property's value, `None` if it is the guaranteed-invalid
-    /// value.
-    pub fn custom(&self, name: &str) -> Option<Value> {
+    /// A custom property's computed value, `None` if it is the
+    /// guaranteed-invalid value.
+    pub fn custom(&self, name: &str) -> Option<&CustomValue<'n>> {
         self.custom
             .binary_search_by(|(n, _)| (*n).cmp(name))
             .ok()
-            .map(|i| self.custom[i].1)
+            .map(|i| &self.custom[i].1)
     }
 }
 
@@ -158,37 +170,50 @@ fn normal(level: Level) -> Level {
     }
 }
 
-/// Resolves a property's declarations, from the winner down (as
-/// [`crate::Cascaded::get`] gives them), to what its value comes from.
-pub fn resolve(entries: &[Entry]) -> Outcome {
-    // Only declarations below the floor are still there.
-    let mut floor: Option<Priority> = None;
-    // The rules rolled back by revert-rule.
-    let mut gone: HashSet<u32> = HashSet::new();
-    for e in entries {
-        let p = e.priority;
-        if floor.is_some_and(|f| p >= f) || gone.contains(&e.block) {
-            continue;
+/// The walk down a property's declarations, from the winner, with what has
+/// been rolled back so far.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Walk {
+    /// The next entry to look at.
+    at: usize,
+    /// Only declarations below the floor are still there.
+    floor: Option<Priority>,
+    /// The rules rolled back by revert-rule.
+    gone: HashSet<u32>,
+}
+
+impl Walk {
+    /// The next declaration that is still there.
+    pub(crate) fn next(&mut self, entries: &[Entry]) -> Option<Entry> {
+        while let Some(e) = entries.get(self.at) {
+            self.at += 1;
+            if !(self.floor.is_some_and(|f| e.priority >= f) || self.gone.contains(&e.block)) {
+                return Some(*e);
+            }
         }
-        let Some(k) = e.keyword else {
-            return Outcome::Declared(*e);
-        };
+        None
+    }
+
+    /// What the keyword `k` as the value of `e` comes to, or `None` if it
+    /// rolls back: then the walk goes on.
+    pub(crate) fn keyword(&mut self, e: &Entry, k: Keyword) -> Option<Outcome> {
+        let p = e.priority;
         match k {
-            Keyword::Initial => return Outcome::Initial,
-            Keyword::Inherit => return Outcome::Inherit,
-            Keyword::Unset => return Outcome::Unset,
+            Keyword::Initial => return Some(Outcome::Initial),
+            Keyword::Inherit => return Some(Outcome::Inherit),
+            Keyword::Unset => return Some(Outcome::Unset),
             Keyword::Revert => match normal(p.level) {
-                Level::UserAgent => return Outcome::Unset,
-                l => floor = Some(lowest(l, 0)),
+                Level::UserAgent => return Some(Outcome::Unset),
+                l => self.floor = Some(lowest(l, 0)),
             },
             // Element-attached declarations are one layer, and for an
             // important one only they are rolled back: what is left of
             // them is the normal ones, below every important rule.
             Keyword::RevertLayer if p.attached => {
-                gone.insert(e.block);
+                self.gone.insert(e.block);
             }
             Keyword::RevertLayer => {
-                floor = Some(if p.level == normal(p.level) {
+                self.floor = Some(if p.level == normal(p.level) {
                     lowest(p.level, p.layer)
                 } else {
                     // The important layer key counts down from the end.
@@ -196,11 +221,54 @@ pub fn resolve(entries: &[Entry]) -> Outcome {
                 });
             }
             Keyword::RevertRule => {
-                gone.insert(e.block);
+                self.gone.insert(e.block);
             }
+        }
+        None
+    }
+}
+
+/// Resolves a property's declarations, from the winner down (as
+/// [`crate::Cascaded::get`] gives them), to what its value comes from, as
+/// they are written: substitution can change it.
+pub fn resolve(entries: &[Entry]) -> Outcome {
+    let mut walk = Walk::default();
+    while let Some(e) = walk.next(entries) {
+        let Some(k) = e.keyword else {
+            return Outcome::Declared(e);
+        };
+        if let Some(o) = walk.keyword(&e, k) {
+            return o;
         }
     }
     Outcome::Unset
+}
+
+/// What a declaration's value is after substitution.
+#[derive(Clone, Debug)]
+enum Replaced {
+    /// Invalid at computed-value time.
+    Invalid,
+    Keyword(Keyword),
+    Value(Rc<Substituted>),
+}
+
+/// Replaces what is to be substituted in a declaration of a property that
+/// isn't custom.
+fn replace<'n>(resolver: &mut Resolver<'_, 'n>, source: Source, d: &Declared<'n>) -> Replaced {
+    let Some(text) = resolver.value(d) else {
+        return Replaced::Invalid;
+    };
+    if let Some(k) = Resolver::keyword(&text) {
+        return Replaced::Keyword(k);
+    }
+    let value = Substituted::new(source, text);
+    let (p, range) = value.parse();
+    if matches_grammar(d.classified.target, p.values(range)) {
+        Replaced::Value(Rc::new(value))
+    } else {
+        Replaced::Invalid
+    }
 }
 
 impl<'c, 's: 'c, 'a, E: Element> Session<'c, 's, 'a, E> {
@@ -218,15 +286,39 @@ impl<'c, 's: 'c, 'a, E: Element> Session<'c, 's, 'a, E> {
     where
         'c: 'n,
     {
-        let cascaded = self.cascade(element, style);
-        let declared = |e: Entry| Value::Declared {
-            source: e.source,
-            element: key,
+        let set = self.cascade.set;
+        let declaration = |source: Source| -> Declared<'n> {
+            match source {
+                Source::Rule(d) => {
+                    let d = &set.decls()[d as usize];
+                    Declared {
+                        parsed: &set.sheets()[d.sheet as usize].parsed,
+                        value: d.decl.value.clone(),
+                        classified: d.classified,
+                    }
+                }
+                Source::Attribute(i) => {
+                    let style = style.expect("an attribute's declaration came from one");
+                    let (_, d, classified) = &style.decls[i as usize];
+                    Declared {
+                        parsed: &style.parsed,
+                        value: d.value.clone(),
+                        classified: *classified,
+                    }
+                }
+            }
         };
+        let cascaded = self.cascade(element, style);
         let mut longhands: Box<[Value]> = LONGHANDS
             .iter()
             .zip(parent.longhands.iter())
-            .map(|(l, &v)| if l.inherited { v } else { Value::Initial })
+            .map(|(l, v)| {
+                if l.inherited {
+                    v.clone()
+                } else {
+                    Value::Initial
+                }
+            })
             .collect();
         // Custom property names start with "--", which sorts before every
         // longhand name.
@@ -234,39 +326,68 @@ impl<'c, 's: 'c, 'a, E: Element> Session<'c, 's, 'a, E> {
             .properties
             .partition_point(|(n, _)| n.starts_with("--"));
         let (own, rest) = cascaded.properties.split_at(split);
+        let mut resolver = Resolver::new(own, &parent.custom, key, &declaration);
         let custom = if own.is_empty() {
             parent.custom.clone()
         } else {
-            let mut out: Vec<(&'n str, Value)> = Vec::new();
-            let mut inherited = parent.custom.iter().copied().peekable();
-            for &(name, ref entries) in own {
-                while let Some((n, v)) = inherited.next_if(|&(n, _)| n < name) {
-                    out.push((n, v));
+            let mut out: Vec<(&'n str, CustomValue<'n>)> = Vec::new();
+            let mut inherited = parent.custom.iter().peekable();
+            for (&(name, _), value) in own.iter().zip(resolver.custom_properties()) {
+                while let Some(v) = inherited.next_if(|(n, _)| *n < name) {
+                    out.push(v.clone());
                 }
-                let parent_value = inherited.next_if(|&(n, _)| n == name).map(|(_, v)| v);
-                // Custom properties are inherited; their initial value is
-                // the guaranteed-invalid value.
-                let v = match resolve(entries) {
-                    Outcome::Declared(e) => Some(declared(e)),
-                    Outcome::Initial => None,
-                    Outcome::Inherit | Outcome::Unset => parent_value,
-                };
-                if let Some(v) = v {
+                inherited.next_if(|(n, _)| *n == name);
+                if let Some(v) = value {
                     out.push((name, v));
                 }
             }
-            out.extend(inherited);
+            out.extend(inherited.cloned());
             out.into()
         };
+        // A shorthand's value is replaced once for all its longhands.
+        let mut replaced_values: HashMap<Source, Replaced> = HashMap::new();
         for &(name, ref entries) in rest {
             let id = longhand(name).expect("the cascade lists longhands by name") as usize;
-            let inherit = parent.longhands[id];
-            longhands[id] = match resolve(entries) {
-                Outcome::Declared(e) => declared(e),
-                Outcome::Initial => Value::Initial,
-                Outcome::Inherit => inherit,
-                Outcome::Unset if LONGHANDS[id].inherited => inherit,
-                Outcome::Unset => Value::Initial,
+            let mut walk = Walk::default();
+            let mut outcome = Outcome::Unset;
+            let mut value = None;
+            while let Some(e) = walk.next(entries) {
+                let keyword = if e.references {
+                    let r = replaced_values.entry(e.source).or_insert_with(|| {
+                        replace(&mut resolver, e.source, &declaration(e.source))
+                    });
+                    match r {
+                        Replaced::Invalid => break,
+                        Replaced::Keyword(k) => Some(*k),
+                        Replaced::Value(v) => {
+                            value = Some(v.clone());
+                            None
+                        }
+                    }
+                } else {
+                    e.keyword
+                };
+                let Some(k) = keyword else {
+                    outcome = Outcome::Declared(e);
+                    break;
+                };
+                if let Some(o) = walk.keyword(&e, k) {
+                    outcome = o;
+                    break;
+                }
+            }
+            longhands[id] = match (outcome, value) {
+                (Outcome::Declared(_), Some(value)) => Value::Substituted {
+                    value,
+                    element: key,
+                },
+                (Outcome::Declared(e), None) => Value::Declared {
+                    source: e.source,
+                    element: key,
+                },
+                (Outcome::Initial, _) => Value::Initial,
+                (Outcome::Unset, _) if !LONGHANDS[id].inherited => Value::Initial,
+                (Outcome::Inherit | Outcome::Unset, _) => parent.longhands[id].clone(),
             };
         }
         Style { longhands, custom }

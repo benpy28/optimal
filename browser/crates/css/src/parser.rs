@@ -34,6 +34,7 @@
 
 use crate::tokenizer::{Spanned, Token, TokenError, Tokenizer};
 use optimal_wtf8::Wtf8;
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// Marks an opener that reaches the end of input without its closer.
@@ -179,6 +180,12 @@ impl<'t, 'a> ComponentValue<'t, 'a> {
         }
     }
 
+    /// The index just past its last token (its closer, for a function or
+    /// block that has one).
+    pub fn end(self) -> u32 {
+        self.list.skip(self.i)
+    }
+
     /// For a function or block, whether its closer was in the input (it
     /// isn't when the input ends first).
     pub fn is_closed(self) -> bool {
@@ -211,6 +218,11 @@ pub struct Values<'t, 'a> {
 }
 
 impl<'t, 'a> Values<'t, 'a> {
+    /// The list their tokens are in.
+    pub fn tokens(self) -> &'t TokenList<'a> {
+        self.list
+    }
+
     /// The token index range they cover.
     pub fn range(self) -> Range<u32> {
         self.at..self.end
@@ -341,7 +353,7 @@ impl Validity for AcceptAll {}
 /// The result of a parse: the tokens, every rule (in an arena), the errors.
 #[derive(Clone, Debug, Default)]
 pub struct Parsed<'a> {
-    src: &'a [u8],
+    src: Cow<'a, [u8]>,
     /// The tokens and component-value structure.
     pub tokens: TokenList<'a>,
     /// Every rule made, by [`RuleId`]. Rules that were made and then dropped
@@ -362,7 +374,7 @@ impl<'a> Parsed<'a> {
         tokens.push_run(toks);
         let errors = t.errors().iter().map(|&e| ParseError::Token(e)).collect();
         Parsed {
-            src: src.as_bytes(),
+            src: Cow::Borrowed(src.as_bytes()),
             tokens,
             rules: Vec::new(),
             errors,
@@ -383,8 +395,30 @@ impl<'a> Parsed<'a> {
     }
 
     /// The source text a byte range covers.
-    pub fn source(&self, range: Range<usize>) -> Wtf8<'a> {
+    pub fn source(&self, range: Range<usize>) -> Wtf8<'_> {
         Wtf8::from_bytes(&self.src[range]).expect("ranges fall on code point boundaries")
+    }
+
+    /// The same parse with its own copy of the text, so it no longer borrows.
+    pub fn into_owned(self) -> Parsed<'static> {
+        Parsed {
+            src: Cow::Owned(self.src.into_owned()),
+            tokens: TokenList {
+                tokens: self
+                    .tokens
+                    .tokens
+                    .into_iter()
+                    .map(|s| Spanned {
+                        token: s.token.into_owned(),
+                        start: s.start,
+                        end: s.end,
+                    })
+                    .collect(),
+                next: self.tokens.next,
+            },
+            rules: self.rules,
+            errors: self.errors,
+        }
     }
 }
 

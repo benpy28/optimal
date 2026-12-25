@@ -4,7 +4,8 @@
 //! `:checked`, content language).
 
 use optimal_dom::{Document, NodeData, NodeId};
-use optimal_selectors::{Direction, Element, PseudoClassKeyword};
+use optimal_selectors::{Direction, Element, PseudoClassKeyword, SlotContents};
+use std::collections::HashMap;
 
 pub const HTML: &str = "http://www.w3.org/1999/xhtml";
 pub const SVG: &str = "http://www.w3.org/2000/svg";
@@ -47,6 +48,12 @@ pub struct Tree {
     pub html: bool,
     /// The document's target element (`:target`).
     pub target: Option<usize>,
+    /// Shadow host -> its shadow root, a [`Kind::Fragment`] node.
+    pub shadow_roots: HashMap<usize, usize>,
+    /// The other way round.
+    pub shadow_hosts: HashMap<usize, usize>,
+    /// Template element -> its contents, a [`Kind::Fragment`] node.
+    pub templates: HashMap<usize, usize>,
 }
 
 impl Tree {
@@ -56,6 +63,9 @@ impl Tree {
             nodes: Vec::new(),
             html,
             target: None,
+            shadow_roots: HashMap::new(),
+            shadow_hosts: HashMap::new(),
+            templates: HashMap::new(),
         };
         t.create(Kind::Document);
         t
@@ -91,6 +101,82 @@ impl Tree {
         self.nodes[child].parent = Some(parent);
         self.nodes[child].index = self.nodes[parent].children.len();
         self.nodes[parent].children.push(child);
+    }
+
+    /// `attachShadow()`: the new, empty shadow root.
+    pub fn attach_shadow(&mut self, host: usize) -> usize {
+        let root = self.create(Kind::Fragment);
+        assert!(self.shadow_roots.insert(host, root).is_none());
+        self.shadow_hosts.insert(root, host);
+        root
+    }
+
+    /// The root of the tree `n` is in.
+    pub fn root_of(&self, mut n: usize) -> usize {
+        while let Some(p) = self.nodes[n].parent {
+            n = p;
+        }
+        n
+    }
+
+    /// A slot in a shadow tree: an HTML slot element whose root is a shadow
+    /// root.
+    pub fn is_shadow_slot(&self, n: usize) -> bool {
+        matches!(&self.nodes[n].kind, Kind::Element { ns, local, .. } if ns == HTML && local == "slot")
+            && self.shadow_hosts.contains_key(&self.root_of(n))
+    }
+
+    /// DOM "slottable": an element or a text node.
+    fn is_slottable(&self, n: usize) -> bool {
+        matches!(self.nodes[n].kind, Kind::Element { .. } | Kind::Text(_))
+    }
+
+    /// DOM "find a slot", for shadow roots whose slot assignment is
+    /// "named": the first slot in tree order with the slottable's name.
+    pub fn find_slot(&self, slottable: usize) -> Option<usize> {
+        let host = self.nodes[slottable].parent?;
+        let shadow = *self.shadow_roots.get(&host)?;
+        if !self.is_slottable(slottable) {
+            return None;
+        }
+        let name = self.attr(slottable, "", "slot").unwrap_or("");
+        self.subtree(shadow)
+            .into_iter()
+            .find(|&n| self.is_shadow_slot(n) && self.attr(n, "", "name").unwrap_or("") == name)
+    }
+
+    /// DOM "find slottables": what is assigned to `slot`.
+    pub fn slottables(&self, slot: usize) -> Vec<usize> {
+        let Some(host) = self.shadow_hosts.get(&self.root_of(slot)) else {
+            return vec![];
+        };
+        let children = &self.nodes[*host].children;
+        children
+            .iter()
+            .copied()
+            .filter(|&c| self.find_slot(c) == Some(slot))
+            .collect()
+    }
+
+    /// DOM "find flattened slottables".
+    pub fn flattened_slottables(&self, slot: usize) -> Vec<usize> {
+        if !self.is_shadow_slot(slot) {
+            return vec![];
+        }
+        let mut slottables = self.slottables(slot);
+        if slottables.is_empty() {
+            slottables = self.nodes[slot].children.clone();
+            slottables.retain(|&c| self.is_slottable(c));
+        }
+        let mut out = Vec::new();
+        for n in slottables {
+            if self.is_shadow_slot(n) {
+                out.extend(self.flattened_slottables(n));
+            } else {
+                out.push(n);
+            }
+        }
+        out
     }
 
     /// `setAttributeNS`.
@@ -158,14 +244,27 @@ impl Tree {
             .find(|&c| self.is_element(c))
     }
 
-    /// Copy an `optimal-dom` document.
+    /// Detach a node from its parent.
+    pub fn remove(&mut self, n: usize) {
+        if let Some(p) = self.nodes[n].parent.take() {
+            self.nodes[p].children.retain(|&c| c != n);
+            for (i, c) in self.nodes[p].children.clone().into_iter().enumerate() {
+                self.nodes[c].index = i;
+            }
+        }
+    }
+
+    /// Copy an `optimal-dom` document. Its templates with a
+    /// `shadowrootmode` attribute become shadow roots (HTML's declarative
+    /// shadow roots, which our parser doesn't make).
     pub fn from_dom(doc: &Document) -> Self {
         let mut t = Tree::new(true);
         t.copy_children(doc, Document::ROOT, 0);
         t
     }
 
-    fn copy_children(&mut self, doc: &Document, from: NodeId, to: usize) {
+    /// Copy the children of a node of an `optimal-dom` document under `to`.
+    pub fn copy_children(&mut self, doc: &Document, from: NodeId, to: usize) {
         for c in doc.children(from) {
             let kind = match doc.data(c) {
                 NodeData::Element(e) => Kind::Element {
@@ -188,6 +287,19 @@ impl Tree {
                 other => panic!("unexpected child {other:?}"),
             };
             let n = self.create(kind);
+            if let Some(contents) = doc.element(c).and_then(|e| e.template_contents) {
+                if self.attr(n, "", "shadowrootmode").is_some()
+                    && self.is_element(to)
+                    && !self.shadow_roots.contains_key(&to)
+                {
+                    let root = self.attach_shadow(to);
+                    self.copy_children(doc, contents, root);
+                    continue;
+                }
+                let fragment = self.create(Kind::Fragment);
+                self.templates.insert(n, fragment);
+                self.copy_children(doc, contents, fragment);
+            }
             self.append(to, n);
             self.copy_children(doc, c, n);
         }
@@ -429,12 +541,41 @@ impl Element for El<'_> {
                     || (self.is_html("option") && self.selectedness())
             }
             // No user interaction in the tests.
+            // No custom element registry: every element counts as defined.
+            K::Defined => true,
             K::Hover | K::Active | K::Focus | K::FocusVisible | K::FocusWithin => false,
             other => panic!("the test tree has no state for :{}", other.name()),
         }
     }
     fn custom_state(&self, _: &str) -> bool {
         false
+    }
+    fn containing_shadow_host(&self) -> Option<Self> {
+        let host = *self.t.shadow_hosts.get(&self.t.root_of(self.i))?;
+        Some(El { t: self.t, i: host })
+    }
+    fn first_shadow_child(&self) -> Option<Self> {
+        let first = self
+            .t
+            .first_element_child(*self.t.shadow_roots.get(&self.i)?)?;
+        Some(El {
+            t: self.t,
+            i: first,
+        })
+    }
+    fn assigned_slot(&self) -> Option<Self> {
+        self.t.find_slot(self.i).map(|i| El { t: self.t, i })
+    }
+    fn slot_contents(&self) -> Option<SlotContents> {
+        self.t.is_shadow_slot(self.i).then(|| {
+            if self.t.slottables(self.i).is_empty() {
+                SlotContents::Fallback
+            } else if self.t.flattened_slottables(self.i).is_empty() {
+                SlotContents::Empty
+            } else {
+                SlotContents::Slotted
+            }
+        })
     }
     /// HTML 3.2.6.2: the nearest inclusive ancestor with `xml:lang`, or an
     /// HTML or SVG element with `lang` in no namespace. The fixture sets no
@@ -452,7 +593,7 @@ impl Element for El<'_> {
             {
                 return f(v.as_bytes());
             }
-            cur = e.parent_element();
+            cur = e.parent_element().or_else(|| e.containing_shadow_host());
         }
         f(b"")
     }
@@ -468,7 +609,7 @@ impl Element for El<'_> {
                 Some("rtl") => return Direction::Rtl,
                 Some("ltr") => return Direction::Ltr,
                 Some("auto") => panic!("the test tree has no dir=auto"),
-                _ => cur = e.parent_element(),
+                _ => cur = e.parent_element().or_else(|| e.containing_shadow_host()),
             }
         }
         Direction::Ltr

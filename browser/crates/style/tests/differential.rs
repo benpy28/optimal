@@ -9,7 +9,9 @@
 mod common;
 
 use common::reference::{self, Id, MValue, Model};
+use common::substitution_model as model;
 use common::tree::{HTML, SVG, Tree};
+use optimal_css::parse_component_values;
 use optimal_style::property::LONGHANDS;
 use optimal_style::{Cascaded, Origin, Source, Style, StyleAttribute, StyleSet, Value};
 use optimal_wtf8::Wtf8;
@@ -135,6 +137,13 @@ const VALUES: &[&str] = &[
     "var(--x) inherit",
     "f(var(--y))",
     "--f(1)",
+    "var(--X)",
+    "var(--y, unset)",
+    "var(--x, revert)",
+    "var(--X, revert-layer)",
+    "var(--y, revert-rule)",
+    "var(--y, var(--x))",
+    "var(--x, red)",
     "default",
     // Valid by the value grammars of some of NAMES, so plain values reach
     // the cascade too.
@@ -319,17 +328,30 @@ fn id(set: &StyleSet<'_>, s: Source) -> Id {
     }
 }
 
+/// The tokens of a text, as the model writes them.
+fn tokens(text: Wtf8<'_>) -> String {
+    let (p, range) = parse_component_values(text);
+    let nodes = model::nodes(&p, range);
+    model::tokens(model::trim(&nodes))
+}
+
 /// The production specified values as the model writes them.
 fn mstyle(set: &StyleSet<'_>, s: &Style<'_>) -> Vec<(String, MValue)> {
-    let v = |v: Value| match v {
+    let v = |v: &Value| match v {
         Value::Initial => MValue::Initial,
-        Value::Declared { source, element } => MValue::Declared(id(set, source), element),
+        Value::Declared { source, element } => MValue::Declared(id(set, *source), *element),
+        Value::Substituted { value, element } => {
+            MValue::Computed(id(set, value.source), *element, tokens(value.text()))
+        }
     };
     let mut out: Vec<(String, MValue)> = LONGHANDS
         .iter()
         .zip(s.longhands.iter())
-        .map(|(l, &x)| (l.name.to_string(), v(x)))
-        .chain(s.custom.iter().map(|&(n, x)| (n.to_string(), v(x))))
+        .map(|(l, x)| (l.name.to_string(), v(x)))
+        .chain(s.custom.iter().map(|(n, x)| {
+            let v = MValue::Computed(id(set, x.source), x.element, tokens(x.text()));
+            (n.to_string(), v)
+        }))
         .collect();
     out.sort();
     out

@@ -82,7 +82,7 @@ impl Simple {
     fn specificity(&self, nesting: Specificity) -> Specificity {
         match self {
             Simple::Type { .. } => Specificity::TYPE,
-            Simple::Universal { .. } => Specificity::ZERO,
+            Simple::Universal { .. } | Simple::DefaultNamespace(_) => Specificity::ZERO,
             Simple::Id(_) => Specificity::ID,
             Simple::Class(_) | Simple::Attribute(_) => Specificity::CLASS,
             Simple::PseudoClass(pc) => pc.specificity(nesting),

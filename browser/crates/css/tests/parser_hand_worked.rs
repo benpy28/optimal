@@ -508,3 +508,37 @@ fn custom_property_runs_to_the_closer_5_5_6() {
     };
     assert!(declarations.is_empty() && children.is_empty());
 }
+
+#[test]
+fn a_value_ends_after_its_closer() {
+    //           0 1 234 5 67   8
+    let (p, all) = optimal_css::parse_component_values(Wtf8::from_str("a f(x[]) (b"));
+    let ends: Vec<(u32, u32)> = p
+        .tokens
+        .values(all.clone())
+        .map(|v| (v.index(), v.end()))
+        .collect();
+    // a, a space, f( x [ ] ), a space, and ( b left open by the end.
+    assert_eq!(ends, [(0, 1), (1, 2), (2, 7), (7, 8), (8, 10)]);
+    let all = p.tokens.values(all);
+    assert!(std::ptr::eq(all.tokens(), &p.tokens));
+}
+
+#[test]
+fn an_owned_parse_is_the_same() {
+    let owned = {
+        let text = String::from("a\\62 { b: \"c\" url(d) 1e2px; } /* e */ @f g {} h: 'i\n");
+        let (p, _) = optimal_css::parse_stylesheet(Wtf8::from_str(&text), &mut AcceptAll);
+        assert!(!p.rules.is_empty() && !p.errors.is_empty());
+        let (debug, len) = (
+            format!("{:?}", (&p.tokens, &p.rules, &p.errors)),
+            text.len(),
+        );
+        let o = p.into_owned();
+        assert_eq!(format!("{:?}", (&o.tokens, &o.rules, &o.errors)), debug);
+        assert_eq!(o.source(0..len).as_str(), Some(&*text));
+        o
+    };
+    // The text is gone; the parse isn't.
+    assert_eq!(owned.source(0..1).as_str(), Some("a"));
+}

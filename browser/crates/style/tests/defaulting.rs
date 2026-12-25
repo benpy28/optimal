@@ -96,13 +96,13 @@ fn inherited_values_name_their_element() {
         let p = s.style(&t.el(P), 2, None, &body);
         let span = s.style(&t.el(SPAN), 3, None, &p);
         let el = |st: &optimal_style::Style<'_>| match st.get("color") {
-            Some(Value::Declared { element, .. }) => Some(element),
+            Some(Value::Declared { element, .. }) => Some(*element),
             _ => None,
         };
-        assert_eq!(html.get("color"), Some(Value::Initial));
+        assert_eq!(html.get("color"), Some(&Value::Initial));
         assert_eq!([el(&body), el(&p), el(&span)], [Some(1), Some(1), Some(1)]);
         // A non-inherited property doesn't pass down.
-        assert_eq!(span.get("display"), Some(Value::Initial));
+        assert_eq!(span.get("display"), Some(&Value::Initial));
         assert_eq!(span.get("nope"), None);
     });
 }
@@ -272,16 +272,16 @@ fn invalid_declarations_are_dropped() {
         ("p { display: flex; display: default }", "flex"),
         // Not in the grammar (css-display-4: one inside value).
         ("p { display: flex; display: grid flex }", "flex"),
-        // A substitution function makes any value valid at parse time,
-        // and it isn't a keyword then.
-        ("p { display: var(--a) initial }", "var(--a) initial"),
-        ("p { display: --f(x) inherit }", "--f(x) inherit"),
+        // A substitution function makes any value valid at parse time, so
+        // it wins the cascade; then it turns out invalid, which is unset.
+        ("p { display: flex; display: var(--a) initial }", "inline"),
+        ("p { display: flex; display: --f(x) inherit }", "inline"),
         (
-            "p { display: calc(var(--a)) initial }",
-            "calc(var(--a)) initial",
+            "p { display: flex; display: calc(var(--a)) initial }",
+            "inline",
         ),
         // Function names are ASCII case-insensitive.
-        ("p { display: VAR(--a) initial }", "VAR(--a) initial"),
+        ("p { display: flex; display: VAR(--a) initial }", "inline"),
         // A keyword inside a function is not at the top level, so the
         // value is checked against the grammar, which has no f().
         ("p { display: flex; display: f(initial) }", "flex"),

@@ -158,6 +158,7 @@ impl Display for Simple {
                 }
                 f.write_char('*')
             }
+            Simple::DefaultNamespace(_) => Ok(()),
             Simple::Id(id) => {
                 f.write_char('#')?;
                 ident(f, id)
